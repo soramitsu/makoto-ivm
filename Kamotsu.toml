@@ -1,0 +1,14 @@
+[package]
+name = "ivm"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["instruction_fetch", "instruction_gas", "public_scalar"]
+
+[dependencies]
+byteorder = { path = "../byteorder" }
+ivm_abi = { path = "../ivm_abi" }

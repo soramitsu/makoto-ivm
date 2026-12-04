@@ -1,0 +1,12 @@
+/// The public scalar packet's exact source registers, in observation order.
+#[derive(Copy)]
+pub struct Operands {
+    pub left: usize,
+    pub right: usize,
+    pub binary: bool,
+}
+/// Recognise the public scalar component of the C10 wide instruction set.
+pub fn operands(word: u32) -> Option<Operands>;
+/// Compute and publish the public destination value, preserving r0. Other words leave all registers untouched.
+/// Artifact admission, privacy tags, gas, the program counter and fault handling belong to the caller.
+pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool;

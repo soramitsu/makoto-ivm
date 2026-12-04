@@ -1,0 +1,5 @@
+use program_header::Profile;
+
+/// Base gas for one original instruction word under the selected profile.
+/// Baseline vector opcodes use the supplied logical vector length. Unknown opcodes return None.
+pub fn cost(profile: Profile, word: u32, vector_len: u64) -> Option<u64>;

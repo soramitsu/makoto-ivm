@@ -1,0 +1,11 @@
+use byteorder::Endian;
+
+/// Fetch result for an aligned, fixed-width word in the executable slice.
+#[derive(Copy)]
+pub struct Fetch {
+    pub valid: bool,
+    pub word: u32,
+    pub fault_address: u32,
+}
+/// The code extent is a caller-owned initialized prefix. A fault retains the low address word.
+pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch;

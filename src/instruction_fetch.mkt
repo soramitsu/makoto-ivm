@@ -1,0 +1,26 @@
+pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch {
+    if used > code.len() || pc % 4 != 0 || pc > used as u64 {
+        return Fetch { valid: false, word: 0, fault_address: pc as% u32 };
+    }
+    match byteorder::read_uint(&code, pc as usize, used, 4, Endian::Little) {
+        Some(word) => Fetch { valid: true, word: word as u32, fault_address: 0 },
+        None => Fetch { valid: false, word: 0, fault_address: pc as% u32 },
+    }
+}
+
+#[test]
+fn fetch_preserves_little_endian_words_and_low_fault_addresses() {
+    let code = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let word = read(&code, 8, 4);
+    let short = read(&code, 7, 4);
+    let align = read(&code, 8, 1);
+    let high = read(&code, 8, 0x100000004u64);
+    let extent = read(&code, 9, 0);
+    assert word.valid && word.word == 0x08070605 && !short.valid && short.fault_address == 4;
+    assert !align.valid
+        && align.fault_address == 1
+        && !high.valid
+        && high.fault_address == 4
+        && !extent.valid
+        && extent.fault_address == 0;
+}

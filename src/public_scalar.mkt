@@ -1,0 +1,140 @@
+pub fn operands(word: u32) -> Option<Operands> {
+    let op = (word >> 24) as u8;
+    let left = ((word >> 14) & 31) as usize;
+    if (op >= 1 && op <= 10)
+        || (op >= 14 && op <= 19)
+        || op == 24
+        || op == 25
+        || op == 30
+        || op == 31 {
+        return Some(Operands { left: left, right: ((word >> 9) & 31) as usize, binary: true });
+    }
+    if op == 12
+        || op == 13
+        || (op >= 26 && op <= 28)
+        || (op >= 32 && op <= 35)
+        || op == 37
+        || op == 38 {
+        return Some(Operands { left: left, right: 0, binary: false });
+    }
+    None
+}
+
+fn mul_high(x: u64, y: u64) -> u64 {
+    let mask = 0xffffffffu64;
+    let a = x & mask;
+    let b = x >> 32;
+    let c = y & mask;
+    let d = y >> 32;
+    let carry = b * c + ((a * c) >> 32);
+    let middle = (carry & mask) + a * d;
+    b * d + (carry >> 32) + (middle >> 32)
+}
+
+fn rotate(x: u64, n: u32) -> u64 {
+    (x <<% n) | (x >> ((64 - n) & 63))
+}
+
+fn count_bits(x: u64, op: u8) -> u64 {
+    let mut count: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        let pos = if op == 27 { 63 - i } else { i };
+        let bit = (x >> pos) & 1;
+        if op == 26 {
+            count += bit;
+        } else {
+            if bit != 0 {
+                return count;
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn value(op: u8, word: u32, x: u64, y: u64) -> u64 {
+    let shift = (y & 63) as u32;
+    let signed_x = x as% i64;
+    let signed_y = y as% i64;
+    let imm = (((word & 0x3fff) as u64 <<% 50) as% i64 >> 50) as% u64;
+    match op {
+        1 => x +% y,
+        2 => x -% y,
+        3 => x & y,
+        4 => x | y,
+        5 => x ^ y,
+        6 => x <<% shift,
+        7 => x >> shift,
+        8 => (signed_x >> shift) as% u64,
+        9 => if signed_x < signed_y { 1 } else { 0 },
+        10 => if x < y { 1 } else { 0 },
+        12 => !x,
+        13 => 0u64 -% x,
+        14 => if x == y { 1 } else { 0 },
+        15 => if x != y { 1 } else { 0 },
+        16 => x *% y,
+        17 => mul_high(x, y)
+            -% (if signed_x < 0 { y } else { 0 })
+            -% (if signed_y < 0 { x } else { 0 }),
+        18 => mul_high(x, y),
+        19 => mul_high(x, y) -% (if signed_x < 0 { y } else { 0 }),
+        24 => rotate(x, shift),
+        25 => rotate(x, (64 - shift) & 63),
+        26 => count_bits(x, op),
+        27 => count_bits(x, op),
+        28 => count_bits(x, op),
+        30 => if signed_x < signed_y { x } else { y },
+        31 => if signed_x > signed_y { x } else { y },
+        32 => x +% imm,
+        33 => x & imm,
+        34 => x | imm,
+        35 => x ^ imm,
+        37 => rotate(x, word & 63),
+        38 => rotate(x, (64 - (word & 63)) & 63),
+        _ => 0,
+    }
+}
+
+pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool {
+    let sources = match operands(word) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let x = if sources.left == 0 { 0 } else { registers[sources.left] };
+    let y = if sources.binary && sources.right != 0 { registers[sources.right] } else { 0u64 };
+    let output = value((word >> 24) as u8, word, x, y);
+    let dest = ((word >> 19) & 31) as usize;
+    if dest != 0 {
+        registers[dest] = output;
+    }
+    registers[0] = 0;
+    true
+}
+
+#[test]
+fn scalar_word_preserves_aliases_and_refuses_unsupported_operations() {
+    let mut regs = [0u64; 32];
+    regs[1] = u64::MAX;
+    regs[2] = 2;
+    let used = apply(0x01084400, &mut regs);
+    assert used && regs[1] == 1;
+    let refused = apply(0xff000000, &mut regs);
+    let r0 = apply(0x01004400, &mut regs);
+    assert !refused && r0 && regs[0] == 0 && regs[1] == 1;
+    let high = mul_high(u64::MAX, u64::MAX);
+    let rotated = rotate(1, 63);
+    let leading = count_bits(1, 27);
+    let trailing = count_bits(0, 28);
+    let ones = count_bits(u64::MAX, 26);
+    assert high == u64::MAX - 1
+        && rotated == 0x8000000000000000u64
+        && leading == 63
+        && trailing == 64
+        && ones == 64;
+}
