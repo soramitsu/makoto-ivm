@@ -10,3 +10,7 @@ pub fn operands(word: u32) -> Option<Operands>;
 /// Compute and publish the public destination value, preserving r0. Other words leave all registers untouched.
 /// Artifact admission, privacy tags, gas, the program counter and fault handling belong to the caller.
 pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool;
+
+/// Evaluate a shared public scalar opcode with decoded operands and a sign-extended immediate.
+/// The caller decodes the profile-specific register and immediate fields.
+pub fn calculate(op: u8, x: u64, y: u64, immediate: u64) -> Option<u64>;

@@ -1,0 +1,133 @@
+use baseline_run::Stop;
+
+fn read_number() -> Option<u64>
+    uses io
+{
+    let mut num: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        num |= (x as u64) <<% (8 * i);
+        i += 1;
+    }
+    Some(num)
+}
+
+fn number() -> u64
+    uses io
+{
+    match read_number() {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+fn code(outcome: Stop) -> u64 {
+    match outcome {
+        Stop::Halted => 0,
+        Stop::SliceComplete => 1,
+        Stop::MissingHalt => 2,
+        Stop::CycleLimit => 3,
+        Stop::OutOfGas => 4,
+        Stop::FetchFault => 5,
+        Stop::InvalidOpcode => 6,
+        Stop::ArithmeticTrap => 7,
+        Stop::ExternalInstruction => 8,
+        Stop::UnknownSyscall => 9,
+    }
+}
+
+fn test_one(count: usize) -> bool
+    uses io
+{
+    if count > 12 {
+        return false;
+    }
+    let gas = number();
+    let limit = number();
+    let mut machine = baseline_run::start(gas);
+    machine.registers[1] = number();
+    machine.registers[2] = number();
+    machine.registers[201] = number();
+    let mut words = [0u8; 48];
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let w = number();
+        let off = 4 * i;
+        words[off] = w as% u8;
+        words[off + 1] = (w >> 8) as% u8;
+        words[off + 2] = (w >> 16) as% u8;
+        words[off + 3] = (w >> 24) as% u8;
+        i += 1;
+    }
+    let outcome = baseline_run::run(&words, count * 4, &mut machine, limit, 512);
+    let observed = [
+        code(outcome),
+        machine.pc,
+        machine.gas,
+        machine.cycles,
+        machine.registers[0],
+        machine.registers[1],
+        machine.registers[2],
+        machine.registers[201],
+        machine.registers[247],
+        machine.registers[255],
+    ];
+    i = 0;
+    while i < observed.len()
+        decreases observed.len() - i
+    {
+        let expected = number();
+        if expected != observed[i] {
+            print_str("field ");
+            print_uint(i as u64);
+            print_str(" expected ");
+            print_uint(expected);
+            print_str(" got ");
+            print_uint(observed[i]);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut cases: u64 = 0;
+    while cases < 10000
+        decreases 10000 - cases
+    {
+        let count = match read_number() {
+            Some(v) => v,
+            None => {
+                print_uint(cases);
+                println();
+                return 0;
+            }
+        };
+        if count > 12 {
+            return 1;
+        }
+        let ok = test_one(count as usize);
+        if !ok {
+            print_str("case ");
+            print_uint(cases);
+            println();
+            return 1;
+        }
+        cases += 1;
+    }
+    1
+}

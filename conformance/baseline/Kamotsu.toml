@@ -1,0 +1,13 @@
+[package]
+name = "baseline_cases"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+ivm = { path = "../.." }
+
+[capabilities]
+io = true

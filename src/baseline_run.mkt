@@ -1,0 +1,273 @@
+pub fn start(gas: u64) -> Machine {
+    Machine { registers: [0u64; 256], pc: 0, gas: gas, cycles: 0, halted: false }
+}
+
+fn reg(m: &Machine, index: usize) -> u64 {
+    if index == 0 { 0 } else { m.registers[index] }
+}
+
+fn store(m: &mut Machine, index: usize, value: u64) {
+    if index != 0 {
+        m.registers[index] = value;
+    }
+}
+
+fn magnitude(v: u64) -> u64 {
+    if v as% i64 < 0 { 0u64 -% v } else { v }
+}
+
+fn gcd(x: u64, y: u64) -> u64 {
+    let mut a = magnitude(x);
+    let mut b = magnitude(y);
+    while b != 0
+        decreases b
+    {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a
+}
+
+fn sqrt(x: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut bits: u32 = 32;
+    while bits > 0
+        decreases bits
+    {
+        bits -= 1;
+        let candidate = value | (1u64 <<% bits);
+        if candidate <= x / candidate {
+            value = candidate;
+        }
+    }
+    value
+}
+
+fn scalar(op: u8, x: u64, y: u64, current: u64, imm: u64) -> Option<u64> {
+    if op == 11 {
+        return Some(if y != 0 { x } else { current });
+    }
+    if op == 36 {
+        return Some(if x != 0 { imm } else { current });
+    }
+    if op == 29 {
+        return Some(sqrt(x));
+    }
+    if op == 39 {
+        if x == 0x8000000000000000 {
+            return None;
+        }
+        return Some(magnitude(x));
+    }
+    if op == 41 {
+        return Some(gcd(x, y));
+    }
+    if op == 42 {
+        // The bitwise average rounds down; Rust's signed wide division rounds toward zero.
+        let floor = (x & y) +% (((x ^ y) as% i64 >> 1) as% u64);
+        return Some(floor +% (if floor as% i64 < 0 { (x ^ y) & 1 } else { 0 }));
+    }
+    if op == 20 || op == 21 || op == 22 || op == 23 || op == 40 {
+        if y == 0 {
+            return None;
+        }
+        if op == 21 {
+            return Some(x / y);
+        }
+        if op == 23 {
+            return Some(x % y);
+        }
+        if x == 0x8000000000000000 && y == u64::MAX {
+            return None;
+        }
+        let a = x as% i64;
+        let b = y as% i64;
+        let r = a % b;
+        if op == 22 {
+            return Some(r as% u64);
+        }
+        let q = (a / b) as% u64;
+        if op == 40 && r != 0 && ((r > 0 && b > 0) || (r < 0 && b < 0)) {
+            return Some(q +% 1);
+        }
+        return Some(q);
+    }
+    public_scalar::calculate(op, x, y, imm)
+}
+
+fn taken(op: u8, a: u64, b: u64) -> bool {
+    match op {
+        64 => a == b,
+        65 => a != b,
+        66 => (a as% i64) < (b as% i64),
+        67 => (a as% i64) >= (b as% i64),
+        68 => a < b,
+        _ => a >= b,
+    }
+}
+
+pub fn run(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop {
+    if used > code.len() {
+        return Stop::FetchFault;
+    }
+    let mut left = step_limit;
+    while left > 0
+        decreases left
+    {
+        if machine.halted {
+            return Stop::Halted;
+        }
+        if machine.pc == used as u64 {
+            return Stop::MissingHalt;
+        }
+        if max_cycles != 0 && machine.cycles >= max_cycles {
+            return Stop::CycleLimit;
+        }
+        let fetched = instruction_fetch::read(&code, used, machine.pc);
+        if !fetched.valid {
+            return Stop::FetchFault;
+        }
+        let word = fetched.word;
+        let op = (word >> 24) as u8;
+        let price = match instruction_gas::cost(Profile::BaselineAbiV1, word, 1) {
+            Some(v) => v,
+            None => {
+                return Stop::InvalidOpcode;
+            }
+        };
+        let arithmetic = op >= 1 && op <= 42;
+        let control = op >= 64 && op <= 74;
+        if op == 96 || op == 98 {
+            if machine.gas < price {
+                return Stop::OutOfGas;
+            }
+            let number = if op == 96 { word & 255 } else { word & 0xffffff };
+            if baseline_surface::allows(number, false) {
+                return Stop::ExternalInstruction;
+            }
+            machine.gas -= price;
+            return Stop::UnknownSyscall;
+        }
+        if !arithmetic && !control && op != 97 {
+            return Stop::ExternalInstruction;
+        }
+        if machine.gas < price {
+            return Stop::OutOfGas;
+        }
+        machine.gas -= price;
+        let rd = ((word >> 16) & 255) as usize;
+        let rs = ((word >> 8) & 255) as usize;
+        let rt = (word & 255) as usize;
+        let imm = ((word as% u8) as% i8 as i64) as% u64;
+        let pc = machine.pc;
+        let next = pc +% 4;
+        let mut target = next;
+        let mut cycles: u64 = 1;
+        if arithmetic {
+            let x = reg(&machine, rs);
+            let y = reg(&machine, rt);
+            let previous = reg(&machine, rd);
+            let output = match scalar(op, x, y, previous, imm) {
+                Some(v) => v,
+                None => {
+                    return Stop::ArithmeticTrap;
+                }
+            };
+            store(&mut machine, rd, output);
+            if op == 29 {
+                cycles = 6;
+            }
+            if op == 40 || op == 41 {
+                cycles = 12;
+            }
+            if op == 42 {
+                cycles = 3;
+            }
+        } else {
+            if op >= 64 && op <= 69 {
+                let a = reg(&machine, rd);
+                let b = reg(&machine, rs);
+                if taken(op, a, b) {
+                    target = pc +% (imm *% 4);
+                }
+            } else {
+                if op == 70 {
+                    let offset = ((word as% u16) as% i16 as i64) as% u64;
+                    target = pc +% (offset *% 4);
+                    store(&mut machine, rd, next);
+                }
+                if op == 71 {
+                    target = reg(&machine, rd);
+                }
+                if op == 72 {
+                    let base = reg(&machine, rs);
+                    target = (base +% imm) & !3u64;
+                    store(&mut machine, rd, next);
+                }
+                if op == 73 {
+                    machine.halted = true;
+                }
+                if op == 74 {
+                    let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
+                    target = pc +% (offset *% 4);
+                }
+                if op == 97 {
+                    let gas = machine.gas;
+                    store(&mut machine, rd, gas);
+                }
+            }
+        }
+        machine.pc = target;
+        machine.cycles = machine.cycles +% cycles;
+        left -= 1;
+    }
+    if machine.halted { Stop::Halted } else { Stop::SliceComplete }
+}
+
+#[test]
+fn baseline_loop_resumes_at_an_instruction_boundary() {
+    let body = [3u8, 0, 200, 32, 1, 1, 1, 32, 255, 200, 1, 66, 0, 0, 0, 73];
+    let mut m = start(100);
+    let first = run(&body, body.len(), &mut m, 0, 2);
+    assert first == Stop::SliceComplete && m.pc == 8 && m.registers[1] == 1;
+    let final_step = run(&body, body.len(), &mut m, 0, 8);
+    assert final_step == Stop::Halted && m.pc == 16 && m.cycles == 8 && m.registers[1] == 3;
+}
+
+#[test]
+fn standalone_host_handoff_preserves_instruction_and_prices_unknown_syscalls() {
+    let alloc = [0u8, 0, 0, 96];
+    let denied = [0xf2u8, 0, 0, 96];
+    let absent = [0x2bu8, 2, 1, 98];
+    let mut m = start(20);
+    let delegated = run(&alloc, 4, &mut m, 0, 1);
+    assert delegated == Stop::ExternalInstruction && m.pc == 0 && m.gas == 20;
+    let refused = run(&denied, 4, &mut m, 0, 1);
+    assert refused == Stop::UnknownSyscall && m.pc == 0 && m.cycles == 0 && m.gas < 20;
+    let mut empty = start(0);
+    let exhaustion = run(&absent, 4, &mut empty, 0, 1);
+    assert exhaustion == Stop::OutOfGas && empty.cycles == 0;
+}
+
+#[test]
+fn standalone_invalid_and_external_words_leave_the_current_cut_intact() {
+    let invalid = [0xefu8, 0xbe, 0xbf, 0xff];
+    let indexed = [0u8, 0, 0, 0x34];
+    let mut m = start(12);
+    let bad = run(&invalid, 4, &mut m, 0, 1);
+    let memory = run(&indexed, 4, &mut m, 0, 1);
+    let unavailable = run(&indexed, 5, &mut m, 0, 1);
+    assert bad == Stop::InvalidOpcode
+        && memory == Stop::ExternalInstruction
+        && unavailable == Stop::FetchFault
+        && m.pc == 0
+        && m.gas == 12
+        && m.cycles == 0;
+}

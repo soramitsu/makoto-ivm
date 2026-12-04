@@ -1,0 +1,39 @@
+use program_header::Profile;
+
+/// Public, standalone baseline scalar registers and counters. The PC is a byte offset in the executable extent.
+pub struct Machine {
+    pub registers: [u64; 256],
+    pub pc: u64,
+    pub gas: u64,
+    pub cycles: u64,
+    pub halted: bool,
+}
+
+/// A time slice ending is resumable. An external instruction needs a different executor.
+pub enum Stop {
+    Halted,
+    SliceComplete,
+    MissingHalt,
+    CycleLimit,
+    OutOfGas,
+    FetchFault,
+    InvalidOpcode,
+    ArithmeticTrap,
+    ExternalInstruction,
+    UnknownSyscall,
+}
+
+/// Initialize a public standalone scalar invocation with a gas budget.
+pub fn start(gas: u64) -> Machine;
+
+/// Run up to step_limit instructions of an already admitted standalone baseline code extent.
+/// A zero max_cycles selects the Rust standalone cycle policy without a limit. The caller owns admission,
+/// strict-return contract invocations, memory, host effects, tags and ZK mode. External instructions
+/// are returned to their owner with the PC, gas and cycles unchanged for that instruction.
+pub fn run(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop;
