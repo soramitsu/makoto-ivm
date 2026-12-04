@@ -7,9 +7,13 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image"]
+modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "contract_run"]
 
 [dependencies]
 byteorder = { path = "../byteorder" }
 ivm_abi = { path = "../ivm_abi" }
 ivm_artifact_admission = { path = "../ivm_artifact_admission" }
+sha2 = { path = "../sha2" }
+sha3 = { path = "../sha3" }
+sm3 = { path = "../sm3" }
+blake2 = { path = "../blake2" }

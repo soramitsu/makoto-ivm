@@ -81,12 +81,35 @@ pub fn run_with_host(
 ) -> Stop;
 
 /// Distinguish a refused loader stage from the element that stopped a successfully loaded invocation.
-pub struct ImageRun { pub loaded: bool, pub literal: LiteralStatus, pub stop: Stop }
+pub struct ImageRun {
+    pub loaded: bool,
+    pub literal: LiteralStatus,
+    pub stop: Stop,
+}
 
 /// Execute a standalone public baseline image from its original bytes, including its LTLB region.
 /// Supply the same immutable image while resuming. A fresh invocation starts at the Rust entry PC.
 /// Contract interfaces, ZK/private and vector execution require their respective owners.
 pub fn run_image(
-    image: &[u8], used: usize, machine: &mut Machine, space: &mut Layout,
-    backing: &mut [u8], host: &mut State, published: &mut [u8], step_limit: usize,
+    image: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+    step_limit: usize,
 ) -> ImageRun;
+
+/// Execute one ordinary instruction of an already admitted immutable image.
+/// The invocation owner separately manages protected call-table entry and return instructions.
+pub fn admitted_step(
+    view: &View,
+    image: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Stop;

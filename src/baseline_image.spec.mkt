@@ -7,6 +7,7 @@ use byteorder::Endian;
 #[derive(Copy)]
 pub struct View {
     header: usize,
+    directory: usize,
     first: usize,
     end: usize,
     count: usize,
@@ -24,7 +25,12 @@ pub struct Segment {
 pub fn segment(view: &View) -> Segment;
 
 #[derive(Copy)]
-pub struct Literal { pub pointer: bool, pub bits: u64, pub start: usize, pub end: usize }
+pub struct Literal {
+    pub pointer: bool,
+    pub bits: u64,
+    pub start: usize,
+    pub end: usize,
+}
 
 /// Adapt a caller-admitted raw executable extent to the same address space.
 pub fn raw(used: usize) -> View;
@@ -40,3 +46,12 @@ pub fn bindings(image: &[u8], used: usize, view: &View) -> bool;
 
 /// Return whether every executable byte has an assigned baseline opcode after reference binding.
 pub fn assigned(image: &[u8], used: usize, view: &View) -> bool;
+
+/// Install the strict typed literal stage following an authenticated, decoded CNTR section.
+pub fn contract(
+    image: &[u8],
+    used: usize,
+    after_interface: usize,
+    cycles: u64,
+    out: &mut View,
+) -> LiteralStatus;

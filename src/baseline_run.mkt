@@ -247,8 +247,14 @@ pub fn run_with_host(
 }
 
 pub fn run_image(
-    image: &[u8], used: usize, machine: &mut Machine, space: &mut Layout,
-    backing: &mut [u8], host: &mut State, published: &mut [u8], step_limit: usize,
+    image: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+    step_limit: usize,
 ) -> ImageRun {
     let mut view = baseline_image::raw(0);
     let literal = baseline_image::inspect(&image, used, &mut view);
@@ -260,22 +266,75 @@ pub fn run_image(
         return ImageRun { loaded: false, literal: literal, stop: Stop::ExternalInstruction };
     }
     let admitted = standalone_calls(&image, used, region.header + region.first);
-    if admitted != Stop::SliceComplete { return ImageRun { loaded: false, literal: literal, stop: admitted }; }
+    if admitted != Stop::SliceComplete {
+        return ImageRun { loaded: false, literal: literal, stop: admitted };
+    }
     if !baseline_image::bindings(&image, used, &view) {
-        return ImageRun { loaded: false, literal: LiteralStatus::InvalidReference, stop: Stop::FetchFault };
+        return ImageRun {
+            loaded: false,
+            literal: LiteralStatus::InvalidReference,
+            stop: Stop::FetchFault,
+        };
     }
     if !baseline_image::assigned(&image, used, &view) {
         return ImageRun { loaded: false, literal: literal, stop: Stop::InvalidOpcode };
     }
-    let fits = match baseline_memory::backing_size(&space) { Some(n) => n <= backing.len(), None => false };
+    let fits = match baseline_memory::backing_size(&space) {
+        Some(n) => n <= backing.len(),
+        None => false,
+    };
     if !fits || !baseline_host::ready(&host, &space, &published) {
         host.fault = Failure::Workspace;
         return ImageRun { loaded: true, literal: literal, stop: Stop::HostFault };
     }
-    if machine.cycles == 0 && machine.pc == 0 && !machine.halted { machine.pc = region.first as u64; }
-    let stopped = execute(&view, &image, used - region.header, &mut machine, region.cycles, step_limit,
-        &mut space, &mut backing, true, &mut host, &mut published, true);
+    if machine.cycles == 0 && machine.pc == 0 && !machine.halted {
+        machine.pc = region.first as u64;
+    }
+    let stopped = execute(
+        &view,
+        &image,
+        used - region.header,
+        &mut machine,
+        region.cycles,
+        step_limit,
+        &mut space,
+        &mut backing,
+        true,
+        &mut host,
+        &mut published,
+        true,
+    );
     ImageRun { loaded: true, literal: literal, stop: stopped }
+}
+
+pub fn admitted_step(
+    view: &View,
+    image: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Stop {
+    let region = baseline_image::segment(&view);
+    if region.header > used {
+        return Stop::FetchFault;
+    }
+    execute(
+        &view,
+        &image,
+        used - region.header,
+        &mut machine,
+        region.cycles,
+        1,
+        &mut space,
+        &mut backing,
+        true,
+        &mut host,
+        &mut published,
+        true,
+    )
 }
 
 fn execute(
@@ -309,8 +368,16 @@ fn execute(
         if max_cycles != 0 && machine.cycles >= max_cycles {
             return Stop::CycleLimit;
         }
-        if machine.pc < region.first as u64 { return Stop::FetchFault; }
-        let fetched = instruction_fetch::read_image(&code, used, region.header, machine.pc);
+        if machine.pc < region.first as u64 {
+            return Stop::FetchFault;
+        }
+        let fetched = instruction_fetch::read_segment(
+            &code,
+            used,
+            region.header,
+            region.first,
+            machine.pc,
+        );
         if !fetched.valid {
             return Stop::FetchFault;
         }
@@ -337,7 +404,8 @@ fn execute(
                 }
                 return Stop::UnknownSyscall;
             }
-            if !host_enabled || !baseline_host::handles(number) {
+            if !host_enabled
+                || (!baseline_host::handles(number) && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
@@ -389,9 +457,14 @@ fn execute(
         if literal {
             let index = (word & 65535) as usize;
             let cell = match baseline_image::entry(&code, &view, index) {
-                Some(v) => v, None => { return Stop::FetchFault; }
+                Some(v) => v,
+                None => {
+                    return Stop::FetchFault;
+                }
             };
-            if cell.pointer != (op == 52) { return Stop::FetchFault; }
+            if cell.pointer != (op == 52) {
+                return Stop::FetchFault;
+            }
             store(&mut machine, rd, cell.bits);
         } else if memory {
             let write = (op & 1) != 0;

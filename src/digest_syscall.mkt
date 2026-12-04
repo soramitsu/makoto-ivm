@@ -1,0 +1,72 @@
+fn sha256_range(s: &mut sha2::Sha256, data: &[u8], start: usize, end: usize) {
+    let mut at = start;
+    while end - at >= 64
+        decreases end - at
+    {
+        let mut part = [0u8; 64];
+        let mut i: usize = 0;
+        while i < 64
+            decreases 64 - i
+        {
+            part[i] = data[at + i];
+            i += 1;
+        }
+        sha2::update(&mut s, &part);
+        at += 64;
+    }
+    while at < end
+        decreases end - at
+    {
+        let one = [data[at]];
+        sha2::update(&mut s, &one);
+        at += 1;
+    }
+}
+pub fn handles(number: u32) -> bool {
+    number == 0x90 || (number >= 0x96 && number <= 0x9a)
+}
+
+pub fn apply(number: u32, data: &[u8], start: usize, end: usize) -> Option<[u8; 32]> {
+    if !handles(number) || start > end || end > data.len() {
+        return None;
+    }
+    if number == 0x90 {
+        let mut ctx = sm3::new();
+        let ok = sm3::update_range(&mut ctx, &data, start, end);
+        return if ok { Some(sm3::finalize(&ctx)) } else { None };
+    }
+    if number == 0x96 {
+        let mut ctx = sha2::new();
+        sha256_range(&mut ctx, &data, start, end);
+        return Some(sha2::finalize(&ctx));
+    }
+    if number == 0x97 || number == 0x99 {
+        let alg = if number == 0x97 { Algorithm::Sha3_256 } else { Algorithm::Keccak256 };
+        let mut ctx = sha3::new(alg);
+        let ok = sha3::update_range(&mut ctx, &data, start, end);
+        let mut digest = [0u8; 32];
+        let finished = sha3::finalize(&ctx, &mut digest);
+        return if ok && finished { Some(digest) } else { None };
+    }
+    let mut ctx = blake2::start();
+    let ok = blake2::update(&mut ctx, &data, start, end);
+    if !ok {
+        return None;
+    }
+    let mut raw = blake2::finish(&ctx);
+    if number == 0x9a {
+        raw[31] |= 1;
+    }
+    Some(raw)
+}
+
+#[test]
+fn hash_only_the_initialized_guest_range() {
+    let window = b"xabc!";
+    let ref_bytes = b"abc";
+    let trimmed = apply(0x96, &window, 1, 4);
+    let expected = sha2::digest(&ref_bytes);
+    let reversed = apply(0x96, &window, 4, 1);
+    let unknown = apply(0x95, &window, 1, 4);
+    assert trimmed == Some(expected) && reversed == None && unknown == None;
+}

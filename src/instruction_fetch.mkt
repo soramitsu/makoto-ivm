@@ -3,7 +3,15 @@ pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch {
 }
 
 pub fn read_image(code: &[u8], used: usize, header: usize, pc: u64) -> Fetch {
-    if header > code.len() || used > code.len() - header || pc % 4 != 0 || pc > used as u64 {
+    read_segment(&code, used, header, 0, pc)
+}
+
+pub fn read_segment(code: &[u8], used: usize, header: usize, first: usize, pc: u64) -> Fetch {
+    if header > code.len()
+        || used > code.len() - header
+        || pc < first as u64
+        || (pc - first as u64) % 4 != 0
+        || pc > used as u64 {
         return Fetch { valid: false, word: 0, fault_address: pc as% u32 };
     }
     match byteorder::read_uint(&code, header + pc as usize, header + used, 4, Endian::Little) {

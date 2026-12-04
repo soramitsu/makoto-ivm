@@ -14,16 +14,16 @@ This Kamotsu library implements instruction fetch, opcode gas prices, public sca
 
 `baseline_run` implements the 42 baseline integer arithmetic and comparison opcodes, six signed and unsigned conditional branches, `JAL`, `JR`, `JALR`, `JMP`, `GETGAS` and `HALT`. The baseline word uses 8-bit register indices and its own immediates. The runner shares decoded public arithmetic with the C10 module. It preserves the price and completed-cycle distinction for arithmetic faults, cycle limits and gas exhaustion.
 
-The caller owns authenticated profile selection, artifact admission and the contract calling convention.
+The caller selects the authenticated profile. The protected public Unit entry below owns its limited calling convention.
 
 Use `baseline_run::start_with_memory` and `run_with_memory` to initialize the stack-top register and execute guest memory instructions. The construction gas selects the stock stack size. `baseline_memory::layout` maps the entire heap, input, output and stack into caller-owned bytes. `windowed_layout` supports a retained image with selected resident ranges. A missing local window returns `BackingUnavailable` with the PC, gas, cycles and output cursor intact so a caller can supply the bytes and resume. Guest permission and alignment faults charge the stock instruction price.
 
 `baseline_run::run_with_host` accepts the executable words of a separately admitted public standalone image without a literal section. It checks all static syscall numbers against the generic-program policy, including words after a HALT. Each supported `SCALL` and extended `SYSTEM` pays its instruction price and reserves the default host's fee. `ALLOC` and `GROW_HEAP` enforce the instance ceiling. Typed data must originate in INPUT or the allocated part of HEAP. `TLV_LEN` authenticates the entire pointer envelope. `INPUT_PUBLISH_TLV` preserves an already owned pointer after authentication. `COMMIT_OUTPUT` copies the complete append prefix into a separate host buffer. An unaffordable commit preserves the previous publication. These are standalone host outputs. Durable contract State and ledger transaction publication require the contract executor.
 
-`baseline_run::run_image` accepts the complete original public standalone baseline image. The guest PC begins after its validated literal section. `LDLIT` exposes an exact authenticated pointer-envelope start and `LDI64` returns scalar bits. The generic loader checks syscall admission before matching indexed opcode kinds, including unreachable words. `LOAD64` can read the guest code and literal region. `INPUT_PUBLISH_TLV` copies an indexed literal to the next aligned INPUT allocation, spilling to an owned HEAP allocation when INPUT is full. `TLV_LEN` authenticates the exact envelope start. Supply the same immutable image on each time slice. A mutable invocation's preallocated INPUT prefix is recorded by `baseline_host::reserve_input`. Current execution accepts the public baseline mode with a zero vector length. The deployed-contract loader and additional host or instruction classes remain separate owners.
+`baseline_run::run_image` accepts the complete original public standalone baseline image. The guest PC begins after its validated literal section. `LDLIT` exposes an exact authenticated pointer-envelope start and `LDI64` returns scalar bits. The generic loader checks syscall admission before matching indexed opcode kinds, including unreachable words. `LOAD64` can read the guest code and literal region. `INPUT_PUBLISH_TLV` copies an indexed literal to the next aligned INPUT allocation, spilling to an owned HEAP allocation when INPUT is full. `TLV_LEN` authenticates the exact envelope start. Supply the same immutable image on each time slice. A mutable invocation's preallocated INPUT prefix is recorded by `baseline_host::reserve_input`. Current execution accepts the public baseline mode with a zero vector length. The deployed-contract entry uses the signed manifest API below.
 
 
-The public scalar-only entry point continues handing off memory words. Literal tables, vector arithmetic, cryptographic instructions, `JALS` and other allowed host syscalls require their corresponding execution owners. The runner identifies unknown baseline syscalls using `ivm_abi::baseline_surface`. Private registers, ZK execution, protected contract call frames, child-call accounting and the complete baseline `abi.v1` host profile remain outside this library's qualified surface.
+The public scalar-only entry point continues handing off memory words. Literal tables, vector arithmetic, cryptographic instructions, `JALS` and other allowed host syscalls require their corresponding execution owners. The runner identifies unknown baseline syscalls using `ivm_abi::baseline_surface`. Private registers, ZK execution, nested contract call frames, child-call accounting and the complete baseline `abi.v1` host profile remain outside this library's qualified surface.
 
 Place the independent packages in sibling directories using the [Kamotsu library catalog](https://github.com/soramitsu/makoto/pull/2). Run the package and Rust comparisons from this directory. Supply the actual Rust IVM rlib for the revision being compared and use the Rust toolchain that built it.
 
@@ -50,3 +50,17 @@ The literal differential passes original full images through Rust's generic base
 python3 conformance/compare_literals.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB" \
   --compiler-deps "$MAKOTO_RELEASE_DEPS"
 ```
+
+## Signed public contract execution
+
+`contract_run::run` authenticates the complete baseline artifact, manifest and public selector against the registered artifact hash and admitted Ed25519 signer. It supports one public, zero-argument Kotoage entry with a Unit result and complete empty access hints. The caller supplies fresh VM memory, the authenticated registration and signer identity. The runner loads indexed literals, allocates the protected result word, meters root entry, executes straight-line public instructions, checks the return table and installs the protected outer return PC.
+
+Signed entries can call `ALLOC`, `GROW_HEAP`, `TLV_LEN`, `INPUT_PUBLISH_TLV` and the stock SM3, SHA-256, SHA3-256, BLAKE2b-256, Keccak-256 and Iroha hash syscalls. Each digest returns the stock allocated Blob envelope. The admission check rejects `COMMIT_OUTPUT` because this entry declares a complete empty access set and that syscall has dynamic access. A contract requiring a ledger host such as `VERIFY_PROOF` returns `RequiresHost` before root execution. Other signatures, control flow, result types and authority-dependent operations need their own execution support.
+
+Compare the original stock `contract_execution_header_binding` contract and the newly signed variants, including gas boundaries, root return errors and changed credentials.
+
+```sh
+python3 conformance/compare_contracts.py --iroha "$IROHA" --ivm-rlib "$IVM_RLIB" --kamotsu "$KAMOTSU"
+```
+
+Pass `--compiler-deps` and `--compiler-rustc` to compare the same originals in the reference interpreter.

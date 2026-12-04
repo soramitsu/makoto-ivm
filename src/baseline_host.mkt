@@ -1,10 +1,20 @@
 pub fn start(heap_ceiling: usize) -> State {
-    State { heap_ceiling: heap_ceiling, heap_used: 0, input_used: 0, output_used: 0, fault: Failure::Clear }
+    State {
+        heap_ceiling: heap_ceiling,
+        heap_used: 0,
+        input_used: 0,
+        output_used: 0,
+        fault: Failure::Clear,
+    }
 }
 
-pub fn input_used(host: &State) -> usize { host.input_used }
+pub fn input_used(host: &State) -> usize {
+    host.input_used
+}
 pub fn reserve_input(host: &mut State, used: usize) -> bool {
-    if used < host.input_used || used > 65536 { return false; }
+    if used < host.input_used || used > 65536 {
+        return false;
+    }
     host.input_used = used;
     true
 }
@@ -207,23 +217,157 @@ pub fn invoke(
     effect(quote, true, space.heap_bytes as u64)
 }
 
-pub fn invoke_image(
-    number: u32, argument: u64, budget: u64, host: &mut State, space: &mut Layout,
-    backing: &mut [u8], published: &mut [u8], image: &[u8], view: &View,
+fn blob_size(data: &[u8], header: usize) -> Option<usize> {
+    if header > data.len() || data.len() - header < 7 || data[header + 2] != 1 {
+        return None;
+    }
+    let id = (data[header] as u16) << 8 | data[header + 1] as u16;
+    if id != pointer_abi::type_id(Kind::Blob) {
+        return None;
+    }
+    Some(((data[header + 3] as usize) << 24)
+        | ((data[header + 4] as usize) << 16)
+        | ((data[header + 5] as usize) << 8)
+        | data[header + 6] as usize)
+}
+
+fn hash_blob(
+    number: u32,
+    argument: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
 ) -> Effect {
+    host.fault = Failure::Clear;
+    let literal = argument < 1048576;
+    let mut first: usize = 0;
+    let mut length: usize = 0;
+    if literal {
+        let cell = match baseline_image::pointer(&image, &view, argument) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+            }
+        };
+        first = cell.start;
+        length = match blob_size(&image, first) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+            }
+        };
+        if cell.end - first != length + 39 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+    } else {
+        if !owned(&host, argument, 7) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        let header = match baseline_memory::offset(&space, argument, 7) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+        length = match blob_size(&backing, header) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+            }
+        };
+        if !owned(&host, argument, length + 39) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+    }
+    let quote = 16 + length as u64;
+    if quote > budget {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if !literal {
+        first = match baseline_memory::offset(&space, argument, length + 39) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+        let valid = match pointer_abi::open_range(&backing, first, first + length + 39) {
+            Some(v) => true,
+            None => false,
+        };
+        if !valid {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+    }
+    let digest = if literal {
+        digest_syscall::apply(number, &image, first + 7, first + 7 + length)
+    } else {
+        digest_syscall::apply(number, &backing, first + 7, first + 7 + length)
+    };
+    let hashed = match digest {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let mut tlv = [0u8; 71];
+    let size = pointer_abi::encode(Kind::Blob, &hashed, 32, &mut tlv);
+    if size != Some(71) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    publish_bytes(&tlv, 0, 71, quote, &mut host, &space, &mut backing)
+}
+
+pub fn invoke_image(
+    number: u32,
+    argument: u64,
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    published: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if digest_syscall::handles(number) {
+        return hash_blob(number, argument, budget, &mut host, &space, &mut backing, &image, &view);
+    }
     if (number != 0x77 && number != 0xe0) || argument == 0 || argument >= 1048576 {
         return invoke(number, argument, budget, &mut host, &mut space, &backing, &mut published);
     }
     host.fault = Failure::Clear;
     let cell = match baseline_image::pointer(&image, &view, argument) {
-        Some(v) => v, None => { return pointer_failure(&mut host, Failure::NoritoInvalid, 0); }
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
     };
     let length = cell.end - cell.start;
-    if length < 39 { return pointer_failure(&mut host, Failure::NoritoInvalid, 0); }
+    if length < 39 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
     let payload = length - 39;
     let quote = 16 + if number == 0x77 { payload as u64 } else { length as u64 };
-    if budget < quote { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
-    if number == 0x77 { return effect(quote, true, payload as u64); }
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if number == 0x77 {
+        return effect(quote, true, payload as u64);
+    }
+    publish_bytes(&image, cell.start, length, quote, &mut host, &space, &mut backing)
+}
+
+fn publish_bytes(
+    source: &[u8],
+    first: usize,
+    length: usize,
+    quote: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
     let aligned = (host.input_used + 7) & !7usize;
     let spill = length > 65536 - aligned;
     let reserve = (length + 7) & !7usize;
@@ -232,9 +376,14 @@ pub fn invoke_image(
             return pointer_failure(&mut host, Failure::OutOfMemory, quote);
         }
         0x100000 + host.heap_used as u64
-    } else { 0x200000 + aligned as u64 };
+    } else {
+        0x200000 + aligned as u64
+    };
     let dest = match baseline_memory::offset(&space, address, length) {
-        Some(n) => n, None => { return pointer_failure(&mut host, Failure::Workspace, 0); }
+        Some(n) => n,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
     };
     if dest > backing.len() || length > backing.len() - dest {
         return pointer_failure(&mut host, Failure::Workspace, 0);
@@ -243,10 +392,14 @@ pub fn invoke_image(
     while i < length
         decreases length - i
     {
-        backing[dest + i] = image[cell.start + i];
+        backing[dest + i] = source[first + i];
         i += 1;
     }
-    if spill { host.heap_used += reserve; } else { host.input_used = aligned + length; }
+    if spill {
+        host.heap_used += reserve;
+    } else {
+        host.input_used = aligned + length;
+    }
     effect(quote, true, address)
 }
 
@@ -355,4 +508,14 @@ fn input_allocation_prefix_cannot_shrink_or_exceed_the_guest_region() {
     let overflow = reserve_input(&mut host, 65537);
     let size = input_used(&host);
     assert valid && !stale && !overflow && size == 33;
+}
+
+pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64> {
+    if host.heap_used > space.heap_bytes || space.heap_bytes - host.heap_used < 8 {
+        host.fault = Failure::OutOfMemory;
+        return None;
+    }
+    let address = 0x100000 + host.heap_used as u64;
+    host.heap_used += 8;
+    Some(address)
 }

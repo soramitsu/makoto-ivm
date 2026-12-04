@@ -1,0 +1,88 @@
+"""Run signed Rust contract artifacts in the Makoto baseline IVM."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+
+
+def dependency_graph(root):
+    deps = root.parent
+    fingerprints = deps.parent / ".fingerprint"
+    chosen = {}
+    queue = [root.stem.removeprefix("lib")]
+    while queue:
+        build = queue.pop()
+        name = build.rsplit("-", 1)[0]
+        if build in chosen:
+            continue
+        chosen[build] = name
+        fp = fingerprints / build
+        record = fp / ("lib-" + name + ".json")
+        if not record.is_file():
+            continue
+        for _, crate, _, stamp in json.loads(record.read_bytes())["deps"]:
+            if crate not in {"ivm_abi", "iroha_data_model", "iroha_crypto", "norito", "iroha_allocation"}:
+                continue
+            stamp_hex = stamp.to_bytes(8, "little").hex()
+            for candidate in fingerprints.glob("*/lib-" + crate):
+                if candidate.read_text().strip() == stamp_hex:
+                    queue.append(candidate.parent.name)
+                    break
+    return {crate: deps / ("lib" + build + ".rlib") for build, crate in chosen.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iroha", type=Path, required=True)
+    parser.add_argument("--ivm-rlib", type=Path, required=True)
+    parser.add_argument("--kamotsu", type=Path, required=True)
+    parser.add_argument("--rustc", default="rustc")
+    parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
+    parser.add_argument("--compiler-rustc", default="rustc")
+    args = parser.parse_args()
+    root = args.iroha.resolve(strict=True)
+    ivm = args.ivm_rlib.resolve(strict=True)
+    fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
+    start = fixture.index("fn contract_artifact() -> Vec<u8> {")
+    end = fixture.index("\n}", start) + 2
+    package = HERE / "contracts"
+    with tempfile.TemporaryDirectory() as temp:
+        build = Path(temp)
+        combined = build / "contracts.rs"
+        combined.write_text((HERE / "contracts.rs").read_text() + "\n" + fixture[start:end] + "\n")
+        cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
+        for name, path in dependency_graph(ivm).items():
+            cmd += ["--extern", f"{name}={path}"]
+        binary = build / "rust-contracts"
+        subprocess.run([*cmd, combined, "-o", binary], check=True)
+        stock = subprocess.run([binary], capture_output=True)
+        if stock.returncode:
+            raise ValueError(stock.stderr.decode())
+        wanted = int(stock.stderr.splitlines()[-1])
+    subprocess.run([args.kamotsu.resolve(strict=True), "--package", package, "build"], check=True)
+    actual = subprocess.run([package / "target/debug/contract_cases"], input=stock.stdout,
+                            capture_output=True, env={**os.environ, "PATH": ""})
+    if actual.returncode or actual.stdout.strip() != str(wanted).encode():
+        raise ValueError((actual.returncode, actual.stdout, actual.stderr))
+    print(f"{wanted} Rust signed contract executions and controls matched checked-native Makoto.", flush=True)
+    if args.compiler_deps:
+        deps = args.compiler_deps.resolve(strict=True)
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "contract-interpreter"
+            cmd = [args.compiler_rustc, "--edition=2024", "-O", "-L", f"dependency={deps}"]
+            for crate in ["kamotsu", "makoto_core", "makoto_interp"]:
+                rlib, = deps.glob(f"lib{crate}-*.rlib")
+                cmd += ["--extern", f"{crate}={rlib}"]
+            subprocess.run([*cmd, HERE / "contract_interpreter.rs", "-o", binary], check=True)
+            result = subprocess.run([binary, package], input=stock.stdout, capture_output=True)
+            if result.returncode or result.stdout.strip() != str(wanted).encode():
+                raise ValueError((result.returncode, result.stdout, result.stderr))
+            print(f"{wanted} Rust signed contract executions and controls matched the Makoto reference interpreter.")
+
+
+if __name__ == "__main__":
+    main()

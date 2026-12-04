@@ -1,0 +1,50 @@
+use baseline_host::State;
+use baseline_memory::Layout;
+use baseline_run::Machine;
+use baseline_run::Stop;
+use baseline_host::Failure;
+use baseline_image::View;
+use baseline_image::Segment;
+use contract_binding::Binding;
+use contract_binding::Selected;
+use literal_admission::LiteralStatus;
+use program_header::Profile;
+use byteorder::Endian;
+
+/// A complete Unit result is visible only after a successful protected outer return.
+pub enum Stage {
+    Refused,
+    Bytecode,
+    RequiresHost,
+    Workspace,
+    Execution,
+    BadReturn,
+    InvalidResult,
+    Returned,
+}
+
+pub struct Outcome {
+    pub binding: Binding,
+    pub stage: Stage,
+    pub stop: Stop,
+}
+
+/// Authenticate and execute one bounded public contract entry on a fresh invocation. The caller
+/// supplies its selected ledger registration and admitted manifest signer, and retains initial PC,
+/// guest state and host publications if the image or supported authority scope is refused.
+pub fn run(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Outcome;

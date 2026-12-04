@@ -1,0 +1,273 @@
+//! Execute stock Rust signed contract fixtures and emit exclusively public comparison records.
+//! The harness prepends the original contract_artifact function from Iroha's binding test.
+use ivm::{IvmProfileId, Memory, VMError, VmTrap};
+use std::io::{self, Write};
+
+fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Result<()> {
+    let verified = if mutation == 9 {
+        let reason =
+            ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap_err();
+        assert!(
+            reason
+                .to_string()
+                .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
+        );
+        ivm::verify_contract_artifact_for_profile(
+            &contract_artifact(),
+            IvmProfileId::BASELINE_ABI_V1,
+        )
+        .unwrap()
+    } else {
+        ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1).unwrap()
+    };
+    let keys = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+    let budget = iroha_allocation::AllocationBudget::new(10_485_760);
+    let _scratch = budget.try_reserve_bytes(8_388_608).unwrap();
+    let ctx = norito::core::DecodeBudgetContext::try_new_owned(
+        norito::DecodeLimits::new(16_384, 1_048_576, 16_384, 8_388_608, 256),
+        &budget,
+    )
+    .unwrap();
+    let mut manifest = verified.manifest.clone();
+    if mutation == 9 {
+        manifest.code_hash = Some(ivm::contract_code_hash(image));
+    }
+    if mutation == 6 {
+        manifest.compiler_fingerprint = Some("another compiler".to_owned());
+    }
+    let signed = manifest.try_signed(&ctx, 1_048_576, &keys).unwrap();
+    let mut frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
+    let prov = signed.provenance.as_ref().unwrap();
+    prov.signature.verify(&prov.signer, &frame).unwrap();
+    let mut signature = prov.signature.payload().to_vec();
+    let mut public = prov.signer.to_bytes().1.to_vec();
+    let mut hash = ivm::contract_code_hash(image).as_ref().to_vec();
+    let mut bytes = image.to_vec();
+    let mut name = b"run".to_vec();
+    match mutation {
+        1 => signature[39] ^= 1,
+        2 => {
+            public = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .to_bytes()
+                .1
+                .to_vec()
+        }
+        3 => hash[0] ^= 1,
+        4 => bytes[8] ^= 1,
+        5 => frame[31] ^= 1,
+        7 => name = b"absent".to_vec(),
+        _ => {}
+    }
+    let mut vm = ivm::IVM::new(100);
+    vm.memory.set_heap_max_limit(256).unwrap();
+    vm.memory.set_heap_limit(256).unwrap();
+    vm.set_gas_limit(gas);
+    let status = match mutation {
+        1 | 2 => {
+            let verifier =
+                iroha_crypto::PublicKey::from_bytes(iroha_crypto::Algorithm::Ed25519, &public)
+                    .unwrap();
+            assert!(
+                iroha_crypto::Signature::from_bytes(&signature)
+                    .verify(&verifier, &frame)
+                    .is_err()
+            );
+            3
+        }
+        3 | 4 => {
+            assert_ne!(ivm::contract_code_hash(&bytes).as_ref(), hash.as_slice());
+            4
+        }
+        5 => {
+            assert!(prov.signature.verify(&prov.signer, &frame).is_err());
+            5
+        }
+        6 => {
+            assert_ne!(
+                verified.manifest.compiler_fingerprint,
+                signed.compiler_fingerprint
+            );
+            5
+        }
+        7 => {
+            let mut selected = ivm::IVM::new(100);
+            selected
+                .load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+            assert!(selected.select_entrypoint("absent").is_err());
+            6
+        }
+        9 => 9,
+        8 => {
+            // Standalone Rust lacks live verifier authority. It first validates its call pointer.
+            let mut standalone = ivm::IVM::new(10_000);
+            standalone
+                .load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+            standalone.select_entrypoint("run").unwrap();
+            let missing = standalone.run().expect_err("invalid proof call must fail");
+            eprintln!("stock VERIFY_PROOF with empty r10: {missing:?}");
+            8
+        }
+        _ => {
+            vm.load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+            vm.select_entrypoint("run").unwrap();
+            match vm.run() {
+                Ok(()) => {
+                    assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+                    0
+                }
+                Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+                Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
+                Err(VMError::Trap(VmTrap::DecodeError)) => 10,
+                other => panic!("case {ordinal}, unexpected result {other:?}"),
+            }
+        }
+    };
+    let heap = vm.alloc_heap(0).unwrap() - Memory::HEAP_START;
+    let input = vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START;
+    let reg = |i| vm.register(i);
+    let mut out = io::stdout().lock();
+    for f in [
+        bytes.len() as u64,
+        frame.len() as u64,
+        name.len() as u64,
+        gas,
+        status,
+        vm.pc(),
+        vm.remaining_gas(),
+        vm.get_cycle_count(),
+        reg(1),
+        reg(5),
+        reg(10),
+        reg(11),
+        reg(12),
+        reg(13),
+        heap,
+        input,
+    ] {
+        out.write_all(&f.to_le_bytes())?;
+    }
+    for v in [&bytes, &frame, &name, &public, &signature, &hash] {
+        out.write_all(v)?;
+    }
+    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, 160)] {
+        let mut mem = vec![0; span];
+        vm.load_bytes(start, &mut mem).unwrap();
+        out.write_all(&mem)?;
+    }
+    Ok(())
+}
+
+fn workload(original: &[u8], instructions: &[u32], literal: Option<&[u8]>) -> Vec<u8> {
+    let mut bytes = original[..original.len() - 16].to_vec();
+    if let Some(data) = literal {
+        let tlv = ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, data).unwrap();
+        let pad = (4 - (bytes.len() - 49 + 24 + tlv.len()) % 4) % 4;
+        bytes.extend(b"LTLB");
+        for field in [1, pad, tlv.len()] {
+            bytes.extend((field as u32).to_le_bytes());
+        }
+        bytes.extend(24u64.to_le_bytes());
+        bytes.extend(tlv);
+        bytes.resize(bytes.len() + pad, 0);
+    }
+    for w in instructions {
+        bytes.extend(w.to_le_bytes());
+    }
+    bytes
+}
+fn main() -> io::Result<()> {
+    let original = contract_artifact();
+    let end = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
+    assert_eq!(
+        original[original.len() - 16..],
+        end.iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    let mut cases = 0;
+    let mut run = |image: &[u8], gas: u64, mutation: u64| -> io::Result<()> {
+        cases += 1;
+        signed_case(image, gas, mutation, cases)
+    };
+    run(&original, 10_000, 0)?;
+    if std::env::args().nth(1).as_deref() != Some("one") {
+        for gas in [0, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 24, 25] {
+            run(&original, gas, 0)?;
+        }
+        for mutation in 1..=7 {
+            run(&original, 10_000, mutation)?;
+        }
+        for (n, length) in [
+            (0x90, 0),
+            (0x96, 1),
+            (0x97, 64),
+            (0x98, 127),
+            (0x99, 135),
+            (0x9a, 137),
+        ] {
+            let data = (0..length).map(|i| (i * 17 + 3) as u8).collect::<Vec<_>>();
+            let words = [vec![0x340a0000, 0x60000000 | n, 0x20050a00], end.to_vec()].concat();
+            let image = workload(&original, &words, Some(&data));
+            run(&image, 10_000, 0)?;
+            run(&image, 20, 0)?;
+        }
+        // These DefaultHost operations share the protected result-table allocation and leave
+        // the caller's protected registers intact. Exercise both SCALL encodings.
+        for (call, argument, literal) in [
+            (0xf0, 0x200a0009, None),
+            (0xf5, 0x200a0000, None),
+            (0xfe, 0x200a0000, None),
+            (0x77, 0x340a0000, Some(&b"ledger"[..])),
+            (0xe0, 0x340a0000, Some(&b"input"[..])),
+        ] {
+            for opcode in [0x60000000, 0x62000000] {
+                let words = [vec![argument, opcode | call, 0x20050a00], end.to_vec()].concat();
+                let image = workload(&original, &words, literal);
+                let control = if call == 0xfe { 9 } else { 0 };
+                run(&image, 10_000, control)?;
+                run(&image, 12, control)?;
+            }
+        }
+        let publish_then_measure = [
+            vec![0x340a0000, 0x600000e0, 0x62000077, 0x20050a00],
+            end.to_vec(),
+        ]
+        .concat();
+        run(
+            &workload(
+                &original,
+                &publish_then_measure,
+                Some(b"retained input view"),
+            ),
+            10_000,
+            0,
+        )?;
+        let chained = [
+            vec![0x340a0000, 0x60000096, 0x62000099, 0x20050a00],
+            end.to_vec(),
+        ]
+        .concat();
+        run(
+            &workload(&original, &chained, Some(b"hash an allocated Blob")),
+            10000,
+            0,
+        )?;
+        let wrong_count = [0x310c0000, 0x200a0c00, 0x200b0002, 0x48000100];
+        run(&workload(&original, &wrong_count, None), 10_000, 0)?;
+        let uninitialized = [0x200a0c00, 0x200b0001, 0x48000100];
+        run(&workload(&original, &uninitialized, None), 10_000, 0)?;
+        let wrong_value = [vec![0x20050001, 0x310c0500], end[1..].to_vec()].concat();
+        run(&workload(&original, &wrong_value, None), 10_000, 0)?;
+        let missing_host = [vec![0x600000f6], end.to_vec()].concat();
+        run(&workload(&original, &missing_host, None), 10_000, 8)?;
+    }
+    io::stdout().write_all(&0u64.to_le_bytes())?;
+    eprintln!("{cases}");
+    Ok(())
+}

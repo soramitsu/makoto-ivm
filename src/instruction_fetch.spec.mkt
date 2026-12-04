@@ -12,3 +12,6 @@ pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch;
 
 /// Read a guest PC relative to the fixed header in an immutable full image.
 pub fn read_image(code: &[u8], used: usize, header: usize, pc: u64) -> Fetch;
+
+/// Contract code words align to the first executable PC after the original CNTR and literals.
+pub fn read_segment(code: &[u8], used: usize, header: usize, first: usize, pc: u64) -> Fetch;

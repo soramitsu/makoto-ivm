@@ -1,0 +1,248 @@
+fn outcome(stage: Stage, stop: Stop) -> Outcome {
+    Outcome { binding: Binding::Accepted, stage: stage, stop: stop }
+}
+
+// Restrict this owner to one straight-line region with one protected return. No instruction
+// can install a different result table, link, or stack pointer. Other valid contracts are
+// deferred without touching state until their own call frames or ledger host are supplied.
+fn body(image: &[u8], used: usize, region: Segment) -> Stage {
+    let mut at = region.header + region.first;
+    if at == used {
+        return Stage::Bytecode;
+    }
+    while at < used
+        decreases used - at
+    {
+        let word = match byteorder::read_uint(&image, at, used, 4, Endian::Little) {
+            Some(v) => v as u32,
+            None => {
+                return Stage::Bytecode;
+            }
+        };
+        let op = word >> 24;
+        let rd = (word >> 16) & 255;
+        if at + 4 == used {
+            if word != 0x48000100 {
+                return Stage::Bytecode;
+            }
+        } else if op == 0x31 {
+            if rd != 12 || (word & 255) != 0 {
+                return Stage::Bytecode;
+            }
+        } else if op == 0x60 || op == 0x62 {
+            let n = if op == 0x60 { word & 255 } else { word & 0xffffff };
+            // This signed entry declares a complete, empty access set. COMMIT_OUTPUT
+            // has dynamic access in the stock contract classifier.
+            if !baseline_surface::allows(n, true) || n == 0xfe {
+                return Stage::Bytecode;
+            }
+            if !digest_syscall::handles(n) && !baseline_host::handles(n) {
+                return Stage::RequiresHost;
+            }
+        } else if (op >= 1 && op <= 42) || op == 0x34 || op == 0x35 {
+            if rd == 1 || rd == 12 || rd == 13 || rd == 31 {
+                return Stage::Bytecode;
+            }
+        } else {
+            return Stage::Bytecode;
+        }
+        at += 4;
+    }
+    Stage::Execution
+}
+
+fn debit(machine: &mut Machine, cost: u64) -> bool {
+    if cost > machine.gas {
+        return false;
+    }
+    machine.gas -= cost;
+    true
+}
+
+fn finish(
+    machine: &mut Machine,
+    space: &Layout,
+    backing: &[u8],
+    base: u64,
+    initialized: bool,
+    sentinel: u64,
+    limit: u64,
+) -> Outcome {
+    if machine.cycles >= limit {
+        return outcome(Stage::Execution, Stop::CycleLimit);
+    }
+    let price = match instruction_gas::cost(Profile::BaselineAbiV1, 0x48000100, 1) {
+        Some(v) => v,
+        None => {
+            return outcome(Stage::Execution, Stop::InvalidOpcode);
+        }
+    };
+    let return_fee = debit(&mut machine, price);
+    if !return_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    if machine.registers[1] != sentinel || machine.registers[11] != 1 {
+        return outcome(Stage::BadReturn, Stop::HostFault);
+    }
+    let node_fee = debit(&mut machine, 1);
+    if !node_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    let word_fee = debit(&mut machine, 8);
+    if !word_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    if !initialized || machine.registers[10] != base {
+        return outcome(Stage::BadReturn, Stop::HostFault);
+    }
+    let pos = match baseline_memory::offset(&space, base, 8) {
+        Some(v) => v,
+        None => {
+            return outcome(Stage::Workspace, Stop::MemoryFault);
+        }
+    };
+    let word = byteorder::read_uint(&backing, pos, backing.len(), 8, Endian::Little);
+    if word != Some(0) {
+        return outcome(Stage::InvalidResult, Stop::HostFault);
+    }
+    if machine.registers[31] != 0x300000 + space.stack_bytes as u64 {
+        return outcome(Stage::BadReturn, Stop::HostFault);
+    }
+    machine.pc = sentinel;
+    machine.cycles += 1;
+    machine.halted = true;
+    outcome(Stage::Returned, Stop::Halted)
+}
+
+pub fn run(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Outcome {
+    let mut selected = Selected { after_interface: 0, cycles: 0 };
+    let binding = contract_binding::select(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+        &mut selected,
+    );
+    if binding != Binding::Accepted {
+        return Outcome { binding: binding, stage: Stage::Refused, stop: Stop::FetchFault };
+    }
+    let mut view = baseline_image::raw(0);
+    let lit = baseline_image::contract(
+        &image,
+        used,
+        selected.after_interface,
+        selected.cycles,
+        &mut view,
+    );
+    if lit != LiteralStatus::Checked
+        || !baseline_image::assigned(&image, used, &view)
+        || !baseline_image::bindings(&image, used, &view) {
+        return outcome(Stage::Bytecode, Stop::FetchFault);
+    }
+    let region = baseline_image::segment(&view);
+    let admitted = body(&image, used, region);
+    if admitted != Stage::Execution {
+        return outcome(admitted, Stop::ExternalInstruction);
+    }
+    if machine.cycles != 0
+        || machine.pc != 0
+        || machine.halted
+        || space.vector_enabled
+        || !baseline_host::ready(&host, &space, &published) {
+        return outcome(Stage::Workspace, Stop::HostFault);
+    }
+    let size = baseline_memory::backing_size(&space);
+    let next = 0x100000 + baseline_host::heap_used(&host) as u64;
+    if (match size {
+        Some(n) => n > backing.len(),
+        None => true,
+    })
+        || (space.heap_bytes >= 8
+            && (match baseline_memory::offset(&space, next, 8) {
+                Some(n) => false,
+                None => true,
+            })) {
+        return outcome(Stage::Workspace, Stop::MemoryFault);
+    }
+    let sentinel = (used - region.header) as u64;
+    machine.pc = region.first as u64;
+    let allocation_fee = debit(&mut machine, 8);
+    if !allocation_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    let reserved = baseline_host::reserve_result_word(&mut host, &space);
+    let result_base = match reserved {
+        Some(v) => v,
+        None => {
+            return outcome(Stage::Execution, Stop::HostFault);
+        }
+    };
+    machine.registers[10] = 0;
+    machine.registers[11] = 0;
+    machine.registers[12] = result_base;
+    machine.registers[13] = 1;
+    machine.registers[31] = 0x300000 + space.stack_bytes as u64;
+    machine.registers[1] = sentinel;
+    let frame_fee = debit(&mut machine, 1);
+    if !frame_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    let mut initialized = false;
+    let mut left = (sentinel - machine.pc) / 4 - 1;
+    while left > 0
+        decreases left
+    {
+        let at = region.header + machine.pc as usize;
+        let writing = image[at + 3] == 0x31;
+        let stopped = baseline_run::admitted_step(
+            &view,
+            &image,
+            used,
+            &mut machine,
+            &mut space,
+            &mut backing,
+            &mut host,
+            &mut published,
+        );
+        if stopped != Stop::SliceComplete {
+            return outcome(Stage::Execution, stopped);
+        }
+        if writing {
+            initialized = true;
+        }
+        left -= 1;
+    }
+    finish(&mut machine, &space, &backing, result_base, initialized, sentinel, selected.cycles)
+}
+
+#[test]
+fn return_pointer_must_name_the_initialized_owned_word() {
+    let mut space = baseline_memory::windowed_layout(100, 16, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let mut vm = baseline_run::start_with_memory(100, &space);
+    vm.registers[1] = 7;
+    vm.registers[11] = 1;
+    let bytes = [0u8; 16];
+    let bad = finish(&mut vm, &space, &bytes, 0x100000, true, 7, 100);
+    assert mapped && bad.stage == Stage::BadReturn && !vm.halted;
+}

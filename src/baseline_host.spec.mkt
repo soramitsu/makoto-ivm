@@ -63,7 +63,6 @@ pub fn invoke(
     published: &mut [u8],
 ) -> Effect;
 
-
 /// Number of INPUT bytes installed by the invocation's aligned host allocator.
 pub fn input_used(host: &State) -> usize;
 /// Reserve the prefix previously allocated by the invocation owner before calling the guest.
@@ -71,6 +70,16 @@ pub fn reserve_input(host: &mut State, used: usize) -> bool;
 
 /// Handle a syscall on the original immutable image whose view was validated by the load entry.
 pub fn invoke_image(
-    number: u32, argument: u64, budget: u64, host: &mut State, space: &mut Layout,
-    backing: &mut [u8], published: &mut [u8], image: &[u8], view: &View,
+    number: u32,
+    argument: u64,
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    published: &mut [u8],
+    image: &[u8],
+    view: &View,
 ) -> Effect;
+
+/// Allocate the protected root's aligned result word after its owner debits the call-table fee.
+pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64>;

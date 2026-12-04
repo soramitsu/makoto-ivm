@@ -1,0 +1,5 @@
+use sha3::Algorithm;
+/// Original DefaultHost Blob digest syscalls with a 32-byte Blob result.
+pub fn handles(number: u32) -> bool;
+/// Hash the exact payload range according to the selected stock syscall.
+pub fn apply(number: u32, data: &[u8], start: usize, end: usize) -> Option<[u8; 32]>;
