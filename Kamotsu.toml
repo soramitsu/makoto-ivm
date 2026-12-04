@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "contract_run", "vector_instructions", "crypto_instructions"]
+modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "signature_syscall", "contract_run", "vector_instructions", "crypto_instructions"]
 
 [dependencies]
 byteorder = { path = "../byteorder" }
@@ -18,3 +18,6 @@ sha3 = { path = "../sha3" }
 sm3 = { path = "../sm3" }
 blake2 = { path = "../blake2" }
 keccak = { path = "../keccak" }
+ed25519_dalek = { path = "../ed25519_dalek" }
+k256 = { path = "../k256" }
+ml_dsa = { path = "../ml_dsa" }

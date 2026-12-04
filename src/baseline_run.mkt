@@ -421,21 +421,38 @@ fn execute(
                 return Stop::UnknownSyscall;
             }
             if !host_enabled
-                || (!baseline_host::handles(number) && !digest_syscall::handles(number)) {
+                || (number != signature_syscall::NUMBER
+                    && !baseline_host::handles(number)
+                    && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = baseline_host::invoke_image(
-                number,
-                argument,
-                machine.gas - price,
-                &mut host,
-                &mut space,
-                &mut backing,
-                &mut published,
-                &code,
-                &view,
-            );
+            let change = if number == signature_syscall::NUMBER {
+                let args = [argument, reg(&machine, 11), reg(&machine, 12), reg(&machine, 13)];
+                let verified = baseline_host::signature(
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                );
+                verified
+            } else {
+                let invoked = baseline_host::invoke_image(
+                    number,
+                    argument,
+                    machine.gas - price,
+                    &mut host,
+                    &mut space,
+                    &mut backing,
+                    &mut published,
+                    &code,
+                    &view,
+                );
+                invoked
+            };
             if host.fault == Failure::Workspace {
                 return Stop::HostFault;
             }

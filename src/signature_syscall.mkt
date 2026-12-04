@@ -1,0 +1,66 @@
+pub fn verify(
+    scheme: u64,
+    message: &[u8],
+    start: usize,
+    end: usize,
+    key: &[u8; 1952],
+    key_len: usize,
+    sig: &[u8; 3309],
+    sig_len: usize,
+) -> bool {
+    if start > end || end > message.len() {
+        return false;
+    }
+    if scheme == 3 {
+        let empty = [0u8; 0];
+        return key_len == 1952
+            && sig_len == 3309
+            && mldsa65::verify_range(&key, &message, start, end, &empty, 0, &sig);
+    }
+    if sig_len != 64 || (scheme != 1 && scheme != 2) {
+        return false;
+    }
+    let mut compact = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        compact[i] = sig[i];
+        i += 1;
+    }
+    if scheme == 1 {
+        if key_len != 32 {
+            return false;
+        }
+        let mut public_key = [0u8; 32];
+        i = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            public_key[i] = key[i];
+            i += 1;
+        }
+        return ed25519_dalek::verify_prime_order_range(&public_key, &compact, &message, start, end);
+    }
+    if key_len != 33 {
+        return false;
+    }
+    let digest = match digest_syscall::apply(0x96, &message, start, end) {
+        Some(x) => x,
+        None => {
+            return false;
+        }
+    };
+    secp256k1::verify_prehash(&key, key_len, &digest, &compact)
+}
+
+#[test]
+fn unknown_schemes_and_wrong_widths_return_false() {
+    let message = [42u8; 1];
+    let key = [0u8; 1952];
+    let sig = [0u8; 3309];
+    let unknown = verify(257, &message, 0, 1, &key, 32, &sig, 64);
+    let wrong_size = verify(2, &message, 0, 1, &key, 65, &sig, 64);
+    let reversed = verify(3, &message, 1, 0, &key, 1952, &sig, 3309);
+    assert !unknown && !wrong_size && !reversed;
+}

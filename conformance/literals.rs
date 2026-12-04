@@ -3,6 +3,8 @@ use ivm::pointer_abi::{PointerType, encode_tlv};
 use ivm::{IVM, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
 use std::io::{self, Write};
 
+mod signature_cases;
+
 const HALT: u32 = 0x4900_0000;
 const PUBLISH: u32 = 0x6000_00e0;
 const LEN: u32 = 0x6200_0077;
@@ -14,7 +16,6 @@ fn op(code: u8, dest: u8, source: u8, arg: u8) -> u32 {
     u32::from_be_bytes([code, dest, source, arg])
 }
 fn image(words: &[u32], blob: usize) -> Vec<u8> {
-    let mut bytes = ProgramMetadata::default().encode_for_profile(IvmProfileId::BASELINE_ABI_V1, 0);
     let data = [
         (0, encode_tlv(PointerType::Blob, &vec![0xad; blob]).unwrap()),
         (1, 0xfeed_0194_39ad_7889u64.to_le_bytes().to_vec()),
@@ -22,6 +23,11 @@ fn image(words: &[u32], blob: usize) -> Vec<u8> {
         (0, encode_tlv(PointerType::AccountId, b"opaque").unwrap()),
         (0, encode_tlv(PointerType::NoritoBytes, b"").unwrap()),
     ];
+    image_with_literals(words, &data)
+}
+
+fn image_with_literals(words: &[u32], data: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut bytes = ProgramMetadata::default().encode_for_profile(IvmProfileId::BASELINE_ABI_V1, 0);
     let length: usize = data.iter().map(|(_, v)| v.len()).sum();
     let mut target = 16 + 8 * data.len();
     let pad = (4 - (target + length) % 4) % 4;
@@ -29,7 +35,7 @@ fn image(words: &[u32], blob: usize) -> Vec<u8> {
     for v in [data.len(), pad, length] {
         bytes.extend((v as u32).to_le_bytes());
     }
-    for (kind, value) in &data {
+    for (kind, value) in data {
         bytes.extend(((*kind as u64) << 56 | target as u64).to_le_bytes());
         target += value.len();
     }
@@ -48,7 +54,13 @@ struct Oracle<W> {
     cases: usize,
 }
 impl<W: Write> Oracle<W> {
-    fn run(&mut self, artifact: &[u8], gas: u64, input: usize, heap: u64) -> io::Result<()> {
+    fn run(
+        &mut self,
+        artifact: &[u8],
+        gas: u64,
+        input: usize,
+        heap: u64,
+    ) -> io::Result<(u64, u64)> {
         let mut vm = IVM::new(100);
         vm.memory.set_heap_max_limit(heap.max(256)).unwrap();
         vm.memory.set_heap_limit(heap).unwrap();
@@ -109,7 +121,7 @@ impl<W: Write> Oracle<W> {
             self.out.write_all(&data)?;
         }
         self.cases += 1;
-        Ok(())
+        Ok((status, vm.register(10)))
     }
 }
 
@@ -118,6 +130,11 @@ fn main() -> io::Result<()> {
         out: io::stdout().lock(),
         cases: 0,
     };
+    if std::env::args().nth(1).as_deref() == Some("--signatures") {
+        signature_cases::run(&mut o)?;
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
     let ptr = |r, i| op(0x34, r, 0, i);
     let scalar = |r| op(0x35, r, 0, 1);
     let programs = [

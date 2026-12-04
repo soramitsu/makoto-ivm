@@ -118,6 +118,9 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             match vm.run() {
                 Ok(()) => {
                     assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+                    if mutation == 10 || mutation == 11 {
+                        assert_eq!(vm.register(5), u64::from(mutation == 10));
+                    }
                     0
                 }
                 Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
@@ -163,16 +166,30 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
 }
 
 fn workload(original: &[u8], instructions: &[u32], literal: Option<&[u8]>) -> Vec<u8> {
+    let literals: Vec<_> = literal
+        .into_iter()
+        .map(|v| ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, v).unwrap())
+        .collect();
+    literal_workload(original, instructions, &literals)
+}
+
+fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = original[..original.len() - 16].to_vec();
-    if let Some(data) = literal {
-        let tlv = ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, data).unwrap();
-        let pad = (4 - (bytes.len() - 49 + 24 + tlv.len()) % 4) % 4;
+    if !literals.is_empty() {
+        let mut offset = 16 + 8 * literals.len();
+        let length: usize = literals.iter().map(Vec::len).sum();
+        let pad = (4 - (bytes.len() - 49 + offset + length) % 4) % 4;
         bytes.extend(b"LTLB");
-        for field in [1, pad, tlv.len()] {
+        for field in [literals.len(), pad, length] {
             bytes.extend((field as u32).to_le_bytes());
         }
-        bytes.extend(24u64.to_le_bytes());
-        bytes.extend(tlv);
+        for tlv in literals {
+            bytes.extend((offset as u64).to_le_bytes());
+            offset += tlv.len();
+        }
+        for tlv in literals {
+            bytes.extend(tlv);
+        }
         bytes.resize(bytes.len() + pad, 0);
     }
     for w in instructions {
@@ -258,10 +275,61 @@ fn main() -> io::Result<()> {
             10000,
             0,
         )?;
+        for (scheme, alg) in [
+            (1u32, iroha_crypto::Algorithm::Ed25519),
+            (2, iroha_crypto::Algorithm::Secp256k1),
+            (3, iroha_crypto::Algorithm::MlDsa),
+        ] {
+            let signing = iroha_crypto::KeyPair::from_seed(vec![scheme as u8; 32], alg);
+            let message = b"signed contract signature precompile";
+            let expected = iroha_crypto::Signature::new(signing.private_key(), message);
+            for authentic in [true, false] {
+                let mut sig = expected.payload().to_vec();
+                if !authentic {
+                    sig[0] ^= 1;
+                }
+                let literals: Vec<_> = [
+                    message.as_slice(),
+                    sig.as_slice(),
+                    signing.public_key().to_bytes().1,
+                ]
+                .into_iter()
+                .map(|bytes| {
+                    ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, bytes)
+                        .unwrap()
+                })
+                .collect();
+                let words = [
+                    vec![
+                        0x20080c00,
+                        0x340a0000,
+                        0x340b0001,
+                        0x340c0002,
+                        0x200d0000 | scheme,
+                        0x620000fc,
+                        0x20050a00,
+                        0x200c0800,
+                    ],
+                    end.to_vec(),
+                ]
+                .concat();
+                let image = literal_workload(&original, &words, &literals);
+                run(&image, 10000, if authentic { 10 } else { 11 })?;
+                run(&image, 30, 0)?;
+            }
+        }
         let wrong_count = [0x310c0000, 0x200a0c00, 0x200b0002, 0x48000100];
         run(&workload(&original, &wrong_count, None), 10_000, 0)?;
         let uninitialized = [0x200a0c00, 0x200b0001, 0x48000100];
         run(&workload(&original, &uninitialized, None), 10_000, 0)?;
+        // Reuse the live r12 for an independent store, then return the original but
+        // unwritten allocation. The initialized word belongs to the frame, not the register.
+        let other_store = [
+            vec![0x20080c00, 0x200c0c08, 0x310c0000, 0x200c0800],
+            end[1..].to_vec(),
+        ]
+        .concat();
+        run(&workload(&original, &other_store, None), 10_000, 0)?;
         let wrong_value = [vec![0x20050001, 0x310c0500], end[1..].to_vec()].concat();
         run(&workload(&original, &wrong_value, None), 10_000, 0)?;
         let missing_host = [vec![0x600000f6], end.to_vec()].concat();

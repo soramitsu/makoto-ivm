@@ -1,0 +1,15 @@
+/// The stock baseline ABI number for VERIFY_SIGNATURE.
+pub const NUMBER: u32 = 0xfc;
+
+/// Verify the three signature schemes selected by the baseline IVM. The message
+/// is the indicated initialized range of a checked Blob.
+pub fn verify(
+    scheme: u64,
+    message: &[u8],
+    start: usize,
+    end: usize,
+    key: &[u8; 1952],
+    key_len: usize,
+    sig: &[u8; 3309],
+    sig_len: usize,
+) -> bool;

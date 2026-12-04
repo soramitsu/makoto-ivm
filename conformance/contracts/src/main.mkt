@@ -148,7 +148,7 @@ fn main() -> u8
             println();
             return 0;
         }
-        if length > 4096 {
+        if length > 8192 {
             return 1;
         }
         let mut fields = [0u64; 16];
@@ -160,7 +160,7 @@ fn main() -> u8
             fields[i] = number();
             i += 1;
         }
-        let mut image = [0u8; 4096];
+        let mut image = [0u8; 8192];
         let mut frame = [0u8; 1024];
         let mut name = [0u8; 32];
         let mut key = [0u8; 32];

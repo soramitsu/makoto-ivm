@@ -3,7 +3,7 @@ fn outcome(stage: Stage, stop: Stop) -> Outcome {
 }
 
 // Restrict this owner to one straight-line region with one protected return. No instruction
-// can install a different result table, link, or stack pointer. Other valid contracts are
+// can replace the host-owned result allocation, link, or stack pointer. Other contracts are
 // deferred without touching state until their own call frames or ledger host are supplied.
 fn body(image: &[u8], used: usize, region: Segment) -> Stage {
     let mut at = region.header + region.first;
@@ -36,11 +36,13 @@ fn body(image: &[u8], used: usize, region: Segment) -> Stage {
             if !baseline_surface::allows(n, true) || n == 0xfe {
                 return Stage::Bytecode;
             }
-            if !digest_syscall::handles(n) && !baseline_host::handles(n) {
+            if n != signature_syscall::NUMBER
+                && !digest_syscall::handles(n)
+                && !baseline_host::handles(n) {
                 return Stage::RequiresHost;
             }
         } else if (op >= 1 && op <= 42) || op == 0x34 || op == 0x35 {
-            if rd == 1 || rd == 12 || rd == 13 || rd == 31 {
+            if rd == 1 || rd == 31 {
                 return Stage::Bytecode;
             }
         } else {
@@ -213,7 +215,10 @@ pub fn run(
         decreases left
     {
         let at = region.header + machine.pc as usize;
-        let writing = image[at + 3] == 0x31;
+        // STORE64 in this entry writes through r12 with zero displacement. Guest code may
+        // reuse r12 for syscall arguments. Only a completed store to the original result
+        // allocation initializes the public result word.
+        let writing = image[at + 3] == 0x31 && machine.registers[12] == result_base;
         let stopped = baseline_run::admitted_step(
             &view,
             &image,

@@ -83,3 +83,15 @@ pub fn invoke_image(
 
 /// Allocate the protected root's aligned result word after its owner debits the call-table fee.
 pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64>;
+
+/// Quote and execute stock VERIFY_SIGNATURE with the original four public registers.
+/// Callers must have validated the memory workspace and immutable program image.
+pub fn signature(
+    args: [u64; 4],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

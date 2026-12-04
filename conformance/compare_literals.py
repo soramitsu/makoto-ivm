@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from compare_contracts import dependency_graph
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -14,6 +16,7 @@ def main():
     parser.add_argument("--compiler-deps", required=True, type=Path)
     parser.add_argument("--iroha-rustc", default="rustc")
     parser.add_argument("--makoto-rustc", default="rustc")
+    parser.add_argument("--signatures", action="store_true", help="exercise the three VERIFY_SIGNATURE schemes")
     args = parser.parse_args()
     rust_ivm = args.ivm_rlib.resolve(strict=True)
     compiler = args.kamotsu.resolve(strict=True)
@@ -24,7 +27,7 @@ def main():
         oracle = Path(tmp) / "stock-ivm"
         interpreted = Path(tmp) / "literal-interpreter"
         subprocess.run([args.iroha_rustc, "--edition=2024", "-L", f"dependency={rust_ivm.parent}",
-                        "--extern", f"ivm={rust_ivm}", HERE / "literals.rs", "-o", oracle], check=True)
+                        "--extern", f"ivm={rust_ivm}", "--extern", f"iroha_crypto={dependency_graph(rust_ivm)['iroha_crypto']}", HERE / "literals.rs", "-o", oracle], check=True)
         build = [args.makoto_rustc, "--edition=2024", "-O", "-L", f"dependency={deps}"]
         for crate in ["kamotsu", "makoto_core", "makoto_interp"]:
             libs = list(deps.glob(f"lib{crate}-*.rlib"))
@@ -32,7 +35,7 @@ def main():
                 raise ValueError(f"expected one {crate} rlib from this compiler build, found {libs}")
             build.extend(["--extern", f"{crate}={libs[0]}"])
         subprocess.run([*build, HERE / "literal_interpreter.rs", "-o", interpreted], check=True, cwd=deps)
-        stock = subprocess.run([oracle], check=True, capture_output=True)
+        stock = subprocess.run([oracle, *(["--signatures"] if args.signatures else [])], check=True, capture_output=True)
         count = int(stock.stderr.splitlines()[-1])
         for name, run in [
             ("checked native", [package / "target/debug/literal_cases"]),
