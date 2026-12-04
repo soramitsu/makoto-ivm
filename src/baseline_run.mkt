@@ -124,7 +124,21 @@ pub fn run(
 ) -> Stop {
     let mut space = baseline_memory::windowed_layout(0, 0, false);
     let mut empty = [0u8; 1];
-    execute(&code, used, &mut machine, max_cycles, step_limit, &mut space, &mut empty, false)
+    let mut host = baseline_host::start(0);
+    let mut published = [0u8; 1];
+    execute(
+        &code,
+        used,
+        &mut machine,
+        max_cycles,
+        step_limit,
+        &mut space,
+        &mut empty,
+        false,
+        &mut host,
+        &mut published,
+        false,
+    )
 }
 
 pub fn run_with_memory(
@@ -145,7 +159,85 @@ pub fn run_with_memory(
         space.fault_address = 0;
         return Stop::MemoryFault;
     }
-    execute(&code, used, &mut machine, max_cycles, step_limit, &mut space, &mut backing, true)
+    let mut host = baseline_host::start(0);
+    let mut published = [0u8; 1];
+    execute(
+        &code,
+        used,
+        &mut machine,
+        max_cycles,
+        step_limit,
+        &mut space,
+        &mut backing,
+        true,
+        &mut host,
+        &mut published,
+        false,
+    )
+}
+
+fn standalone_calls(code: &[u8], used: usize) -> Stop {
+    if used > code.len() || used > 1048576 || used % 4 != 0 {
+        return Stop::FetchFault;
+    }
+    let mut at: usize = 0;
+    while at < used
+        decreases used - at
+    {
+        let op = code[at + 3];
+        if op == 96 || op == 98 {
+            let mut number = code[at] as u32;
+            if op == 98 {
+                number |= (code[at + 1] as u32) << 8 | (code[at + 2] as u32) << 16;
+            }
+            if !baseline_surface::allows(number, false) {
+                if baseline_surface::allows(number, true) {
+                    return Stop::GenericSyscallNotAllowed;
+                }
+                return Stop::UnknownSyscall;
+            }
+        }
+        at += 4;
+    }
+    Stop::SliceComplete
+}
+
+pub fn run_with_host(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop {
+    let admitted = standalone_calls(&code, used);
+    if admitted != Stop::SliceComplete {
+        return admitted;
+    }
+    let fits = match baseline_memory::backing_size(&space) {
+        Some(n) => n <= backing.len(),
+        None => false,
+    };
+    if !fits || !baseline_host::ready(&host, &space, &published) {
+        host.fault = Failure::Workspace;
+        return Stop::HostFault;
+    }
+    execute(
+        &code,
+        used,
+        &mut machine,
+        max_cycles,
+        step_limit,
+        &mut space,
+        &mut backing,
+        true,
+        &mut host,
+        &mut published,
+        true,
+    )
 }
 
 fn execute(
@@ -157,6 +249,9 @@ fn execute(
     space: &mut Layout,
     backing: &mut [u8],
     memory_enabled: bool,
+    host: &mut State,
+    published: &mut [u8],
+    host_enabled: bool,
 ) -> Stop {
     if used > code.len() {
         return Stop::FetchFault;
@@ -188,25 +283,57 @@ fn execute(
         };
         let arithmetic = op >= 1 && op <= 42;
         let control = op >= 64 && op <= 74;
-        if op == 96 || op == 98 {
+        let syscall = op == 96 || op == 98;
+        if syscall {
             if machine.gas < price {
                 return Stop::OutOfGas;
             }
             let number = if op == 96 { word & 255 } else { word & 0xffffff };
-            if baseline_surface::allows(number, false) {
+            if !baseline_surface::allows(number, false) {
+                machine.gas -= price;
+                if baseline_surface::allows(number, true) {
+                    return Stop::GenericSyscallNotAllowed;
+                }
+                return Stop::UnknownSyscall;
+            }
+            if !host_enabled || !baseline_host::handles(number) {
                 return Stop::ExternalInstruction;
             }
+            let argument = reg(&machine, 10);
+            let change = baseline_host::invoke(
+                number,
+                argument,
+                machine.gas - price,
+                &mut host,
+                &mut space,
+                &backing,
+                &mut published,
+            );
+            if host.fault == Failure::Workspace {
+                return Stop::HostFault;
+            }
             machine.gas -= price;
-            return Stop::UnknownSyscall;
+            machine.gas -= change.charge;
+            if host.fault == Failure::OutOfGas {
+                return Stop::OutOfGas;
+            }
+            if host.fault != Failure::Clear {
+                return Stop::HostFault;
+            }
+            if change.write_register {
+                store(&mut machine, 10, change.value);
+            }
         }
         let memory = memory_enabled && op >= 48 && op <= 51;
-        if !arithmetic && !control && !memory && op != 97 {
+        if !arithmetic && !control && !memory && !syscall && op != 97 {
             return Stop::ExternalInstruction;
         }
-        if machine.gas < price {
-            return Stop::OutOfGas;
+        if !syscall {
+            if machine.gas < price {
+                return Stop::OutOfGas;
+            }
+            machine.gas -= price;
         }
-        machine.gas -= price;
         let rd = ((word >> 16) & 255) as usize;
         let rs = ((word >> 8) & 255) as usize;
         let rt = (word & 255) as usize;
@@ -398,4 +525,53 @@ fn failed_wide_output_store_keeps_both_words_and_the_append_cursor() {
         && m.gas == 0
         && m.cycles == 0
         && m.pc == 0;
+}
+
+#[test]
+fn stock_local_scall_leaves_the_previous_publication_visible_on_an_unfunded_retry() {
+    let code = [0u8, 2, 1, 49, 254, 0, 0, 96, 8, 2, 1, 49, 254, 0, 0, 96, 0, 0, 0, 73];
+    let mut space = baseline_memory::windowed_layout(100, 64, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x210000, 16);
+    let mut backing = [0u8; 16];
+    let mut published = [0u8; 16];
+    let mut host = baseline_host::start(64);
+    let mut m = start_with_memory(41, &space);
+    m.registers[1] = 0x210000;
+    m.registers[2] = 17;
+    let outcome = run_with_host(
+        &code,
+        20,
+        &mut m,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        0,
+        8,
+    );
+    assert mapped && outcome == Stop::OutOfGas && m.pc == 12 && m.cycles == 3 && m.gas == 1;
+    let visible = baseline_host::output_used(&host);
+    assert visible == 8
+        && space.output_used == 16
+        && published[0] == 17
+        && published[8] == 0
+        && backing[8] == 17;
+}
+
+#[test]
+fn static_generic_authority_precedes_even_an_unreachable_host_call() {
+    let code = [254u8, 0, 0, 96, 0, 0, 0, 73, 0x31, 0, 1, 98];
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let mut h = baseline_host::start(0);
+    let mut b = [0u8; 1];
+    let mut p = [0x7fu8; 1];
+    let mut m = start_with_memory(21, &space);
+    let outcome = run_with_host(&code, 12, &mut m, &mut space, &mut b, &mut h, &mut p, 0, 8);
+    let visible = baseline_host::output_used(&h);
+    assert outcome == Stop::GenericSyscallNotAllowed
+        && m.gas == 21
+        && m.cycles == 0
+        && m.pc == 0
+        && visible == 0
+        && p[0] == 0x7f;
 }

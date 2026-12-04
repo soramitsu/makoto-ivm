@@ -1,0 +1,299 @@
+pub fn start(heap_ceiling: usize) -> State {
+    State { heap_ceiling: heap_ceiling, heap_used: 0, output_used: 0, fault: Failure::Clear }
+}
+
+pub fn heap_used(host: &State) -> usize {
+    host.heap_used
+}
+pub fn output_used(host: &State) -> usize {
+    host.output_used
+}
+
+pub fn memory(
+    construction_gas: u64,
+    heap_initial: usize,
+    heap_ceiling: usize,
+    vector_enabled: bool,
+) -> Layout {
+    let mut space = baseline_memory::layout(construction_gas, heap_ceiling, vector_enabled);
+    space.heap_bytes = heap_initial;
+    space
+}
+
+pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool {
+    host.heap_ceiling <= 1048576
+        && host.heap_used <= space.heap_bytes
+        && space.heap_bytes <= host.heap_ceiling
+        && host.output_used <= 32768
+        && host.output_used <= published.len()
+}
+
+pub fn handles(number: u32) -> bool {
+    number == 0x77 || number == 0xe0 || number == 0xf0 || number == 0xf5 || number == 0xfe
+}
+
+fn ceil_units(bytes: u64, width: u64) -> u64 {
+    let pad = width - 1;
+    let rounded = if bytes > u64::MAX - pad { u64::MAX } else { bytes + pad };
+    rounded / width
+}
+
+fn effect(charge: u64, writes: bool, value: u64) -> Effect {
+    Effect { charge: charge, write_register: writes, value: value }
+}
+
+fn pointer_failure(host: &mut State, reason: Failure, charge: u64) -> Effect {
+    host.fault = reason;
+    effect(charge, false, 0)
+}
+
+fn owned(host: &State, pointer: u64, width: usize) -> bool {
+    let available = if pointer >= 0x100000 && pointer < 0x200000 {
+        let offset = pointer - 0x100000;
+        if offset > host.heap_used as u64 {
+            return false;
+        }
+        host.heap_used as u64 - offset
+    } else if pointer >= 0x200000 && pointer < 0x210000 {
+        0x210000 - pointer
+    } else {
+        // This entry point accepts standalone code with no literal section.
+        return false;
+    };
+    width as u64 <= available
+}
+
+fn inspect_pointer(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+) -> Effect {
+    if pointer == 0 {
+        if budget < 16 {
+            return pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        return effect(16, true, 0);
+    }
+    if !owned(&host, pointer, 7) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let header = match baseline_memory::offset(&space, pointer, 7) {
+        Some(k) => k,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if header > backing.len() || backing.len() - header < 7 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let id = (backing[header] as u16) << 8 | backing[header + 1] as u16;
+    let kind = match pointer_abi::from_id(id) {
+        Some(k) => k,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+    };
+    if backing[header + 2] != 1 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    if !pointer_abi::allowed(Profile::BaselineAbiV1, kind) {
+        return pointer_failure(&mut host, Failure::AbiTypeNotAllowed, 0);
+    }
+    let payload = (backing[header + 3] as u64) << 24
+        | (backing[header + 4] as u64) << 16
+        | (backing[header + 5] as u64) << 8
+        | backing[header + 6] as u64;
+    let extent = (payload + 39) as usize;
+    if !owned(&host, pointer, extent) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 16 + if number == 0x77 { payload } else { extent as u64 };
+    if quote > budget {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let first = match baseline_memory::offset(&space, pointer, extent) {
+        Some(k) => k,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if first > backing.len() || extent > backing.len() - first {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    // Quoting checked the original type, version and declared extent. Digest work
+    // happens only after the reserve is affordable and a bad digest consumes it.
+    let valid = match pointer_abi::open_range(&backing, first, first + extent) {
+        Some(v) => true,
+        None => false,
+    };
+    if !valid {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    if number == 0x77 { effect(quote, true, payload) } else { effect(quote, false, 0) }
+}
+
+pub fn invoke(
+    number: u32,
+    argument: u64,
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &[u8],
+    published: &mut [u8],
+) -> Effect {
+    if !handles(number) {
+        host.fault = Failure::Unavailable;
+        return effect(0, false, 0);
+    }
+    if !ready(&host, &space, &published) || space.output_used > 32768 {
+        host.fault = Failure::Workspace;
+        return effect(0, false, 0);
+    }
+    host.fault = Failure::Clear;
+    if number == 0x77 || number == 0xe0 {
+        return inspect_pointer(number, argument, budget, &mut host, &space, &backing);
+    }
+    let quote = if number == 0xf0 {
+        1 + ceil_units(argument, 8)
+    } else if number == 0xf5 {
+        16 + 16 * ceil_units(argument, 4096)
+    } else {
+        16 + space.output_used as u64
+    };
+    if quote > budget {
+        host.fault = Failure::OutOfGas;
+        return effect(0, false, 0);
+    }
+    if number == 0xfe {
+        let copied = baseline_memory::copy_output(&space, &backing, &mut published);
+        if !copied {
+            host.fault = Failure::Workspace;
+            return effect(0, false, 0);
+        }
+        host.output_used = space.output_used;
+        return effect(quote, false, 0);
+    }
+    // Reserve the quotation before the allocator can reject. Both bump pointers
+    // retain their pre-call values if the aligned extent does not fit.
+    if argument > u64::MAX - 7 {
+        host.fault = Failure::OutOfMemory;
+        return effect(quote, false, 0);
+    }
+    let extent = (argument + 7) & !7u64;
+    let available = if number == 0xf0 {
+        space.heap_bytes - host.heap_used
+    } else {
+        host.heap_ceiling - space.heap_bytes
+    };
+    if extent > available as u64 {
+        host.fault = Failure::OutOfMemory;
+        return effect(quote, false, 0);
+    }
+    if number == 0xf0 {
+        let address = 0x100000 + host.heap_used as u64;
+        host.heap_used += extent as usize;
+        return effect(quote, true, address);
+    }
+    space.heap_bytes += extent as usize;
+    effect(quote, true, space.heap_bytes as u64)
+}
+
+#[test]
+fn heap_allocation_and_growth_publish_only_funded_extents() {
+    let mut h = start(48);
+    let mut space = memory(100, 15, 48, false);
+    let mut bytes = [0u8; 1];
+    let mut output = [0u8; 1];
+    let zero = invoke(0xf0, 0, 1, &mut h, &mut space, &bytes, &mut output);
+    assert zero.write_register && zero.value == 0x100000 && zero.charge == 1 && h.heap_used == 0;
+    let no_room = invoke(0xf0, 9, 10, &mut h, &mut space, &bytes, &mut output);
+    assert !no_room.write_register
+        && no_room.charge == 3
+        && h.fault == Failure::OutOfMemory
+        && h.heap_used == 0;
+    let unfunded = invoke(0xf5, 1, 31, &mut h, &mut space, &bytes, &mut output);
+    assert unfunded.charge == 0 && h.fault == Failure::OutOfGas && space.heap_bytes == 15;
+    let grown = invoke(0xf5, 1, 32, &mut h, &mut space, &bytes, &mut output);
+    assert grown.value == 23 && grown.charge == 32 && space.heap_bytes == 23;
+    let first = invoke(0xf0, 9, 3, &mut h, &mut space, &bytes, &mut output);
+    assert first.value == 0x100000 && h.heap_used == 16 && h.fault == Failure::Clear;
+}
+
+#[test]
+fn output_requires_each_resident_byte_and_keeps_the_previous_publication_on_failure() {
+    let mut h = start(32);
+    let mut space = baseline_memory::windowed_layout(100, 32, false);
+    let mut bytes = [0xabu8; 32];
+    let mut original = [0x19u8; 32];
+    h.output_used = 3;
+    space.output_used = 32;
+    let later = baseline_memory::add_window(&mut space, 0x210010, 16);
+    let unavailable = invoke(0xfe, 0, 48, &mut h, &mut space, &bytes, &mut original);
+    assert later
+        && unavailable.charge == 0
+        && h.fault == Failure::Workspace
+        && h.output_used == 3
+        && original[0] == 0x19
+        && original[31] == 0x19;
+    let earlier = baseline_memory::add_window(&mut space, 0x210000, 16);
+    bytes[0] = 0x77;
+    let no_gas = invoke(0xfe, 0, 47, &mut h, &mut space, &bytes, &mut original);
+    assert earlier
+        && no_gas.charge == 0
+        && h.fault == Failure::OutOfGas
+        && h.output_used == 3
+        && original[3] == 0x19;
+    let committed = invoke(0xfe, 0, 48, &mut h, &mut space, &bytes, &mut original);
+    assert committed.charge == 48
+        && h.fault == Failure::Clear
+        && h.output_used == 32
+        && original[0] == 0xab
+        && original[16] == 0x77;
+}
+
+#[test]
+fn a_pointer_quote_checks_ownership_before_digest_work_and_keeps_the_reserved_fee_on_failure() {
+    let mut space = baseline_memory::windowed_layout(100, 64, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x100000, 64);
+    let mut backing = [0u8; 64];
+    let mut published = [0u8; 1];
+    let mut host = start(64);
+    let payload = [3u8, 4, 5];
+    let encoded = pointer_abi::encode(Kind::Blob, &payload, 3, &mut backing);
+    assert match encoded {
+        Some(n) => n == 42,
+        None => false,
+    };
+    let unowned = invoke(0x77, 0x100000, 0, &mut host, &mut space, &backing, &mut published);
+    assert mapped && host.fault == Failure::NoritoInvalid && unowned.charge == 0;
+    let allocated = invoke(0xf0, 42, 7, &mut host, &mut space, &backing, &mut published);
+    let measured = invoke(
+        0x77,
+        allocated.value,
+        19,
+        &mut host,
+        &mut space,
+        &backing,
+        &mut published,
+    );
+    assert host.fault == Failure::Clear
+        && measured.write_register
+        && measured.value == 3
+        && measured.charge == 19;
+    backing[41] ^= 1;
+    let short = invoke(0xe0, allocated.value, 57, &mut host, &mut space, &backing, &mut published);
+    assert host.fault == Failure::OutOfGas && !short.write_register && short.charge == 0;
+    let invalid = invoke(
+        0xe0,
+        allocated.value,
+        58,
+        &mut host,
+        &mut space,
+        &backing,
+        &mut published,
+    );
+    assert host.fault == Failure::NoritoInvalid && invalid.charge == 58 && !invalid.write_register;
+}

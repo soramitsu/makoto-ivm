@@ -68,3 +68,7 @@ pub fn transfer(
     low: u64,
     high: u64,
 ) -> Pair;
+
+/// Publish the exact append prefix to a caller-owned destination. All resident spans and
+/// destination capacity are checked before publication, including holes before later stores.
+pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool;

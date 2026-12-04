@@ -1,5 +1,7 @@
 use program_header::Profile;
 use baseline_memory::Layout;
+use baseline_host::State;
+use baseline_host::Failure;
 use baseline_memory::Fault;
 
 /// Public, standalone baseline scalar registers and counters. The PC is a byte offset in the executable extent.
@@ -24,6 +26,8 @@ pub enum Stop {
     ExternalInstruction,
     UnknownSyscall,
     MemoryFault,
+    HostFault,
+    GenericSyscallNotAllowed,
 }
 
 /// Initialize a public standalone scalar invocation with a gas budget.
@@ -53,6 +57,23 @@ pub fn run_with_memory(
     machine: &mut Machine,
     space: &mut Layout,
     backing: &mut [u8],
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop;
+
+/// Run public standalone scalar, memory and supported DefaultHost SCALL/SYSTEM operations.
+/// Supply the executable words of a standalone image after artifact validation. This entry
+/// checks the entire static generic syscall surface before touching the guest or host state.
+/// Input, heap and output are owned by this invocation. A host `Workspace` result suspends
+/// the current instruction; the caller may restore its resident bytes and resume.
+pub fn run_with_host(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
     max_cycles: u64,
     step_limit: usize,
 ) -> Stop;

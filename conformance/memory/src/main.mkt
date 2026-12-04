@@ -43,6 +43,8 @@ fn code(outcome: Stop) -> u64 {
         Stop::ExternalInstruction => 8,
         Stop::UnknownSyscall => 9,
         Stop::MemoryFault => 10,
+        Stop::HostFault => 16,
+        Stop::GenericSyscallNotAllowed => 17,
     }
 }
 

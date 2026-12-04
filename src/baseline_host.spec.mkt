@@ -1,0 +1,62 @@
+use baseline_memory::Layout;
+use program_header::Profile;
+use pointer_abi::Kind;
+
+/// Invocation-owned state for the standalone default host. The caller supplies the published
+/// byte buffer; only the prefix ending at output_used is visible as committed host output.
+pub struct State {
+    heap_ceiling: usize,
+    heap_used: usize,
+    output_used: usize,
+    pub fault: Failure,
+}
+
+pub enum Failure {
+    Clear,
+    Unavailable,
+    OutOfMemory,
+    NoritoInvalid,
+    AbiTypeNotAllowed,
+    OutOfGas,
+    Workspace,
+}
+
+pub struct Effect {
+    pub charge: u64,
+    pub write_register: bool,
+    pub value: u64,
+}
+
+/// Create the host with the stock per-instance allocation ceiling selected by the caller.
+pub fn start(heap_ceiling: usize) -> State;
+
+/// Guest heap bytes owned by completed allocations.
+pub fn heap_used(host: &State) -> usize;
+
+/// Number of host output bytes visible after the last successful COMMIT_OUTPUT.
+pub fn output_used(host: &State) -> usize;
+
+/// Construct backing windows for the maximum heap and install its smaller initial active limit.
+pub fn memory(
+    construction_gas: u64,
+    heap_initial: usize,
+    heap_ceiling: usize,
+    vector_enabled: bool,
+) -> Layout;
+
+pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool;
+
+/// The closed subset of the original DefaultHost implemented by this execution owner.
+pub fn handles(number: u32) -> bool;
+
+/// Run one selected memory/output host call after the base instruction has been priced.
+/// Budget is the remaining gas after the base price. A workspace deferral preserves resumability.
+pub fn invoke(
+    number: u32,
+    argument: u64,
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &[u8],
+    published: &mut [u8],
+) -> Effect;

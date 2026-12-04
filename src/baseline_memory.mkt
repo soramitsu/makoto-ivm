@@ -263,3 +263,47 @@ fn a_window_fits_one_region_and_an_entire_aligned_operand() {
         None => false,
     };
 }
+
+pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool {
+    let used = space.output_used;
+    if used > 32768 || used > published.len() || space.capacity > backing.len() {
+        return false;
+    }
+    let mut starts = [0usize; 16];
+    let mut sizes = [0usize; 16];
+    let mut covered: usize = 0;
+    let mut i: usize = 0;
+    // Nonoverlapping resident windows may be in any order. Their intersections
+    // with the prefix must cover every byte before the first external write.
+    while i < space.count
+        decreases space.count - i
+    {
+        let addr = space.starts[i];
+        if addr >= 0x210000 && addr < 0x210000 + used as u64 {
+            let off = (addr - 0x210000) as usize;
+            let room = used - off;
+            let span = if space.lengths[i] < room { space.lengths[i] } else { room };
+            starts[i] = off;
+            sizes[i] = span;
+            covered += span;
+        }
+        i += 1;
+    }
+    if covered != used {
+        return false;
+    }
+    i = 0;
+    while i < space.count
+        decreases space.count - i
+    {
+        let mut j: usize = 0;
+        while j < sizes[i]
+            decreases sizes[i] - j
+        {
+            published[starts[i] + j] = backing[space.positions[i] + j];
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}

@@ -1,0 +1,336 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+fn read_number() -> Option<u64>
+    uses io
+{
+    let mut num: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        num |= (x as u64) <<% (8 * i);
+        i += 1;
+    }
+    Some(num)
+}
+
+fn number() -> u64
+    uses io
+{
+    match read_number() {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+fn status(s: Stop, host_fault: Failure) -> u64 {
+    if s == Stop::HostFault && host_fault == Failure::NoritoInvalid {
+        return 20;
+    }
+    if s == Stop::Halted {
+        return 0;
+    }
+    if s == Stop::GenericSyscallNotAllowed {
+        return 17;
+    }
+    if s == Stop::UnknownSyscall {
+        return 9;
+    }
+    if s == Stop::CycleLimit {
+        return 3;
+    }
+    if s == Stop::OutOfGas {
+        return 4;
+    }
+    if s == Stop::MemoryFault {
+        return 14;
+    }
+    if s == Stop::HostFault && host_fault == Failure::OutOfMemory {
+        return 10;
+    }
+    99
+}
+
+fn one(
+    count: usize,
+    arg: u64,
+    base: u64,
+    gas: u64,
+    active: usize,
+    ceiling: usize,
+    limit: u64,
+    backing: &mut [u8],
+    published: &mut [u8],
+) -> bool
+    uses io
+{
+    if count > 16 || active > ceiling || ceiling > 1048576 {
+        return false;
+    }
+    let mut code = [0u8; 64];
+    let mut typed = false;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let val = number();
+        if (val >> 24 == 0x60 || val >> 24 == 0x62)
+            && ((val & 0xffffff) == 0x77 || (val & 0xffffff) == 0xe0) {
+            typed = true;
+        }
+        let at = 4 * i;
+        code[at] = val as% u8;
+        code[at + 1] = (val >> 8) as% u8;
+        code[at + 2] = (val >> 16) as% u8;
+        code[at + 3] = (val >> 24) as% u8;
+        i += 1;
+    }
+    let mut space = baseline_memory::windowed_layout(100, ceiling, false);
+    let heap_resident = if ceiling < 64 { ceiling } else { 64usize };
+    if heap_resident > 0 {
+        let mapped = baseline_memory::add_window(&mut space, 0x100000, heap_resident);
+        if !mapped {
+            return false;
+        }
+    }
+    let out = baseline_memory::add_window(&mut space, 0x210000, published.len());
+    if !out {
+        return false;
+    }
+    if typed {
+        let front = baseline_memory::add_window(&mut space, 0x200000, 48);
+        let last = baseline_memory::add_window(&mut space, 0x20fff0, 16);
+        if !front || !last {
+            return false;
+        }
+        let mut envelope = [
+            0u8,
+            6,
+            1,
+            0,
+            0,
+            0,
+            6,
+            77,
+            97,
+            107,
+            111,
+            116,
+            111,
+            200,
+            141,
+            7,
+            31,
+            6,
+            248,
+            219,
+            39,
+            40,
+            190,
+            69,
+            109,
+            11,
+            254,
+            14,
+            21,
+            69,
+            56,
+            81,
+            172,
+            245,
+            161,
+            46,
+            82,
+            22,
+            143,
+            160,
+            34,
+            173,
+            52,
+            148,
+            79,
+        ];
+        if base == 1 {
+            envelope[44] ^= 1;
+        }
+        if base == 2 {
+            envelope[1] = 12;
+        }
+        if base == 3 {
+            envelope[2] = 0;
+        }
+        if base == 4 {
+            envelope[3] = 0xff;
+        }
+        let input = heap_resident + published.len();
+        let mut j: usize = 0;
+        while j < envelope.len()
+            decreases envelope.len() - j
+        {
+            backing[j] = envelope[j];
+            backing[input + 3 + j] = envelope[j];
+            if j < 7 {
+                backing[input + 48 + 9 + j] = envelope[j];
+            }
+            j += 1;
+        }
+    }
+    space.heap_bytes = active;
+    let mut host = baseline_host::start(ceiling);
+    let mut m = baseline_run::start_with_memory(gas, &space);
+    m.registers[1] = base;
+    m.registers[2] = 0x8a10f080231104cdu64;
+    m.registers[10] = arg;
+    m.registers[11] = 0x1234abcd98764321u64;
+    m.registers[201] = 0x71b4c390d5fe01a9u64;
+    let outcome = baseline_run::run_with_host(
+        &code,
+        count * 4,
+        &mut m,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        limit,
+        64,
+    );
+    let allocated = baseline_host::heap_used(&host);
+    let visible = baseline_host::output_used(&host);
+    let observed = [
+        status(outcome, host.fault),
+        m.pc,
+        m.gas,
+        m.cycles,
+        m.registers[1],
+        m.registers[10],
+        m.registers[11],
+        m.registers[247],
+        allocated as u64,
+        space.heap_bytes as u64,
+        space.output_used as u64,
+        visible as u64,
+    ];
+    i = 0;
+    while i < observed.len()
+        decreases observed.len() - i
+    {
+        let expected = number();
+        if observed[i] != expected {
+            print_str("field ");
+            print_uint(i as u64);
+            print_str(" expected ");
+            print_uint(expected);
+            print_str(" got ");
+            print_uint(observed[i]);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < space.output_used
+        decreases space.output_used - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if backing[heap_resident + i] != x {
+            print_str("guest prefix byte ");
+            print_uint(i as u64);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < visible
+        decreases visible - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if published[i] != x {
+            print_str("published byte ");
+            print_uint(i as u64);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn large(
+    count: usize,
+    arg: u64,
+    base: u64,
+    gas: u64,
+    active: usize,
+    ceiling: usize,
+    limit: u64,
+) -> bool
+    uses io
+{
+    let mut image = [0u8; 32832];
+    let mut published = [0u8; 32768];
+    one(count, arg, base, gas, active, ceiling, limit, &mut image, &mut published)
+}
+fn main() -> u8
+    uses io
+{
+    let mut n: u64 = 0;
+    while n < 10000
+        decreases 10000 - n
+    {
+        let count = match read_number() {
+            Some(v) => v,
+            None => {
+                print_uint(n);
+                println();
+                return 0;
+            }
+        };
+        let arg = number();
+        let base = number();
+        let gas = number();
+        let active = number();
+        let ceiling = number();
+        let limit = number();
+        let mut image = [0u8; 192];
+        let mut published = [0u8; 64];
+        let ok = if base > 0x21003f {
+            large(count as usize, arg, base, gas, active as usize, ceiling as usize, limit)
+        } else {
+            one(
+                count as usize,
+                arg,
+                base,
+                gas,
+                active as usize,
+                ceiling as usize,
+                limit,
+                &mut image,
+                &mut published,
+            )
+        };
+        if !ok {
+            print_str("case ");
+            print_uint(n);
+            println();
+            return 1;
+        }
+        n += 1;
+    }
+    1
+}
