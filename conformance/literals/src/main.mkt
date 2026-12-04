@@ -1,0 +1,161 @@
+use literal_admission::LiteralStatus;
+use baseline_run::Stop;
+use baseline_host::Failure;
+fn read_number() -> Option<u64>
+    uses io
+{
+    let mut num: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        num |= (x as u64) <<% (8 * i);
+        i += 1;
+    }
+    Some(num)
+}
+
+fn number() -> u64
+    uses io
+{
+    match read_number() {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+fn status(s: Stop, host_fault: Failure) -> u64 {
+    if s == Stop::HostFault && host_fault == Failure::NoritoInvalid {
+        return 20;
+    }
+    if s == Stop::Halted {
+        return 0;
+    }
+    if s == Stop::GenericSyscallNotAllowed {
+        return 17;
+    }
+    if s == Stop::InvalidOpcode { return 5; }
+    if s == Stop::UnknownSyscall {
+        return 9;
+    }
+    if s == Stop::CycleLimit {
+        return 3;
+    }
+    if s == Stop::OutOfGas {
+        return 4;
+    }
+    if s == Stop::MemoryFault {
+        return 14;
+    }
+    if s == Stop::HostFault && host_fault == Failure::OutOfMemory {
+        return 10;
+    }
+    99
+}
+
+
+fn compare_word(actual: u64, expected: u64, field: u64) -> bool
+    uses io
+{
+    if actual == expected { return true; }
+    print_str("field "); print_uint(field); print_str(" expected "); print_uint(expected);
+    print_str(" observed "); print_uint(actual); println();
+    false
+}
+
+fn check_machine(image: &[u8], length: usize, fields: &[u64; 16], bytes: &mut [u8]) -> bool
+    uses io
+{
+    let mut space = baseline_memory::windowed_layout(100, fields[3] as usize, false);
+    let mut published = [0u8; 1];
+    let full = length > 512;
+    let low = baseline_memory::add_window(&mut space, 0x200000, if full { 65536usize } else { 160usize });
+    let high = if full { true } else { baseline_memory::add_window(&mut space, 0x20ff80, 128) };
+    let heap = baseline_memory::add_window(&mut space, 0x100000, fields[3] as usize);
+    if !low || !high || !heap { return false; }
+    let mut host = baseline_host::start(if fields[3] > 256 { fields[3] as usize } else { 256 });
+    let reserved = baseline_host::reserve_input(&mut host, fields[2] as usize);
+    if !reserved { return false; }
+    let mut vm = baseline_run::start_with_memory(fields[1], &space);
+    vm.registers[10] = 0xa9;
+    let first = baseline_run::run_image(&image, length, &mut vm, &mut space, &mut bytes, &mut host, &mut published, 1);
+    let mut stop = first.stop;
+    if first.literal == LiteralStatus::Checked && stop == Stop::SliceComplete {
+        let rest = baseline_run::run_image(&image, length, &mut vm, &mut space, &mut bytes, &mut host, &mut published, 64);
+        stop = rest.stop;
+    }
+    let observed = if first.literal == LiteralStatus::Checked { status(stop, host.fault) } else if first.literal == LiteralStatus::InvalidCodeLength { 14u64 } else { 21u64 };
+    let actual = [observed, vm.pc, vm.gas, vm.cycles, vm.registers[5], vm.registers[8],
+        vm.registers[10], vm.registers[11], vm.registers[12], baseline_host::heap_used(&host) as u64,
+        ((baseline_host::input_used(&host) + 7) & !7usize) as u64, if first.loaded { 1u64 } else { 0u64 }];
+    let mut k: usize = 0;
+    while k < 12
+        decreases 12 - k
+    {
+        let ok = compare_word(actual[k], fields[4 + k], (4 + k) as u64);
+        if !ok { return false; }
+        k += 1;
+    }
+    true
+}
+
+fn one(length: usize, image: &mut [u8], bytes: &mut [u8]) -> bool
+    uses io
+{
+    let mut fields = [0u64; 16];
+    fields[0] = length as u64;
+    let mut k: usize = 1;
+    while k < 16
+        decreases 16 - k
+    { fields[k] = number(); k += 1; }
+    if length > image.len() { return false; }
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        image[i] = match read_byte() { Some(v) => v, None => { return false; } };
+        i += 1;
+    }
+    let matched = check_machine(&image, length, &fields, &mut bytes);
+    if !matched { return false; }
+    let full = length > 512;
+    let used = (if full { 65536usize } else { 288usize }) + fields[3] as usize;
+    if used > bytes.len() { return false; }
+    i = 0;
+    while i < used
+        decreases used - i
+    {
+        let expected = match read_byte() { Some(v) => v, None => { return false; } };
+        let ok = compare_word(bytes[i] as u64, expected as u64, (15 + i) as u64);
+        if !ok { return false; }
+        i += 1;
+    }
+    true
+}
+fn large_case(length: usize) -> bool
+    uses io
+{
+    one(length, &mut scratch_bytes(66000), &mut scratch_bytes(131080))
+}
+fn main() -> u8
+    uses io
+{
+    let mut n: u64 = 0;
+    while n < 10000
+        decreases 10000 - n
+    {
+        let size = match read_number() { Some(v) => v, None => { print_uint(n); println(); return 0; } };
+        let mut image = [0u8; 512];
+        let mut bytes = [0u8; 544];
+        let ok = if size > 512 { large_case(size as usize) } else { one(size as usize, &mut image, &mut bytes) };
+        if !ok { print_str("case "); print_uint(n); println(); return 2; }
+        n += 1;
+    }
+    1
+}

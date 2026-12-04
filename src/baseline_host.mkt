@@ -1,7 +1,13 @@
 pub fn start(heap_ceiling: usize) -> State {
-    State { heap_ceiling: heap_ceiling, heap_used: 0, output_used: 0, fault: Failure::Clear }
+    State { heap_ceiling: heap_ceiling, heap_used: 0, input_used: 0, output_used: 0, fault: Failure::Clear }
 }
 
+pub fn input_used(host: &State) -> usize { host.input_used }
+pub fn reserve_input(host: &mut State, used: usize) -> bool {
+    if used < host.input_used || used > 65536 { return false; }
+    host.input_used = used;
+    true
+}
 pub fn heap_used(host: &State) -> usize {
     host.heap_used
 }
@@ -201,6 +207,49 @@ pub fn invoke(
     effect(quote, true, space.heap_bytes as u64)
 }
 
+pub fn invoke_image(
+    number: u32, argument: u64, budget: u64, host: &mut State, space: &mut Layout,
+    backing: &mut [u8], published: &mut [u8], image: &[u8], view: &View,
+) -> Effect {
+    if (number != 0x77 && number != 0xe0) || argument == 0 || argument >= 1048576 {
+        return invoke(number, argument, budget, &mut host, &mut space, &backing, &mut published);
+    }
+    host.fault = Failure::Clear;
+    let cell = match baseline_image::pointer(&image, &view, argument) {
+        Some(v) => v, None => { return pointer_failure(&mut host, Failure::NoritoInvalid, 0); }
+    };
+    let length = cell.end - cell.start;
+    if length < 39 { return pointer_failure(&mut host, Failure::NoritoInvalid, 0); }
+    let payload = length - 39;
+    let quote = 16 + if number == 0x77 { payload as u64 } else { length as u64 };
+    if budget < quote { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+    if number == 0x77 { return effect(quote, true, payload as u64); }
+    let aligned = (host.input_used + 7) & !7usize;
+    let spill = length > 65536 - aligned;
+    let reserve = (length + 7) & !7usize;
+    let address = if spill {
+        if host.heap_used > space.heap_bytes || reserve > space.heap_bytes - host.heap_used {
+            return pointer_failure(&mut host, Failure::OutOfMemory, quote);
+        }
+        0x100000 + host.heap_used as u64
+    } else { 0x200000 + aligned as u64 };
+    let dest = match baseline_memory::offset(&space, address, length) {
+        Some(n) => n, None => { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    };
+    if dest > backing.len() || length > backing.len() - dest {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        backing[dest + i] = image[cell.start + i];
+        i += 1;
+    }
+    if spill { host.heap_used += reserve; } else { host.input_used = aligned + length; }
+    effect(quote, true, address)
+}
+
 #[test]
 fn heap_allocation_and_growth_publish_only_funded_extents() {
     let mut h = start(48);
@@ -296,4 +345,14 @@ fn a_pointer_quote_checks_ownership_before_digest_work_and_keeps_the_reserved_fe
         &mut published,
     );
     assert host.fault == Failure::NoritoInvalid && invalid.charge == 58 && !invalid.write_register;
+}
+
+#[test]
+fn input_allocation_prefix_cannot_shrink_or_exceed_the_guest_region() {
+    let mut host = start(64);
+    let valid = reserve_input(&mut host, 33);
+    let stale = reserve_input(&mut host, 32);
+    let overflow = reserve_input(&mut host, 65537);
+    let size = input_used(&host);
+    assert valid && !stale && !overflow && size == 33;
 }

@@ -1,8 +1,12 @@
 pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch {
-    if used > code.len() || pc % 4 != 0 || pc > used as u64 {
+    read_image(&code, used, 0, pc)
+}
+
+pub fn read_image(code: &[u8], used: usize, header: usize, pc: u64) -> Fetch {
+    if header > code.len() || used > code.len() - header || pc % 4 != 0 || pc > used as u64 {
         return Fetch { valid: false, word: 0, fault_address: pc as% u32 };
     }
-    match byteorder::read_uint(&code, pc as usize, used, 4, Endian::Little) {
+    match byteorder::read_uint(&code, header + pc as usize, header + used, 4, Endian::Little) {
         Some(word) => Fetch { valid: true, word: word as u32, fault_address: 0 },
         None => Fetch { valid: false, word: 0, fault_address: pc as% u32 },
     }

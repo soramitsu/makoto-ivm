@@ -1,0 +1,42 @@
+use literal_admission::Section;
+use literal_admission::LiteralStatus;
+use program_header::Profile;
+use byteorder::Endian;
+
+/// Coordinates in one immutable standalone baseline image. PC and guest pointers omit the fixed header.
+#[derive(Copy)]
+pub struct View {
+    header: usize,
+    first: usize,
+    end: usize,
+    count: usize,
+    cycles: u64,
+}
+
+/// Guest-visible executable bounds and cycle limit after validation.
+#[derive(Copy)]
+pub struct Segment {
+    pub header: usize,
+    pub first: usize,
+    pub cycles: u64,
+}
+
+pub fn segment(view: &View) -> Segment;
+
+#[derive(Copy)]
+pub struct Literal { pub pointer: bool, pub bits: u64, pub start: usize, pub end: usize }
+
+/// Adapt a caller-admitted raw executable extent to the same address space.
+pub fn raw(used: usize) -> View;
+/// Re-read the stock baseline fixed header, generic directory over the original bytes.
+pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus;
+/// Read a checked descriptor from the supplied view. The owner must keep the image unchanged.
+pub fn entry(image: &[u8], view: &View, index: usize) -> Option<Literal>;
+/// Locate an exact pointer-envelope start in the ordered directory.
+pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal>;
+
+/// Check every scalar or pointer load against its indexed descriptor.
+pub fn bindings(image: &[u8], used: usize, view: &View) -> bool;
+
+/// Return whether every executable byte has an assigned baseline opcode after reference binding.
+pub fn assigned(image: &[u8], used: usize, view: &View) -> bool;

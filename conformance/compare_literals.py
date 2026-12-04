@@ -1,0 +1,48 @@
+"""Compare original Rust generic IVM images on checked-native and reference Makoto."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kamotsu", required=True, type=Path)
+    parser.add_argument("--ivm-rlib", required=True, type=Path)
+    parser.add_argument("--compiler-deps", required=True, type=Path)
+    parser.add_argument("--iroha-rustc", default="rustc")
+    parser.add_argument("--makoto-rustc", default="rustc")
+    args = parser.parse_args()
+    rust_ivm = args.ivm_rlib.resolve(strict=True)
+    compiler = args.kamotsu.resolve(strict=True)
+    deps = args.compiler_deps.resolve(strict=True)
+    package = HERE / "literals"
+    subprocess.run([compiler, "--package", package, "build"], check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        oracle = Path(tmp) / "stock-ivm"
+        interpreted = Path(tmp) / "literal-interpreter"
+        subprocess.run([args.iroha_rustc, "--edition=2024", "-L", f"dependency={rust_ivm.parent}",
+                        "--extern", f"ivm={rust_ivm}", HERE / "literals.rs", "-o", oracle], check=True)
+        build = [args.makoto_rustc, "--edition=2024", "-O", "-L", f"dependency={deps}"]
+        for crate in ["kamotsu", "makoto_core", "makoto_interp"]:
+            libs = list(deps.glob(f"lib{crate}-*.rlib"))
+            if len(libs) != 1:
+                raise ValueError(f"expected one {crate} rlib from this compiler build, found {libs}")
+            build.extend(["--extern", f"{crate}={libs[0]}"])
+        subprocess.run([*build, HERE / "literal_interpreter.rs", "-o", interpreted], check=True, cwd=deps)
+        stock = subprocess.run([oracle], check=True, capture_output=True)
+        count = int(stock.stderr.splitlines()[-1])
+        for name, run in [
+            ("checked native", [package / "target/debug/literal_cases"]),
+            ("reference interpreter", [interpreted, package]),
+        ]:
+            response = subprocess.run(run, input=stock.stdout, capture_output=True)
+            if response.returncode or response.stdout.strip() != str(count).encode():
+                raise ValueError(f"{name} mismatch: {response.stdout[-250:]} {response.stderr[-400:]}")
+            print(f"{count} stock generic IVM literal images matched the {name}.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

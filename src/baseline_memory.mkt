@@ -150,13 +150,27 @@ pub fn transfer(
     low: u64,
     high: u64,
 ) -> Pair {
+    transfer_image(&mut space, &mut backing, &code, used, 0, op, address, low, high)
+}
+
+pub fn transfer_image(
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+    op: u8,
+    address: u64,
+    low: u64,
+    high: u64,
+) -> Pair {
     let size = match backing_size(&space) {
         Some(n) => n,
         None => {
             return fail(&mut space, Fault::InvalidLayout, 0);
         }
     };
-    if backing.len() < size || used > code.len() || used > 1048576 || op < 48 || op > 51 {
+    if backing.len() < size || header > code.len() || used > code.len() - header || used > 1048576 || op < 48 || op > 51 {
         return fail(&mut space, Fault::InvalidLayout, 0);
     }
     space.fault = Fault::Clear;
@@ -182,7 +196,7 @@ pub fn transfer(
         if writing {
             return fail(&mut space, Fault::WriteViolation, address);
         }
-        return read_pair(&code, address as usize, wide);
+        return read_pair(&code, header + address as usize, wide);
     }
     let end = limit(&space, address);
     if address >= end || width > end - address {

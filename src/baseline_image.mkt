@@ -1,0 +1,111 @@
+pub fn segment(view: &View) -> Segment {
+    Segment { header: view.header, first: view.first, cycles: view.cycles }
+}
+
+pub fn raw(used: usize) -> View {
+    View { header: 0, first: 0, end: used, count: 0, cycles: 0 }
+}
+
+pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus {
+    // Rust's fixed baseline header is 49 bytes, including a vector-length field.
+    let mut section = Section { count: 0, data_start: 0, data_end: 0, code_start: 0 };
+    let status = literal_admission::generic_directory(Profile::BaselineAbiV1, &image, used, 49, &mut section);
+    if status != LiteralStatus::Checked { return status; }
+    let cycles = match byteorder::read_uint(&image, 8, used, 8, Endian::Little) {
+        Some(n) => n,
+        None => { return LiteralStatus::InvalidHeader; }
+    };
+    out.header = 49;
+    out.first = section.code_start - 49;
+    out.end = section.data_end;
+    out.count = section.count;
+    out.cycles = cycles;
+    LiteralStatus::Checked
+}
+
+pub fn bindings(image: &[u8], used: usize, view: &View) -> bool {
+    if view.header > used || view.first > used - view.header { return false; }
+    let s = Section { count: view.count, data_start: 0, data_end: view.end, code_start: view.header + view.first };
+    literal_admission::references(&image, used, view.header, s)
+}
+
+pub fn assigned(image: &[u8], used: usize, view: &View) -> bool {
+    if used > image.len() || view.header > used || view.first > used - view.header { return false; }
+    let mut at = view.header + view.first;
+    if (used - at) % 4 != 0 { return false; }
+    while at < used
+        decreases used - at
+    {
+        // Frozen baseline::instruction::wide::is_valid_opcode permits ordinary full-width operands.
+        let op = image[at + 3];
+        let known = (op >= 1 && op <= 0x2a) || (op >= 0x30 && op <= 0x35)
+            || (op >= 0x40 && op <= 0x4b) || (op >= 0x60 && op <= 0x62)
+            || (op >= 0x70 && op <= 0x78) || (op >= 0x80 && op <= 0x8a)
+            || (op >= 0xa0 && op <= 0xa6);
+        if !known { return false; }
+        at += 4;
+    }
+    true
+}
+
+fn descriptor(image: &[u8], view: &View, index: usize) -> Option<u64> {
+    if index >= view.count || view.count > 65536 || view.header > 1048576 || view.end > image.len() {
+        return None;
+    }
+    byteorder::read_uint(&image, view.header + 16 + 8 * index, view.end, 8, Endian::Little)
+}
+
+pub fn entry(image: &[u8], view: &View, index: usize) -> Option<Literal> {
+    let raw = match descriptor(&image, &view, index) { Some(n) => n, None => { return None; } };
+    let offset = raw & 0x00ffffffffffffff;
+    if raw >> 56 > 1 || view.end < view.header || offset >= (view.end - view.header) as u64 {
+        return None;
+    }
+    let start = view.header + offset as usize;
+    let mut end = view.end;
+    if index + 1 < view.count {
+        let next = match descriptor(&image, &view, index + 1) { Some(n) => n, None => { return None; } };
+        let limit = next & 0x00ffffffffffffff;
+        if limit > (view.end - view.header) as u64 { return None; }
+        end = view.header + limit as usize;
+    }
+    if start >= end { return None; }
+    if raw >> 56 == 0 {
+        return Some(Literal { pointer: true, bits: offset, start: start, end: end });
+    }
+    if end - start != 8 { return None; }
+    let bits = match byteorder::read_uint(&image, start, end, 8, Endian::Little) {
+        Some(n) => n, None => { return None; }
+    };
+    Some(Literal { pointer: false, bits: bits, start: start, end: end })
+}
+
+pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal> {
+    if view.count > 65536 || address >= 1048576 { return None; }
+    let mut low: usize = 0;
+    let mut high = view.count;
+    while low < high
+        decreases high - low
+    {
+        let mid = low + (high - low) / 2;
+        let cell = match entry(&image, &view, mid) { Some(v) => v, None => { return None; } };
+        let candidate = (cell.start - view.header) as u64;
+        if candidate == address {
+            return if cell.pointer { Some(cell) } else { None };
+        }
+        if candidate < address { low = mid + 1; } else { high = mid; }
+    }
+    None
+}
+
+#[test]
+fn truncated_image_preserves_uninstalled_coordinates() {
+    let input = [0u8; 24];
+    let mut v = raw(17);
+    let status = inspect(&input, input.len(), &mut v);
+    let missing = entry(&input, &v, 0);
+    let rejected = pointer(&input, &v, 1);
+    assert status == LiteralStatus::InvalidHeader && v.end == 17 && v.count == 0;
+    assert match missing { None => true, Some(cell) => false };
+    assert match rejected { None => true, Some(cell) => false };
+}

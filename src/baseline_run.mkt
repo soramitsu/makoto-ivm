@@ -126,7 +126,9 @@ pub fn run(
     let mut empty = [0u8; 1];
     let mut host = baseline_host::start(0);
     let mut published = [0u8; 1];
+    let view = baseline_image::raw(used);
     execute(
+        &view,
         &code,
         used,
         &mut machine,
@@ -161,7 +163,9 @@ pub fn run_with_memory(
     }
     let mut host = baseline_host::start(0);
     let mut published = [0u8; 1];
+    let view = baseline_image::raw(used);
     execute(
+        &view,
         &code,
         used,
         &mut machine,
@@ -176,11 +180,11 @@ pub fn run_with_memory(
     )
 }
 
-fn standalone_calls(code: &[u8], used: usize) -> Stop {
-    if used > code.len() || used > 1048576 || used % 4 != 0 {
+fn standalone_calls(code: &[u8], used: usize, first: usize) -> Stop {
+    if first > used || used > code.len() || used - first > 1048576 || (used - first) % 4 != 0 {
         return Stop::FetchFault;
     }
-    let mut at: usize = 0;
+    let mut at: usize = first;
     while at < used
         decreases used - at
     {
@@ -213,7 +217,7 @@ pub fn run_with_host(
     max_cycles: u64,
     step_limit: usize,
 ) -> Stop {
-    let admitted = standalone_calls(&code, used);
+    let admitted = standalone_calls(&code, used, 0);
     if admitted != Stop::SliceComplete {
         return admitted;
     }
@@ -225,7 +229,9 @@ pub fn run_with_host(
         host.fault = Failure::Workspace;
         return Stop::HostFault;
     }
+    let view = baseline_image::raw(used);
     execute(
+        &view,
         &code,
         used,
         &mut machine,
@@ -240,7 +246,40 @@ pub fn run_with_host(
     )
 }
 
+pub fn run_image(
+    image: &[u8], used: usize, machine: &mut Machine, space: &mut Layout,
+    backing: &mut [u8], host: &mut State, published: &mut [u8], step_limit: usize,
+) -> ImageRun {
+    let mut view = baseline_image::raw(0);
+    let literal = baseline_image::inspect(&image, used, &mut view);
+    if literal != LiteralStatus::Checked {
+        return ImageRun { loaded: false, literal: literal, stop: Stop::FetchFault };
+    }
+    let region = baseline_image::segment(&view);
+    if image[6] != 0 || image[7] != 0 {
+        return ImageRun { loaded: false, literal: literal, stop: Stop::ExternalInstruction };
+    }
+    let admitted = standalone_calls(&image, used, region.header + region.first);
+    if admitted != Stop::SliceComplete { return ImageRun { loaded: false, literal: literal, stop: admitted }; }
+    if !baseline_image::bindings(&image, used, &view) {
+        return ImageRun { loaded: false, literal: LiteralStatus::InvalidReference, stop: Stop::FetchFault };
+    }
+    if !baseline_image::assigned(&image, used, &view) {
+        return ImageRun { loaded: false, literal: literal, stop: Stop::InvalidOpcode };
+    }
+    let fits = match baseline_memory::backing_size(&space) { Some(n) => n <= backing.len(), None => false };
+    if !fits || !baseline_host::ready(&host, &space, &published) {
+        host.fault = Failure::Workspace;
+        return ImageRun { loaded: true, literal: literal, stop: Stop::HostFault };
+    }
+    if machine.cycles == 0 && machine.pc == 0 && !machine.halted { machine.pc = region.first as u64; }
+    let stopped = execute(&view, &image, used - region.header, &mut machine, region.cycles, step_limit,
+        &mut space, &mut backing, true, &mut host, &mut published, true);
+    ImageRun { loaded: true, literal: literal, stop: stopped }
+}
+
 fn execute(
+    view: &View,
     code: &[u8],
     used: usize,
     machine: &mut Machine,
@@ -253,7 +292,8 @@ fn execute(
     published: &mut [u8],
     host_enabled: bool,
 ) -> Stop {
-    if used > code.len() {
+    let region = baseline_image::segment(&view);
+    if region.header > code.len() || used > code.len() - region.header {
         return Stop::FetchFault;
     }
     let mut left = step_limit;
@@ -269,7 +309,8 @@ fn execute(
         if max_cycles != 0 && machine.cycles >= max_cycles {
             return Stop::CycleLimit;
         }
-        let fetched = instruction_fetch::read(&code, used, machine.pc);
+        if machine.pc < region.first as u64 { return Stop::FetchFault; }
+        let fetched = instruction_fetch::read_image(&code, used, region.header, machine.pc);
         if !fetched.valid {
             return Stop::FetchFault;
         }
@@ -300,14 +341,16 @@ fn execute(
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = baseline_host::invoke(
+            let change = baseline_host::invoke_image(
                 number,
                 argument,
                 machine.gas - price,
                 &mut host,
                 &mut space,
-                &backing,
+                &mut backing,
                 &mut published,
+                &code,
+                &view,
             );
             if host.fault == Failure::Workspace {
                 return Stop::HostFault;
@@ -325,7 +368,8 @@ fn execute(
             }
         }
         let memory = memory_enabled && op >= 48 && op <= 51;
-        if !arithmetic && !control && !memory && !syscall && op != 97 {
+        let literal = region.header != 0 && (op == 52 || op == 53);
+        if !arithmetic && !control && !memory && !syscall && !literal && op != 97 {
             return Stop::ExternalInstruction;
         }
         if !syscall {
@@ -342,17 +386,25 @@ fn execute(
         let next = pc +% 4;
         let mut target = next;
         let mut cycles: u64 = 1;
-        if memory {
+        if literal {
+            let index = (word & 65535) as usize;
+            let cell = match baseline_image::entry(&code, &view, index) {
+                Some(v) => v, None => { return Stop::FetchFault; }
+            };
+            if cell.pointer != (op == 52) { return Stop::FetchFault; }
+            store(&mut machine, rd, cell.bits);
+        } else if memory {
             let write = (op & 1) != 0;
             let base = reg(&machine, if write { rd } else { rs });
             let addr = if op < 50 { base +% imm } else { base };
             let low = reg(&machine, rs);
             let high = reg(&machine, rt);
-            let pair = baseline_memory::transfer(
+            let pair = baseline_memory::transfer_image(
                 &mut space,
                 &mut backing,
                 &code,
                 used,
+                region.header,
                 op,
                 addr,
                 low,
