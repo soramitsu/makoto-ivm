@@ -1,6 +1,6 @@
 # Iroha Virtual Machine in Makoto
 
-This Kamotsu library implements instruction fetch, opcode gas prices, public scalar C10 instructions and standalone scalar execution for baseline ABI v1 of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
+This Kamotsu library implements instruction fetch, opcode gas prices, public scalar C10 instructions and standalone scalar and memory execution for baseline ABI v1 of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
 
 | Module | Behavior |
 | --- | --- |
@@ -8,10 +8,15 @@ This Kamotsu library implements instruction fetch, opcode gas prices, public sca
 | `instruction_gas` | Return the opcode price for the selected baseline or C10 profile. Baseline vector prices scale with the supplied logical vector length. Unknown opcodes and zero-price opcodes have distinct results. |
 | `public_scalar` | Decode the ordered source registers and apply all 31 operations of the C10 public scalar packet. Handles register aliases, r0, signed 14-bit immediates, wrapping arithmetic and high-word multiplication. A rejected word preserves the caller's register file. |
 | `baseline_run` | Execute admitted standalone baseline scalar code using all 256 registers, its own gas and completed-cycle counters, branches, jumps and HALT. A caller can resume execution at a bounded time-slice boundary. |
+| `baseline_memory` | Execute 64-bit and vector-mode 128-bit scalar loads and stores with aligned little-endian operands. The guest has read-only code and input, bounded heap and stack, and a readable append-only output region. |
 
 `baseline_run` implements the 42 baseline integer arithmetic and comparison opcodes, six signed and unsigned conditional branches, `JAL`, `JR`, `JALR`, `JMP`, `GETGAS` and `HALT`. The baseline word uses 8-bit register indices and its own immediates. The runner shares decoded public arithmetic with the C10 module. It preserves the price and completed-cycle distinction for arithmetic faults, cycle limits and gas exhaustion.
 
-The caller owns authenticated profile selection, artifact admission and the contract calling convention. The public standalone runner hands memory, vector and cryptographic instructions, `JALS`, and allowed host syscalls back to their execution owners before debiting them. It identifies unknown baseline syscalls using `ivm_abi::baseline_surface`. Private registers, ZK execution, contract child-call accounting and the complete baseline `abi.v1` host profile remain outside this library's qualified surface.
+The caller owns authenticated profile selection, artifact admission and the contract calling convention.
+
+Use `baseline_run::start_with_memory` and `run_with_memory` to initialize the stack-top register and execute guest memory instructions. The construction gas selects the stock stack size. `baseline_memory::layout` maps the entire heap, input, output and stack into caller-owned bytes. `windowed_layout` supports a retained image with selected resident ranges. A missing local window returns `BackingUnavailable` with the PC, gas, cycles and output cursor intact so a caller can supply the bytes and resume. Guest permission and alignment faults charge the stock instruction price.
+
+The public scalar-only entry point continues handing off memory words. Literal-table loads, vector arithmetic, cryptographic instructions, `JALS` and allowed host syscalls require their corresponding execution owners. The runner identifies unknown baseline syscalls using `ivm_abi::baseline_surface`. Private registers, ZK execution, protected contract call frames, child-call accounting and the complete baseline `abi.v1` host profile remain outside this library's qualified surface.
 
 Place the independent packages in sibling directories using the [Kamotsu library catalog](https://github.com/soramitsu/makoto/pull/2). Run the package and Rust comparisons from this directory. Supply the actual Rust IVM rlib for the revision being compared.
 
@@ -20,8 +25,11 @@ kamotsu --package . fmt --check
 kamotsu --package . test --native
 python3 conformance/compare.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB"
 python3 conformance/compare_baseline.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB"
+python3 conformance/compare_baseline.py --memory --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB"
 ```
 
 The Rust reference exercises all primary opcode bytes for operand classification and gas, eight code extents with aligned, unaligned and large program counters, and execution of 372 small programs through the C10 engine. Each scalar program compares the original inputs and four observable registers after execution.
 
 The baseline suite runs 582 independently generated programs against the Rust baseline engine and both Makoto backends. Each case checks the stop reason, byte PC, unspent gas, completed cycles and six registers. Cases exercise arithmetic on boundary values, overlapping source and destination registers, high register numbers, backward loops, indirect jump alignment, arithmetic faults, step and gas exhaustion, and a program without a terminating HALT.
+
+The memory corpus runs 218 admitted programs through the stock Rust baseline. It compares the stop reason, exact fault address, PC, gas, cycles, seven registers, output cursor and eleven memory reads. Cases cover signed offset wrap, writable and read-only region ends, output holes and rewinds, gas and cycle faults, register overlap, vector mode and the 4 MiB stack ceiling. Checked-native Makoto runs the corpus with both fully resident and windowed memory. The reference interpreter runs the same programs with the same initial contents in resident windows.

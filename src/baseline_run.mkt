@@ -107,12 +107,56 @@ fn taken(op: u8, a: u64, b: u64) -> bool {
     }
 }
 
+pub fn start_with_memory(gas: u64, space: &Layout) -> Machine {
+    let mut machine = start(gas);
+    if space.stack_bytes <= 4194304 {
+        machine.registers[31] = 0x300000 + space.stack_bytes as u64;
+    }
+    machine
+}
+
 pub fn run(
     code: &[u8],
     used: usize,
     machine: &mut Machine,
     max_cycles: u64,
     step_limit: usize,
+) -> Stop {
+    let mut space = baseline_memory::windowed_layout(0, 0, false);
+    let mut empty = [0u8; 1];
+    execute(&code, used, &mut machine, max_cycles, step_limit, &mut space, &mut empty, false)
+}
+
+pub fn run_with_memory(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop {
+    let good = match baseline_memory::backing_size(&space) {
+        Some(n) => n <= backing.len(),
+        None => false,
+    };
+    if !good || used > 1048576 {
+        space.fault = Fault::InvalidLayout;
+        space.fault_address = 0;
+        return Stop::MemoryFault;
+    }
+    execute(&code, used, &mut machine, max_cycles, step_limit, &mut space, &mut backing, true)
+}
+
+fn execute(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    max_cycles: u64,
+    step_limit: usize,
+    space: &mut Layout,
+    backing: &mut [u8],
+    memory_enabled: bool,
 ) -> Stop {
     if used > code.len() {
         return Stop::FetchFault;
@@ -155,7 +199,8 @@ pub fn run(
             machine.gas -= price;
             return Stop::UnknownSyscall;
         }
-        if !arithmetic && !control && op != 97 {
+        let memory = memory_enabled && op >= 48 && op <= 51;
+        if !arithmetic && !control && !memory && op != 97 {
             return Stop::ExternalInstruction;
         }
         if machine.gas < price {
@@ -170,7 +215,36 @@ pub fn run(
         let next = pc +% 4;
         let mut target = next;
         let mut cycles: u64 = 1;
-        if arithmetic {
+        if memory {
+            let write = (op & 1) != 0;
+            let base = reg(&machine, if write { rd } else { rs });
+            let addr = if op < 50 { base +% imm } else { base };
+            let low = reg(&machine, rs);
+            let high = reg(&machine, rt);
+            let pair = baseline_memory::transfer(
+                &mut space,
+                &mut backing,
+                &code,
+                used,
+                op,
+                addr,
+                low,
+                high,
+            );
+            if space.fault == Fault::BackingUnavailable {
+                machine.gas += price;
+                return Stop::MemoryFault;
+            }
+            if space.fault != Fault::Clear {
+                return Stop::MemoryFault;
+            }
+            if !write {
+                store(&mut machine, rd, pair.low);
+                if op == 50 {
+                    store(&mut machine, rt, pair.high);
+                }
+            }
+        } else if arithmetic {
             let x = reg(&machine, rs);
             let y = reg(&machine, rt);
             let previous = reg(&machine, rd);
@@ -270,4 +344,58 @@ fn standalone_invalid_and_external_words_leave_the_current_cut_intact() {
         && m.pc == 0
         && m.gas == 12
         && m.cycles == 0;
+}
+
+#[test]
+fn a_missing_window_resumes_with_the_same_pc_gas_and_output_cut() {
+    let words = [201u8, 2, 1, 51, 255, 1, 247, 50, 0, 0, 0, 73];
+    let mut space = baseline_memory::layout(100, 64, true);
+    baseline_memory::clear_windows(&mut space);
+    let mut bytes = [0u8; 16];
+    let mut m = start_with_memory(10, &space);
+    m.registers[1] = 0x210010;
+    m.registers[2] = 0x1122334455667788;
+    m.registers[201] = 0xaabbccddeeff0102;
+    let missing = run_with_memory(&words, 12, &mut m, &mut space, &mut bytes, 0, 3);
+    assert missing == Stop::MemoryFault
+        && space.fault == Fault::BackingUnavailable
+        && space.fault_address == 0x210010
+        && m.gas == 10
+        && m.pc == 0
+        && m.cycles == 0
+        && space.output_used == 0;
+    let mapped = baseline_memory::add_window(&mut space, 0x210010, 16);
+    let completed = run_with_memory(&words, 12, &mut m, &mut space, &mut bytes, 0, 3);
+    assert mapped
+        && completed == Stop::Halted
+        && m.gas == 0
+        && m.cycles == 3
+        && space.output_used == 32;
+    assert bytes[0] == 0x88
+        && bytes[15] == 0xaa
+        && m.registers[247] == m.registers[2]
+        && m.registers[255] == m.registers[201];
+}
+
+#[test]
+fn failed_wide_output_store_keeps_both_words_and_the_append_cursor() {
+    let words = [201u8, 2, 1, 51, 0, 0, 0, 73];
+    let mut space = baseline_memory::layout(100, 64, true);
+    baseline_memory::clear_windows(&mut space);
+    let mapped = baseline_memory::add_window(&mut space, 0x210000, 32);
+    let mut bytes = [0xa5u8; 32];
+    space.output_used = 24;
+    let mut m = start_with_memory(5, &space);
+    m.registers[1] = 0x210010;
+    let denied = run_with_memory(&words, 8, &mut m, &mut space, &mut bytes, 0, 2);
+    assert mapped
+        && denied == Stop::MemoryFault
+        && space.fault == Fault::WriteViolation
+        && space.fault_address == 0x210010;
+    assert bytes[16] == 0xa5
+        && bytes[31] == 0xa5
+        && space.output_used == 24
+        && m.gas == 0
+        && m.cycles == 0
+        && m.pc == 0;
 }

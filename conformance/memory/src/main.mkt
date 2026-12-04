@@ -1,0 +1,355 @@
+use baseline_memory::Fault;
+use baseline_run::Stop;
+
+fn read_number() -> Option<u64>
+    uses io
+{
+    let mut num: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        num |= (x as u64) <<% (8 * i);
+        i += 1;
+    }
+    Some(num)
+}
+
+fn number() -> u64
+    uses io
+{
+    match read_number() {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+fn code(outcome: Stop) -> u64 {
+    match outcome {
+        Stop::Halted => 0,
+        Stop::SliceComplete => 1,
+        Stop::MissingHalt => 2,
+        Stop::CycleLimit => 3,
+        Stop::OutOfGas => 4,
+        Stop::FetchFault => 5,
+        Stop::InvalidOpcode => 6,
+        Stop::ArithmeticTrap => 7,
+        Stop::ExternalInstruction => 8,
+        Stop::UnknownSyscall => 9,
+        Stop::MemoryFault => 10,
+    }
+}
+
+fn fault_code(f: Fault) -> u64 {
+    match f {
+        Fault::Clear => 0,
+        Fault::BackingUnavailable => 16,
+        Fault::PrivacyViolation => 15,
+        Fault::InvalidLayout => 10,
+        Fault::VectorDisabled => 11,
+        Fault::Misaligned => 12,
+        Fault::ReadViolation => 13,
+        Fault::WriteViolation => 14,
+    }
+}
+
+fn raw_word(bytes: &[u8], at: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        value |= (bytes[at + i] as u64) <<% ((8 * i) as u32);
+        i += 1;
+    }
+    value
+}
+
+fn test_one(
+    count: usize,
+    base: u64,
+    vector: bool,
+    gas: u64,
+    limit: u64,
+    heap: usize,
+    initial_gas: u64,
+    windowed: bool,
+    bytes: &mut [u8],
+) -> bool
+    uses io
+{
+    if count > 12 {
+        return false;
+    }
+    let mut words = [0u8; 48];
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let w = number();
+        let off = 4 * i;
+        words[off] = w as% u8;
+        words[off + 1] = (w >> 8) as% u8;
+        words[off + 2] = (w >> 16) as% u8;
+        words[off + 3] = (w >> 24) as% u8;
+        i += 1;
+    }
+    let mut space = baseline_memory::layout(initial_gas, heap, vector);
+    if windowed {
+        baseline_memory::clear_windows(&mut space);
+        // Resident original pages include the two ends of input, the output overlap
+        // and the address selected by this guest's base register.
+        let pages = [
+            0x100000u64,
+            0x200000,
+            0x20fff0,
+            0x210000,
+            0x210010,
+            0x300000,
+            base & !15u64,
+            (base +% 8) & !15u64,
+        ];
+        let mut page: usize = 0;
+        while page < pages.len()
+            decreases pages.len() - page
+        {
+            let start = pages[page];
+            let mut size: usize = 16;
+            if start >= 0x100000 && start < 0x200000 && start - 0x100000 < heap as u64 {
+                let remain = heap - (start - 0x100000) as usize;
+                if remain < 16 {
+                    size = remain;
+                }
+            }
+            let selected = baseline_memory::add_window(&mut space, start, size);
+            page += 1;
+        }
+    }
+    let mut m = baseline_run::start_with_memory(gas, &space);
+    m.registers[1] = base;
+    m.registers[2] = 0x89abcdef01234567u64;
+    m.registers[201] = 0xfedcba9876543210u64;
+    m.registers[247] = 0xaabbccddu64;
+    m.registers[255] = 0xbabecafeu64;
+    let input_first = match baseline_memory::offset(&space, 0x200000, 16) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let input_last = match baseline_memory::offset(&space, 0x20fff8, 8) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    i = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        bytes[input_first + i] = 0xa5;
+        if i < 8 {
+            bytes[input_last + i] = 0x3c;
+        }
+        i += 1;
+    }
+    let outcome = baseline_run::run_with_memory(
+        &words,
+        count * 4,
+        &mut m,
+        &mut space,
+        &mut bytes,
+        limit,
+        512,
+    );
+    let status = if outcome == Stop::MemoryFault { fault_code(space.fault) } else { code(outcome) };
+    let values = [
+        status,
+        space.fault_address as u64,
+        m.pc,
+        m.gas,
+        m.cycles,
+        space.output_used as u64,
+        m.registers[0],
+        m.registers[1],
+        m.registers[2],
+        m.registers[31],
+        m.registers[201],
+        m.registers[247],
+        m.registers[255],
+    ];
+    i = 0;
+    while i < values.len()
+        decreases values.len() - i
+    {
+        let expected = number();
+        if expected != values[i] {
+            print_str("register or status field ");
+            print_uint(i as u64);
+            print_str(" expected ");
+            print_uint(expected);
+            print_str(" got ");
+            print_uint(values[i]);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    let aligned = base & !7u64;
+    let probes = [
+        0u64,
+        0x100000,
+        0x100008,
+        0x200000,
+        0x210000,
+        0x210008,
+        0x210010,
+        0x210018,
+        0x300000,
+        aligned,
+        aligned +% 8,
+    ];
+    i = 0;
+    while i < probes.len()
+        decreases probes.len() - i
+    {
+        let valid = number() == 1;
+        let expected = number();
+        let address = probes[i];
+        let mut resident = true;
+        let actual = if count * 4 >= 8 && address <= (count * 4 - 8) as u64 {
+            raw_word(&words, address as usize)
+        } else {
+            match baseline_memory::offset(&space, address, 8) {
+                Some(at) => raw_word(&bytes, at),
+                None => {
+                    resident = false;
+                    0
+                }
+            }
+        };
+        if valid != resident || expected != actual {
+            print_str("memory at ");
+            print_uint(probes[i]);
+            print_str(" expected ");
+            print_uint(expected);
+            print_str(" got ");
+            print_uint(actual);
+            println();
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let windowed = number() == 1;
+    let mut cases: u64 = 0;
+    while cases < 10000
+        decreases 10000 - cases
+    {
+        let count = match read_number() {
+            Some(v) => v,
+            None => {
+                print_uint(cases);
+                println();
+                return 0;
+            }
+        };
+        if count > 12 {
+            return 1;
+        }
+        let base = number();
+        let vector = number() != 0;
+        let gas = number();
+        let limit = number();
+        let heap = number();
+        let initial_gas = number();
+        let space = baseline_memory::layout(initial_gas, heap as usize, vector);
+        let total = match baseline_memory::backing_size(&space) {
+            Some(n) => n,
+            None => {
+                return 1;
+            }
+        };
+        let mut local = [0u8; 128];
+        let ok = if windowed {
+            test_one(
+                count as usize,
+                base,
+                vector,
+                gas,
+                limit,
+                heap as usize,
+                initial_gas,
+                true,
+                &mut local,
+            )
+        } else if total <= 163904 {
+            test_one(
+                count as usize,
+                base,
+                vector,
+                gas,
+                limit,
+                heap as usize,
+                initial_gas,
+                false,
+                &mut scratch_bytes(163904),
+            )
+        } else if total <= 178368 {
+            test_one(
+                count as usize,
+                base,
+                vector,
+                gas,
+                limit,
+                heap as usize,
+                initial_gas,
+                false,
+                &mut scratch_bytes(178368),
+            )
+        } else if total <= 1212416 {
+            test_one(
+                count as usize,
+                base,
+                vector,
+                gas,
+                limit,
+                heap as usize,
+                initial_gas,
+                false,
+                &mut scratch_bytes(1212416),
+            )
+        } else {
+            test_one(
+                count as usize,
+                base,
+                vector,
+                gas,
+                limit,
+                heap as usize,
+                initial_gas,
+                false,
+                &mut scratch_bytes(4292672),
+            )
+        };
+        if !ok {
+            print_str("case ");
+            print_uint(cases);
+            println();
+            return 1;
+        }
+        cases += 1;
+    }
+    1
+}

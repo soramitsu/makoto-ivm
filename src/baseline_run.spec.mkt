@@ -1,4 +1,6 @@
 use program_header::Profile;
+use baseline_memory::Layout;
+use baseline_memory::Fault;
 
 /// Public, standalone baseline scalar registers and counters. The PC is a byte offset in the executable extent.
 pub struct Machine {
@@ -21,6 +23,7 @@ pub enum Stop {
     ArithmeticTrap,
     ExternalInstruction,
     UnknownSyscall,
+    MemoryFault,
 }
 
 /// Initialize a public standalone scalar invocation with a gas budget.
@@ -34,6 +37,22 @@ pub fn run(
     code: &[u8],
     used: usize,
     machine: &mut Machine,
+    max_cycles: u64,
+    step_limit: usize,
+) -> Stop;
+
+/// Initialize a standalone VM including its guest-visible stack-top register.
+pub fn start_with_memory(gas: u64, space: &Layout) -> Machine;
+
+/// Execute public standalone baseline memory and scalar instructions on one invocation.
+/// The caller installs the admitted code, input and any initial RAM into the specified layout.
+/// A memory failure gives its detailed cause and address in space; preflight rejects invalid backing.
+pub fn run_with_memory(
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
     max_cycles: u64,
     step_limit: usize,
 ) -> Stop;

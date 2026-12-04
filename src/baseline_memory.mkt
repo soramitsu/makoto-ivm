@@ -1,0 +1,265 @@
+pub fn windowed_layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout {
+    let stack = if construction_gas <= 16384 {
+        65536u64
+    } else if construction_gas >= 1048576 {
+        4194304u64
+    } else {
+        (construction_gas * 4) & !15u64
+    };
+    Layout {
+        starts: [0u64; 16],
+        lengths: [0usize; 16],
+        positions: [0usize; 16],
+        count: 0,
+        capacity: 0,
+        heap_bytes: heap_bytes,
+        stack_bytes: stack as usize,
+        vector_enabled: vector_enabled,
+        output_used: 0,
+        fault: Fault::Clear,
+        fault_address: 0,
+    }
+}
+
+pub fn layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout {
+    let mut space = windowed_layout(construction_gas, heap_bytes, vector_enabled);
+    let stack = space.stack_bytes;
+    if heap_bytes <= 1048576 {
+        if heap_bytes != 0 {
+            let heap = add_window(&mut space, 0x100000, heap_bytes);
+        }
+        let input = add_window(&mut space, 0x200000, 65536);
+        let output = add_window(&mut space, 0x210000, 32768);
+        let stack_window = add_window(&mut space, 0x300000, stack as usize);
+    }
+    space
+}
+
+pub fn clear_windows(space: &mut Layout) {
+    space.count = 0;
+    space.capacity = 0;
+}
+
+fn limit(space: &Layout, start: u64) -> u64 {
+    if start >= 0x100000 && start < 0x200000 && space.heap_bytes <= 1048576 {
+        return 0x100000 + space.heap_bytes as u64;
+    }
+    if start >= 0x200000 && start < 0x210000 {
+        return 0x210000;
+    }
+    if start >= 0x210000 && start < 0x218000 {
+        return 0x218000;
+    }
+    if start >= 0x300000 && space.stack_bytes <= 4194304 {
+        return 0x300000 + space.stack_bytes as u64;
+    }
+    0
+}
+
+pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool {
+    let end = limit(&space, start);
+    if bytes == 0
+        || space.count >= 16
+        || start % 16 != 0
+        || start >= end
+        || bytes as u64 > end - start {
+        return false;
+    }
+    let last = start + bytes as u64;
+    if last != end && last % 16 != 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < space.count
+        decreases space.count - i
+    {
+        let previous = space.starts[i];
+        if start < previous + space.lengths[i] as u64 && previous < last {
+            return false;
+        }
+        i += 1;
+    }
+    space.starts[space.count] = start;
+    space.lengths[space.count] = bytes;
+    space.positions[space.count] = space.capacity;
+    space.count += 1;
+    space.capacity += bytes;
+    true
+}
+
+pub fn offset(space: &Layout, address: u64, width: usize) -> Option<usize> {
+    if width == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < space.count
+        decreases space.count - i
+    {
+        let start = space.starts[i];
+        if inside(address, width as u64, start, space.lengths[i] as u64) {
+            return Some(space.positions[i] + (address - start) as usize);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn backing_size(space: &Layout) -> Option<usize> {
+    if space.heap_bytes > 1048576
+        || space.stack_bytes < 65536
+        || space.stack_bytes > 4194304
+        || space.stack_bytes % 16 != 0
+        || space.output_used > 32768 {
+        return None;
+    }
+    Some(space.capacity)
+}
+
+fn zero() -> Pair {
+    Pair { low: 0, high: 0 }
+}
+
+fn fail(space: &mut Layout, fault: Fault, address: u64) -> Pair {
+    space.fault = fault;
+    space.fault_address = address as% u32;
+    zero()
+}
+
+fn little(data: &[u8], at: usize) -> u64 {
+    match byteorder::read_uint(&data, at, data.len(), 8, Endian::Little) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn read_pair(data: &[u8], at: usize, wide: bool) -> Pair {
+    Pair { low: little(&data, at), high: if wide { little(&data, at + 8) } else { 0 } }
+}
+
+fn inside(address: u64, width: u64, start: u64, length: u64) -> bool {
+    address >= start && length >= width && address - start <= length - width
+}
+
+pub fn transfer(
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    op: u8,
+    address: u64,
+    low: u64,
+    high: u64,
+) -> Pair {
+    let size = match backing_size(&space) {
+        Some(n) => n,
+        None => {
+            return fail(&mut space, Fault::InvalidLayout, 0);
+        }
+    };
+    if backing.len() < size || used > code.len() || used > 1048576 || op < 48 || op > 51 {
+        return fail(&mut space, Fault::InvalidLayout, 0);
+    }
+    space.fault = Fault::Clear;
+    space.fault_address = 0;
+    let wide = op >= 50;
+    let writing = (op & 1) != 0;
+    if wide && !space.vector_enabled {
+        return fail(&mut space, Fault::VectorDisabled, 0);
+    }
+    let width = if wide { 16u64 } else { 8u64 };
+    // The 64-bit store preflights its privacy range before the aligned store.
+    // The wide baseline instruction also checks alignment before that preflight.
+    if writing && !wide && address > u64::MAX - width {
+        return fail(&mut space, Fault::PrivacyViolation, 0);
+    }
+    if address % width != 0 {
+        return fail(&mut space, Fault::Misaligned, address);
+    }
+    if writing && address > u64::MAX - width {
+        return fail(&mut space, Fault::PrivacyViolation, 0);
+    }
+    if inside(address, width, 0, used as u64) {
+        if writing {
+            return fail(&mut space, Fault::WriteViolation, address);
+        }
+        return read_pair(&code, address as usize, wide);
+    }
+    let end = limit(&space, address);
+    if address >= end || width > end - address {
+        return fail(
+            &mut space,
+            if writing { Fault::WriteViolation } else { Fault::ReadViolation },
+            address,
+        );
+    }
+    if writing && address >= 0x200000 && address < 0x210000 {
+        return fail(&mut space, Fault::WriteViolation, address);
+    }
+    let mut output_end = space.output_used;
+    if writing && address >= 0x210000 && address < 0x218000 {
+        let off = (address - 0x210000) as usize;
+        if off < output_end {
+            return fail(&mut space, Fault::WriteViolation, address);
+        }
+        output_end = off + width as usize;
+    }
+    let at = match offset(&space, address, width as usize) {
+        Some(n) => n,
+        None => {
+            return fail(&mut space, Fault::BackingUnavailable, address);
+        }
+    };
+    if !writing {
+        return read_pair(&backing, at, wide);
+    }
+    // The entire destination, including both halves, is admitted before the first write.
+    let wrote_low = byteorder::write_uint(&mut backing, at, size, 8, Endian::Little, low);
+    if wide {
+        let wrote_high = byteorder::write_uint(&mut backing, at + 8, size, 8, Endian::Little, high);
+    }
+    space.output_used = output_end;
+    zero()
+}
+
+#[test]
+fn layout_derives_and_bounds_the_stack_and_rejects_short_caller_backing() {
+    let a = layout(0, 0, false);
+    let b = layout(20003, 32, false);
+    let c = layout(u64::MAX, 1048576, true);
+    let d = layout(3, 1048577, true);
+    assert a.stack_bytes == 65536 && b.stack_bytes == 80000 && c.stack_bytes == 4194304;
+    let invalid = backing_size(&d);
+    assert match invalid {
+        Some(n) => false,
+        None => true,
+    };
+    let mut tiny = [0u8; 1];
+    let mut space = layout(0, 0, true);
+    let code = [0u8; 16];
+    let pair = transfer(&mut space, &mut tiny, &code, 16, 50, 0, 0, 0);
+    assert space.fault == Fault::InvalidLayout && space.output_used == 0 && pair.low == 0;
+}
+
+#[test]
+fn a_window_fits_one_region_and_an_entire_aligned_operand() {
+    let mut space = layout(0, 27, true);
+    clear_windows(&mut space);
+    let overlap = add_window(&mut space, 0x100000, 32);
+    let first = add_window(&mut space, 0x100000, 16);
+    let again = add_window(&mut space, 0x100000, 16);
+    let last = add_window(&mut space, 0x100010, 11);
+    let misaligned = add_window(&mut space, 0x300008, 16);
+    let zero_len = add_window(&mut space, 0x300000, 0);
+    let top = add_window(&mut space, u64::MAX, 8);
+    let loc = offset(&space, 0x100018, 8);
+    let fit = offset(&space, 0x100010, 8);
+    assert !overlap && first && !again && last && !misaligned && !zero_len && !top;
+    assert match loc {
+        Some(v) => false,
+        None => true,
+    };
+    assert match fit {
+        Some(v) => v == 16,
+        None => false,
+    };
+}

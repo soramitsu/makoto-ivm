@@ -41,6 +41,7 @@ fn code(outcome: Stop) -> u64 {
         Stop::ArithmeticTrap => 7,
         Stop::ExternalInstruction => 8,
         Stop::UnknownSyscall => 9,
+        Stop::MemoryFault => 10,
     }
 }
 

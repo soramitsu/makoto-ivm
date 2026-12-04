@@ -1,0 +1,70 @@
+use byteorder::Endian;
+
+/// Guest access results for public standalone baseline memory instructions.
+pub enum Fault {
+    Clear,
+    InvalidLayout,
+    BackingUnavailable,
+    VectorDisabled,
+    PrivacyViolation,
+    Misaligned,
+    ReadViolation,
+    WriteViolation,
+}
+
+/// The caller owns the backing bytes. Their order is active heap, input, output, then stack.
+/// Code is read from the separately supplied initialized code region.
+pub struct Layout {
+    starts: [u64; 16],
+    lengths: [usize; 16],
+    positions: [usize; 16],
+    count: usize,
+    capacity: usize,
+    pub heap_bytes: usize,
+    pub stack_bytes: usize,
+    pub vector_enabled: bool,
+    pub output_used: usize,
+    pub fault: Fault,
+    pub fault_address: u32,
+}
+
+pub struct Pair {
+    pub low: u64,
+    pub high: u64,
+}
+
+/// Derive the stack from the VM's construction gas. The full heap ceiling is 1 MiB.
+/// A host may supply its smaller active heap limit before installing any bytes.
+pub fn layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout;
+
+/// Construct the same guest geometry with no resident windows. Add ranges of local
+/// backing explicitly. A legal access that needs another window suspends before any debit.
+pub fn windowed_layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout;
+
+/// Discard local mappings, preserving the guest geometry and append cursor. The caller
+/// may supply selected windows of its own retained image and handle missing resident ranges.
+pub fn clear_windows(space: &mut Layout);
+
+/// Append a nonoverlapping window of one guest region, starting at a 16-byte boundary.
+/// End at another 16-byte boundary or the region end. Windows are packed in insertion order.
+pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool;
+
+/// Translate an entire already mapped guest span for the owner of the backing.
+pub fn offset(space: &Layout, address: u64, width: usize) -> Option<usize>;
+
+/// Size of the caller backing required by the current windows.
+pub fn backing_size(space: &Layout) -> Option<usize>;
+
+/// Perform a single admitted LOAD64, STORE64, LOAD128 or STORE128 at its computed address.
+/// On failure both the guest-visible bytes and output cursor retain their previous values.
+/// fault_address retains the Rust trap's low 32 bits when the trap carries an address.
+pub fn transfer(
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    op: u8,
+    address: u64,
+    low: u64,
+    high: u64,
+) -> Pair;
