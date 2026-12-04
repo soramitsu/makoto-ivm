@@ -170,7 +170,12 @@ pub fn transfer_image(
             return fail(&mut space, Fault::InvalidLayout, 0);
         }
     };
-    if backing.len() < size || header > code.len() || used > code.len() - header || used > 1048576 || op < 48 || op > 51 {
+    if backing.len() < size
+        || header > code.len()
+        || used > code.len() - header
+        || used > 1048576
+        || op < 48
+        || op > 51 {
         return fail(&mut space, Fault::InvalidLayout, 0);
     }
     space.fault = Fault::Clear;
@@ -320,4 +325,144 @@ pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool
         i += 1;
     }
     true
+}
+
+fn block_fault(space: &mut Layout, fault: Fault, address: u64) -> bool {
+    space.fault = fault;
+    space.fault_address = address as% u32;
+    false
+}
+fn mapped(space: &mut Layout, address: u64, width: usize, capacity: usize) -> bool {
+    let size = match backing_size(&space) {
+        Some(v) => v,
+        None => {
+            return block_fault(&mut space, Fault::InvalidLayout, 0);
+        }
+    };
+    if capacity < size {
+        return block_fault(&mut space, Fault::InvalidLayout, 0);
+    }
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        let a = address + i as u64;
+        if offset(&space, a, 1) == None {
+            return block_fault(&mut space, Fault::BackingUnavailable, a);
+        }
+        i += 1;
+    }
+    true
+}
+pub fn load_bytes(
+    space: &mut Layout,
+    backing: &[u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+    address: u64,
+    out: &mut [u8],
+) -> bool {
+    space.fault = Fault::Clear;
+    space.fault_address = 0;
+    if header > code.len() || used > code.len() - header || used > 1048576 {
+        return block_fault(&mut space, Fault::InvalidLayout, 0);
+    }
+    let n = out.len();
+    if n == 0 {
+        return true;
+    }
+    let mut i: usize = 0;
+    if inside(address, n as u64, 0, used as u64) {
+        let first = header + address as usize;
+        while i < n
+            decreases n - i
+        {
+            out[i] = code[first + i];
+            i += 1;
+        }
+        return true;
+    }
+    let end = limit(&space, address);
+    if address >= end || (n as u64) > end - address {
+        return block_fault(&mut space, Fault::ReadViolation, address);
+    }
+    let ok = mapped(&mut space, address, n, backing.len());
+    if !ok {
+        return false;
+    }
+    while i < n
+        decreases n - i
+    {
+        let pos = match offset(&space, address + i as u64, 1) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        out[i] = backing[pos];
+        i += 1;
+    }
+    true
+}
+pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool {
+    space.fault = Fault::Clear;
+    space.fault_address = 0;
+    let n = bytes.len();
+    if n == 0 {
+        return true;
+    }
+    // The VM preflights the public privacy range before permission/append checks.
+    if address > u64::MAX - (n as u64) {
+        return block_fault(&mut space, Fault::PrivacyViolation, 0);
+    }
+    let end = limit(&space, address);
+    if address >= end || (n as u64) > end - address || (address >= 0x200000 && address < 0x210000) {
+        return block_fault(&mut space, Fault::WriteViolation, address);
+    }
+    let output = address >= 0x210000 && address < 0x218000;
+    if output && address - 0x210000 < (space.output_used as u64) {
+        return block_fault(&mut space, Fault::WriteViolation, address);
+    }
+    let ok = mapped(&mut space, address, n, backing.len());
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let pos = match offset(&space, address + i as u64, 1) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        backing[pos] = bytes[i];
+        i += 1;
+    }
+    if output {
+        space.output_used = (address - 0x210000) as usize + n;
+    }
+    true
+}
+
+#[test]
+fn unaligned_spans_across_windows_retry_without_publishing_a_prefix() {
+    let mut space = windowed_layout(100, 128, false);
+    let first = add_window(&mut space, 0x210000, 16);
+    let mut bytes = [3u8; 32];
+    let value = [9u8; 16];
+    let original = bytes;
+    let unavailable = store_bytes(&mut space, &mut bytes, 0x210001, &value);
+    assert first && !unavailable && space.fault == Fault::BackingUnavailable;
+    assert bytes == original && space.output_used == 0 && space.fault_address == 0x210010;
+    let last = add_window(&mut space, 0x210010, 16);
+    let accepted = store_bytes(&mut space, &mut bytes, 0x210001, &value);
+    let mut out = [0u8; 16];
+    let code = [0u8; 1];
+    let read = load_bytes(&mut space, &bytes, &code, 1, 0, 0x210001, &mut out);
+    assert last && accepted && read && out == value && space.output_used == 17;
+    let rewind = store_bytes(&mut space, &mut bytes, 0x210000, &value);
+    assert !rewind && space.fault == Fault::WriteViolation && space.output_used == 17;
 }

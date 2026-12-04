@@ -1,5 +1,15 @@
+use vector_instructions::VectorFault;
+use crypto_instructions::Outcome;
 pub fn start(gas: u64) -> Machine {
-    Machine { registers: [0u64; 256], pc: 0, gas: gas, cycles: 0, halted: false }
+    Machine {
+        registers: [0u64; 256],
+        pc: 0,
+        gas: gas,
+        cycles: 0,
+        halted: false,
+        vector_length: 4,
+        fault_vector_length: 0,
+    }
 }
 
 fn reg(m: &Machine, index: usize) -> u64 {
@@ -262,7 +272,7 @@ pub fn run_image(
         return ImageRun { loaded: false, literal: literal, stop: Stop::FetchFault };
     }
     let region = baseline_image::segment(&view);
-    if image[6] != 0 || image[7] != 0 {
+    if (image[6] & !2u8) != 0 || image[7] > 64 {
         return ImageRun { loaded: false, literal: literal, stop: Stop::ExternalInstruction };
     }
     let admitted = standalone_calls(&image, used, region.header + region.first);
@@ -287,7 +297,9 @@ pub fn run_image(
         host.fault = Failure::Workspace;
         return ImageRun { loaded: true, literal: literal, stop: Stop::HostFault };
     }
+    space.vector_enabled = (image[6] & 2) != 0;
     if machine.cycles == 0 && machine.pc == 0 && !machine.halted {
+        machine.vector_length = if image[7] == 0 { 4usize } else { image[7] as usize };
         machine.pc = region.first as u64;
     }
     let stopped = execute(
@@ -383,7 +395,11 @@ fn execute(
         }
         let word = fetched.word;
         let op = (word >> 24) as u8;
-        let price = match instruction_gas::cost(Profile::BaselineAbiV1, word, 1) {
+        let price = match instruction_gas::cost(
+            Profile::BaselineAbiV1,
+            word,
+            machine.vector_length as u64,
+        ) {
             Some(v) => v,
             None => {
                 return Stop::InvalidOpcode;
@@ -437,7 +453,16 @@ fn execute(
         }
         let memory = memory_enabled && op >= 48 && op <= 51;
         let literal = region.header != 0 && (op == 52 || op == 53);
-        if !arithmetic && !control && !memory && !syscall && !literal && op != 97 {
+        let vector = vector_instructions::handles(op);
+        let hashing = memory_enabled && crypto_instructions::handles(op);
+        if !arithmetic
+            && !control
+            && !memory
+            && !syscall
+            && !literal
+            && !vector
+            && !hashing
+            && op != 97 {
             return Stop::ExternalInstruction;
         }
         if !syscall {
@@ -454,7 +479,56 @@ fn execute(
         let next = pc +% 4;
         let mut target = next;
         let mut cycles: u64 = 1;
-        if literal {
+        if vector {
+            let mut length = machine.vector_length;
+            let status = vector_instructions::apply(
+                word,
+                space.vector_enabled,
+                &mut length,
+                &mut machine.registers,
+            );
+            if status == VectorFault::Disabled {
+                return Stop::VectorDisabled;
+            }
+            if status == VectorFault::RegisterOutOfBounds {
+                return Stop::RegisterOutOfBounds;
+            }
+            if status == VectorFault::InvalidVectorLength {
+                machine.fault_vector_length = if op == 0x76 { rt } else { length };
+                return Stop::InvalidVectorLength;
+            }
+            if status != VectorFault::Clear {
+                return Stop::InvalidOpcode;
+            }
+            machine.vector_length = length;
+        } else if hashing {
+            let length = machine.vector_length;
+            let status = crypto_instructions::apply(
+                word,
+                length,
+                &mut machine.registers,
+                &mut space,
+                &mut backing,
+                &code,
+                used,
+                region.header,
+            );
+            if status == Outcome::Disabled {
+                return Stop::VectorDisabled;
+            }
+            if status == Outcome::RegisterBounds {
+                return Stop::RegisterOutOfBounds;
+            }
+            if status == Outcome::Memory {
+                if space.fault == Fault::BackingUnavailable {
+                    machine.gas += price;
+                }
+                return Stop::MemoryFault;
+            }
+            if status != Outcome::Done {
+                return Stop::InvalidOpcode;
+            }
+        } else if literal {
             let index = (word & 65535) as usize;
             let cell = match baseline_image::entry(&code, &view, index) {
                 Some(v) => v,

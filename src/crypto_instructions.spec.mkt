@@ -1,0 +1,21 @@
+/// Outcome of a public hash-block instruction. The runner owns gas, PC and cycles.
+pub enum Outcome {
+    Done,
+    Disabled,
+    RegisterBounds,
+    Memory,
+    Unsupported,
+}
+pub fn handles(op: u8) -> bool;
+/// Execute SHA256BLOCK, SHA3BLOCK or BLAKE2S using the original initialized image
+/// and guest memory. A failed guest memory operation reports its detailed fault in space.
+pub fn apply(
+    word: u32,
+    lanes: usize,
+    registers: &mut [u64; 256],
+    space: &mut baseline_memory::Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+) -> Outcome;

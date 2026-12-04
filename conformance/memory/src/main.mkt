@@ -45,6 +45,9 @@ fn code(outcome: Stop) -> u64 {
         Stop::MemoryFault => 10,
         Stop::HostFault => 16,
         Stop::GenericSyscallNotAllowed => 17,
+        Stop::VectorDisabled => 18,
+        Stop::RegisterOutOfBounds => 19,
+        Stop::InvalidVectorLength => 20,
     }
 }
 

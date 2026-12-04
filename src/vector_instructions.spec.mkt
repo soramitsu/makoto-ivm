@@ -1,0 +1,19 @@
+/// Outcomes after the public baseline instruction dispatcher has charged gas.
+pub enum VectorFault {
+    Clear,
+    Unsupported,
+    Disabled,
+    RegisterOutOfBounds,
+    InvalidVectorLength,
+}
+/// Recognize baseline register-vector ALU, SETVL, PAR markers, and AES round opcodes.
+pub fn handles(op: u8) -> bool;
+/// Apply one decoded instruction to public registers and the invocation's current logical
+/// vector length. The owner charges using the old length and advances PC/cycles on success.
+/// On an invalid length, the dispatcher reports the SETVL immediate or the existing VADD64 width.
+pub fn apply(
+    word: u32,
+    enabled: bool,
+    length: &mut usize,
+    registers: &mut [u64; 256],
+) -> VectorFault;

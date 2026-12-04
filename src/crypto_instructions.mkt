@@ -1,0 +1,156 @@
+pub fn handles(op: u8) -> bool {
+    op == 0x80 || op == 0x81 || op == 0x86
+}
+fn reg(registers: &[u64; 256], index: usize) -> u64 {
+    if index == 0 { 0 } else { registers[index] }
+}
+fn little(bytes: &[u8], at: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        v |= (bytes[at + i] as u64) <<% ((8 * i) as u32);
+        i += 1;
+    }
+    v
+}
+pub fn apply(
+    word: u32,
+    lanes: usize,
+    registers: &mut [u64; 256],
+    space: &mut baseline_memory::Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+) -> Outcome {
+    let op = (word >> 24) as u8;
+    let rd = ((word >> 16) & 255) as usize;
+    let rs = ((word >> 8) & 255) as usize;
+    let rt = (word & 255) as usize;
+    let src = reg(&registers, rs);
+    if op == 0x81 {
+        let dst = reg(&registers, rd);
+        let ptr = reg(&registers, rt);
+        let mut state_bytes = [0u8; 200];
+        let mut block = [0u8; 136];
+        let got = baseline_memory::load_bytes(
+            &mut space,
+            &backing,
+            &code,
+            used,
+            header,
+            src,
+            &mut state_bytes,
+        );
+        if !got {
+            return Outcome::Memory;
+        }
+        let got_block = baseline_memory::load_bytes(
+            &mut space,
+            &backing,
+            &code,
+            used,
+            header,
+            ptr,
+            &mut block,
+        );
+        if !got_block {
+            return Outcome::Memory;
+        }
+        let mut state = [0u64; 25];
+        let mut i: usize = 0;
+        while i < 25
+            decreases 25 - i
+        {
+            state[i] = little(&state_bytes, i * 8);
+            if i < 17 {
+                state[i] ^= little(&block, i * 8);
+            }
+            i += 1;
+        }
+        keccak::f1600(&mut state);
+        i = 0;
+        while i < 200
+            decreases 200 - i
+        {
+            state_bytes[i] = (state[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
+            i += 1;
+        }
+        let ok = baseline_memory::store_bytes(&mut space, &mut backing, dst, &state_bytes);
+        return if ok { Outcome::Done } else { Outcome::Memory };
+    }
+    if op == 0x86 {
+        if rd == 255 {
+            return Outcome::RegisterBounds;
+        }
+        let mut input = [0u8; 64];
+        let ok = baseline_memory::load_bytes(
+            &mut space,
+            &backing,
+            &code,
+            used,
+            header,
+            src,
+            &mut input,
+        );
+        if !ok {
+            return Outcome::Memory;
+        }
+        let digest = blake2::blake2s256(&input);
+        if rd != 0 {
+            registers[rd] = little(&digest, 0);
+        }
+        registers[rd + 1] = little(&digest, 8);
+        return Outcome::Done;
+    }
+    if op != 0x80 {
+        return Outcome::Unsupported;
+    }
+    if !space.vector_enabled {
+        return Outcome::Disabled;
+    }
+    let vl = if lanes == 0 { 1usize } else { lanes };
+    if vl > 64 {
+        return Outcome::RegisterBounds;
+    }
+    let first = 32 + rd * vl;
+    let second = first + vl;
+    if second + vl > 256 {
+        return Outcome::RegisterBounds;
+    }
+    let mut input = [0u8; 64];
+    let ok = baseline_memory::load_bytes(
+        &mut space,
+        &backing,
+        &code,
+        used,
+        header,
+        src,
+        &mut input,
+    );
+    if !ok {
+        return Outcome::Memory;
+    }
+    let live = if vl < 4 { vl } else { 4usize };
+    let mut state = [0u32; 8];
+    let mut i: usize = 0;
+    while i < live
+        decreases live - i
+    {
+        state[i] = registers[first + i] as% u32;
+        state[4 + i] = registers[second + i] as% u32;
+        i += 1;
+    }
+    sha2::compress(&mut state, &input);
+    i = 0;
+    while i < live
+        decreases live - i
+    {
+        registers[first + i] = state[i] as u64;
+        registers[second + i] = state[4 + i] as u64;
+        i += 1;
+    }
+    Outcome::Done
+}

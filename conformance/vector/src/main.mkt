@@ -1,0 +1,207 @@
+use baseline_run::Stop;
+use literal_admission::LiteralStatus;
+
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut byte = 0u32;
+    while byte < 8
+        decreases 8 - byte
+    {
+        let digit = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        value |= (digit as u64) << (byte * 8);
+        byte += 1;
+    }
+    Some(value)
+}
+fn number() -> u64
+    uses io
+{
+    match next_word() {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+fn initial(seed: u64, reg: usize) -> u64 {
+    if reg == 0 {
+        return 0;
+    }
+    let mixed = ((reg as u64) *% 0x9e3779b97f4a7c15u64) +% seed;
+    mixed ^ (mixed >> 29) ^ 0xa560a5600000ffffu64
+}
+fn read_image(dst: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > dst.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        dst[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+fn status(stop: Stop) -> u64 {
+    if stop == Stop::Halted {
+        return 0;
+    }
+    if stop == Stop::VectorDisabled {
+        return 1;
+    }
+    if stop == Stop::RegisterOutOfBounds {
+        return 2;
+    }
+    if stop == Stop::InvalidVectorLength {
+        return 3;
+    }
+    if stop == Stop::OutOfGas {
+        return 4;
+    }
+    if stop == Stop::CycleLimit {
+        return 5;
+    }
+    99
+}
+fn equal(field: usize, observed: u64) -> bool
+    uses io
+{
+    let expected = match next_word() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if observed == expected {
+        return true;
+    }
+    print_str("field ");
+    print_uint(field as u64);
+    print_str(" expected ");
+    print_uint(expected);
+    print_str(" observed ");
+    print_uint(observed);
+    println();
+    false
+}
+fn compare_case(used: usize) -> bool
+    uses io
+{
+    let gas = number();
+    let seed = number();
+    let mut image = [0u8; 192];
+    let received = read_image(&mut image, used);
+    if !received {
+        return false;
+    }
+    let mut space = baseline_memory::windowed_layout(100000, 0, false);
+    let mut host = baseline_host::start(0);
+    let mut vm = baseline_run::start_with_memory(gas, &space);
+    let mut backing = [0u8; 1];
+    let mut published = [0u8; 1];
+    let mut i: usize = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        vm.registers[i] = initial(seed, i);
+        i += 1;
+    }
+    let first = baseline_run::run_image(
+        &image,
+        used,
+        &mut vm,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        1,
+    );
+    if !first.loaded || first.literal != LiteralStatus::Checked {
+        return false;
+    }
+    let mut stop = first.stop;
+    if stop == Stop::SliceComplete {
+        let rest = baseline_run::run_image(
+            &image,
+            used,
+            &mut vm,
+            &mut space,
+            &mut backing,
+            &mut host,
+            &mut published,
+            32,
+        );
+        if !rest.loaded || rest.literal != LiteralStatus::Checked {
+            return false;
+        }
+        stop = rest.stop;
+    }
+    let observed = [
+        status(stop),
+        vm.fault_vector_length as u64,
+        vm.pc,
+        vm.cycles,
+        vm.gas,
+        vm.vector_length as u64,
+    ];
+    i = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        if !equal(i, observed[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if !equal(6 + i, vm.registers[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let mut count: usize = 0;
+    while count < 10000
+        decreases 10000 - count
+    {
+        let used = match next_word() {
+            Some(v) => v,
+            None => {
+                print_uint(count as u64);
+                println();
+                return 0;
+            }
+        };
+        if used > 192 {
+            return 1;
+        }
+        if !compare_case(used as usize) {
+            print_str("case ");
+            print_uint(count as u64);
+            println();
+            return 1;
+        }
+        count += 1;
+    }
+    1
+}

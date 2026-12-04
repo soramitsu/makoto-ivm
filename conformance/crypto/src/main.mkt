@@ -1,0 +1,196 @@
+use baseline_run::Stop;
+use baseline_memory::Fault;
+fn number() -> Option<u64>
+    uses io
+{
+    let mut n = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let x = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        n |= (x as u64) <<% (8 * i);
+        i += 1;
+    }
+    Some(n)
+}
+fn need() -> u64
+    uses io
+{
+    match number() {
+        Some(v) => v,
+        None => {
+            assert false;
+            0
+        }
+    }
+}
+fn byte() -> u8
+    uses io
+{
+    match read_byte() {
+        Some(v) => v,
+        None => {
+            assert false;
+            0
+        }
+    }
+}
+fn status(s: Stop, f: Fault) -> u64 {
+    if s == Stop::Halted {
+        return 0;
+    }
+    if s == Stop::OutOfGas {
+        return 1;
+    }
+    if s == Stop::RegisterOutOfBounds {
+        return 2;
+    }
+    if s == Stop::VectorDisabled {
+        return 3;
+    }
+    if s == Stop::MemoryFault {
+        if f == Fault::PrivacyViolation {
+            return 4;
+        }
+        if f == Fault::ReadViolation {
+            return 5;
+        }
+        if f == Fault::WriteViolation {
+            return 6;
+        }
+    }
+    255
+}
+fn one(n: usize) -> bool
+    uses io
+{
+    if n > 350 {
+        return false;
+    }
+    let gas = need();
+    let want_status = need();
+    let want_address = need();
+    let want_gas = need();
+    let want_pc = need();
+    let want_cycles = need();
+    let want_output = need();
+    let mut image = [0u8; 350];
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        image[i] = byte();
+        i += 1;
+    }
+    let mut space = baseline_memory::windowed_layout(100, 512, false);
+    let a = baseline_memory::add_window(&mut space, 0x100000, 128);
+    let b = baseline_memory::add_window(&mut space, 0x100080, 384);
+    let c = baseline_memory::add_window(&mut space, 0x200000, 256);
+    let d = baseline_memory::add_window(&mut space, 0x210000, 256);
+    // A valid read at the very end of OUTPUT must have resident bytes too.
+    let e = baseline_memory::add_window(&mut space, 0x217f00, 256);
+    let f = baseline_memory::add_window(&mut space, 0x20ff00, 256);
+    if !a || !b || !c || !d || !e || !f {
+        return false;
+    }
+    let mut backing = [0u8; 1536];
+    i = 0;
+    while i < 768
+        decreases 768 - i
+    {
+        backing[i] = ((i * 113 + 7) & 255) as u8;
+        i += 1;
+    }
+    let mut machine = baseline_run::start_with_memory(gas, &space);
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        machine.registers[i] = need();
+        i += 1;
+    }
+    let mut host = baseline_host::start(512);
+    let mut published = [0u8; 1];
+    let ended = baseline_run::run_image(
+        &image,
+        n,
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        8,
+    );
+    let got_status = status(ended.stop, space.fault);
+    let mut ok = ended.loaded
+        && got_status == want_status
+        && machine.gas == want_gas
+        && machine.pc == want_pc
+        && machine.cycles == want_cycles
+        && (space.output_used as u64) == want_output
+        && (space.fault_address as u64) == want_address;
+    if !ok {
+        print_str("stop ");
+        print_uint(got_status);
+        print_str("/");
+        print_uint(want_status);
+        print_str(" gas ");
+        print_uint(machine.gas);
+        print_str("/");
+        print_uint(want_gas);
+        println();
+    }
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        let expected = need();
+        if machine.registers[i] != expected {
+            ok = false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 1024
+        decreases 1024 - i
+    {
+        let expected = byte();
+        if backing[i] != expected {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+fn main() -> u8
+    uses io
+{
+    let mut total: usize = 0;
+    while total < 65536
+        decreases 65536 - total
+    {
+        let n = match number() {
+            Some(v) => v,
+            None => {
+                print_uint(total as u64);
+                println();
+                return 0;
+            }
+        };
+        let ok = one(n as usize);
+        if !ok {
+            print_str("mismatch ");
+            print_uint(total as u64);
+            println();
+            return 2;
+        }
+        total += 1;
+    }
+    2
+}

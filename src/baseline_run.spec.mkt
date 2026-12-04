@@ -13,6 +13,10 @@ pub struct Machine {
     pub gas: u64,
     pub cycles: u64,
     pub halted: bool,
+    /// Effective logical vector width in the current invocation.
+    pub vector_length: usize,
+    /// Value carried by the last invalid vector length trap.
+    pub fault_vector_length: usize,
 }
 
 /// A time slice ending is resumable. An external instruction needs a different executor.
@@ -30,6 +34,9 @@ pub enum Stop {
     MemoryFault,
     HostFault,
     GenericSyscallNotAllowed,
+    VectorDisabled,
+    RegisterOutOfBounds,
+    InvalidVectorLength,
 }
 
 /// Initialize a public standalone scalar invocation with a gas budget.
@@ -89,7 +96,7 @@ pub struct ImageRun {
 
 /// Execute a standalone public baseline image from its original bytes, including its LTLB region.
 /// Supply the same immutable image while resuming. A fresh invocation starts at the Rust entry PC.
-/// Contract interfaces, ZK/private and vector execution require their respective owners.
+/// The declared public vector width and SETVL are preserved across time slices. Signed contract interfaces and ZK/private execution require their respective owners.
 pub fn run_image(
     image: &[u8],
     used: usize,

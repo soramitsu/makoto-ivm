@@ -85,3 +85,16 @@ pub fn transfer_image(
     low: u64,
     high: u64,
 ) -> Pair;
+
+/// Read a complete unaligned guest region into owned bytes, including spans crossing backing windows.
+pub fn load_bytes(
+    space: &mut Layout,
+    backing: &[u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+    address: u64,
+    out: &mut [u8],
+) -> bool;
+/// Write the complete unaligned slice. Failed writes preserve the output cursor and guest bytes.
+pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool;
