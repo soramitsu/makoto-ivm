@@ -657,7 +657,7 @@ pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64> {
 #[test]
 fn signature_quote_separates_missing_bytes_from_a_corrupt_guest_blob() {
     let mut space = baseline_memory::windowed_layout(100, 64, false);
-    let mapped = baseline_memory::add_window(&mut space, 0x100000, 7);
+    let mapped = baseline_memory::add_window(&mut space, 0x100000, 16);
     let mut backing = [0u8; 64];
     let msg = [1u8; 1];
     let n = pointer_abi::encode(Kind::Blob, &msg, 1, &mut backing);
