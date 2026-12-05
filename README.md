@@ -1,5 +1,11 @@
 # Iroha Virtual Machine in Makoto
 
+The [baseline host coverage table](docs/abi-v1-coverage.md) lists every Rust syscall and pointer type, its comparison evidence and the remaining work before a peer can advertise `abi.v1`.
+
+The public baseline runner executes `EXIT` and `ABORT`. Both charge the opcode and a 16-gas host fee, advance PC and complete a cycle. `EXIT` preserves r10. `ABORT` reports `AssertionFailed`. An early `EXIT` in a protected invocation also fails its unfinished return. `Machine.fault_syscall` contains the original number on an unknown or generic-policy syscall rejection.
+
+For a generic ledger invocation with a transaction-authenticated Ed25519 authority, use `baseline_host::start_ledger` with the effective retained-output item and byte limits. `SET_SMARTCONTRACT_EXECUTION_DEPTH` yields `Stop::InstructionReady` for a nonzero depth. Move the validated `SetExecutionDepth` record from `ledger_instruction::take(&mut host.ledger)` to the transaction's pending instructions and resume the same machine and host. Re-entry before extraction returns the same stop. The record contains the original authority and the depth clamped to 255. Apply the ordered records through the ledger executor after successful transaction completion. Discard the pending list on failure. The runner charges cumulative output limits across every handoff.
+
 The baseline AESENC and AESDEC opcodes call the independent [Makoto AES library](https://github.com/soramitsu/makoto-aes). AESDEC undoes the forward round with its original key.
 
 This Kamotsu library implements instruction fetch, opcode gas prices, public scalar C10 instructions and standalone scalar and memory execution for baseline ABI v1 of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
@@ -56,6 +62,8 @@ python3 conformance/compare_literals.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RL
 The signature differential executes original Rust programs using the stock `VERIFY_SIGNATURE` syscall (`0xfc`). It compares Ed25519, compressed secp256k1 and ML-DSA-65 on original, changed and malformed inputs from literal, INPUT and HEAP storage. Makoto reads the complete message in place. It validates all three Blob headers before reserving the stock fee of 64 plus the message, signature and public key lengths. A digest mismatch in writable guest memory consumes the reservation. Add `--signatures` to the literal comparison command above to run these 207 cases.
 
 The public baseline also executes the `ED25519VERIFY`, `ECDSAVERIFY` and `DILITHIUMVERIFY` instructions. They read the public key from the destination register, and the message and signature from the two source registers. Each instruction charges its fixed opcode price. Three structurally valid version-one operands add their payload lengths, including repeated addresses. A malformed operand or a failed signature yields zero in the destination register. Run the direct-instruction corpus with `--signature-opcodes`.
+
+The digest comparison exercises SM3, SHA-256, SHA3-256, BLAKE2b-256, Keccak-256 and Iroha Hash with both `SCALL` and `SYSTEM`. Add `--digests` to the literal comparison command to replay 252 Rust executions. The cases compare the output Blob, remaining gas and memory for literal, INPUT and HEAP sources, rejected pointers and exhausted result storage.
 
 ## Signed public contract execution
 

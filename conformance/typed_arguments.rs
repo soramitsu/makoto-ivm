@@ -22,7 +22,15 @@ impl IVMHost for Prepared {
     }
 }
 
-fn run(count: usize, marker: u8, gas: u64, change: u8, heap: u64, out: &mut impl Write) {
+fn run(
+    count: usize,
+    marker: u8,
+    gas: u64,
+    change: u8,
+    heap: u64,
+    frame_bytes: u32,
+    out: &mut impl Write,
+) {
     let schema = EntrypointArgumentSchemaV1 {
         fields: (0..count)
             .map(|i| EntrypointArgumentFieldV1 {
@@ -33,7 +41,7 @@ fn run(count: usize, marker: u8, gas: u64, change: u8, heap: u64, out: &mut impl
             })
             .collect(),
     };
-    let image = typed_artifact(&schema);
+    let image = typed_artifact(&schema, frame_bytes);
     let verified =
         ivm::verify_contract_artifact_for_profile(&image, IvmProfileId::BASELINE_ABI_V1).unwrap();
     let keys = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
@@ -116,6 +124,7 @@ fn run(count: usize, marker: u8, gas: u64, change: u8, heap: u64, out: &mut impl
                         0
                     }
                     Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+                    Err(VMError::Trap(VmTrap::MemoryOutOfBounds)) if frame_bytes > 65_536 => 5,
                     Err(VMError::Trap(VmTrap::OutOfMemory | VmTrap::MemoryOutOfBounds)) => 3,
                     other => panic!("gas {gas}, count {count}, unexpected {other:?}"),
                 }
@@ -163,12 +172,12 @@ fn main() {
     let mut n = 0;
     for count in [1, 2, 7, 8, 15, 16] {
         for seed in [0, 1, 85, 170, 255] {
-            run(count, seed, 10000, 0, 256, &mut out);
+            run(count, seed, 10000, 0, 256, 0, &mut out);
             n += 1;
         }
     }
     for mutation in 1..=9 {
-        run(2, 85, 10000, mutation, 256, &mut out);
+        run(2, 85, 10000, mutation, 256, 0, &mut out);
         n += 1;
     }
     for gas in [
@@ -176,17 +185,23 @@ fn main() {
         267, 268, 269, 277, 278, 285, 286, 295, 296, 300, 310, 332, 343, 344, 345, 346, 347, 348,
         349, 350, 351, 352, 353, 354, 355, 356, 360, 366, 370, 383, 400,
     ] {
-        run(2, 170, gas, 0, 256, &mut out);
+        run(2, 170, gas, 0, 256, 0, &mut out);
         n += 1;
     }
     for heap in [8, 16, 24, 32] {
-        run(2, 1, 10000, 0, heap, &mut out);
+        run(2, 1, 10000, 0, heap, 0, &mut out);
         n += 1;
+    }
+    for frame_bytes in [16, 65_536, 65_552] {
+        for gas in [255, 400, 8_500, 20_000] {
+            run(2, 170, gas, 0, 256, frame_bytes, &mut out);
+            n += 1;
+        }
     }
     out.write_all(&0u64.to_le_bytes()).unwrap();
     eprintln!("{n}");
 }
-fn typed_artifact(schema: &EntrypointArgumentSchemaV1) -> Vec<u8> {
+fn typed_artifact(schema: &EntrypointArgumentSchemaV1, frame_bytes: u32) -> Vec<u8> {
     use ivm_abi::baseline::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
@@ -201,7 +216,7 @@ fn typed_artifact(schema: &EntrypointArgumentSchemaV1) -> Vec<u8> {
         permissions: Vec::new(),
         callables: vec![ivm::call::EmbeddedCallableV1 {
                 entry_pc: 0,
-                frame_bytes: 0,
+                frame_bytes,
                 arguments: ivm::call::CallSchemaV1::from_entrypoint_arguments(schema).unwrap(),
                 results: ivm::call::CallSchemaV1::unit(),
             }],

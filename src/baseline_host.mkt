@@ -1,6 +1,7 @@
 use bech32_checksum::Variant;
 pub fn start(heap_ceiling: usize) -> State {
     State {
+        ledger: ledger_instruction::disabled(),
         authority: [0u8; 32],
         authority_bound: false,
         block_height: 0,
@@ -16,7 +17,8 @@ pub fn start(heap_ceiling: usize) -> State {
         input_used: 0,
         output_used: 0,
         fault: Failure::Clear,
-        staged: StagedGas { number: 0, entry: 0, arithmetic: 0, output_serialization: 0, exhausted_phase: 255 },
+        fault_syscall: 0,
+        staged: new_meter(0),
         quoted: 0,
         actual: 0,
     }
@@ -25,6 +27,18 @@ pub fn start(heap_ceiling: usize) -> State {
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64) {
     host.block_height = height;
     host.block_time_ms = time_ms;
+}
+
+pub fn start_ledger(
+    heap_ceiling: usize,
+    authority: [u8; 32],
+    max_items: u64,
+    max_bytes: u64,
+) -> State {
+    let mut host = start(heap_ceiling);
+    set_ed25519_authority(&mut host, authority);
+    host.ledger = ledger_instruction::start(authority, max_items, max_bytes);
+    host
 }
 
 pub fn set_ed25519_authority(host: &mut State, key: [u8; 32]) {
@@ -41,28 +55,40 @@ pub fn handles_authority(number: u32, bound: bool) -> bool {
 fn authority_result(budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
     host.fault = Failure::Clear;
     if !host.authority_bound {
-        if budget < 16 { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+        if budget < 16 {
+            return pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
         return effect(16, true, 0);
     }
     let key = host.authority;
     // CoreHost charges 16 plus the complete canonical AccountId frame. The bounded
     // controller is the signed Ed25519 key in the stock Single controller variant.
     let charge: u64 = 135;
-    if budget < charge { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+    if budget < charge {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
     let mut account = [0u8; 119];
     let encoded = authority_account::encode(key, &mut account);
-    if encoded != Some(119) { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    if encoded != Some(119) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
     let mut envelope = [0u8; 158];
     let wrapped = pointer_abi::encode(Kind::AccountId, &account, 119, &mut envelope);
-    if wrapped != Some(158) { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    if wrapped != Some(158) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
     publish_bytes(&envelope, 0, 158, charge, &mut host, &space, &mut backing)
 }
 
 pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
     host.chain_id_len = 0;
-    if !chain_label::valid(&label, 0, used) { return false; }
+    if !chain_label::valid(&label, 0, used) {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < used decreases used - i {
+    while i < used
+        decreases used - i
+    {
         host.chain_id[i] = label[i];
         i += 1;
     }
@@ -75,11 +101,29 @@ pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.selector_len = 0;
     let hrp = b"irohac";
     let mut bytes = [0u8; 29];
-    let decoded = bech32_checksum::decode(Variant::Bech32m, &hrp, hrp.len(), &address, 60, &mut bytes);
-    if decoded != Some(29) || bytes[0] != 1 { return false; }
+    let decoded = bech32_checksum::decode(
+        Variant::Bech32m,
+        &hrp,
+        hrp.len(),
+        &address,
+        60,
+        &mut bytes,
+    );
+    if decoded != Some(29) || bytes[0] != 1 {
+        return false;
+    }
     let mut canonical = [0u8; 60];
-    let encoded = bech32_checksum::encode(Variant::Bech32m, &hrp, hrp.len(), &bytes, 29, &mut canonical);
-    if encoded != Some(60) || canonical != address { return false; }
+    let encoded = bech32_checksum::encode(
+        Variant::Bech32m,
+        &hrp,
+        hrp.len(),
+        &bytes,
+        29,
+        &mut canonical,
+    );
+    if encoded != Some(60) || canonical != address {
+        return false;
+    }
     host.contract_address = canonical;
     host.address_bound = true;
     true
@@ -91,9 +135,13 @@ pub fn has_contract_address(host: &State) -> bool {
 
 pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool {
     host.selector_len = 0;
-    if !host.address_bound || used == 0 || used > 64 || used > selector.len() { return false; }
+    if !host.address_bound || used == 0 || used > 64 || used > selector.len() {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < used decreases used - i {
+    while i < used
+        decreases used - i
+    {
         host.selector[i] = selector[i];
         i += 1;
     }
@@ -147,6 +195,10 @@ pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool {
 
 fn block_sysvar(number: u32) -> bool {
     number == 0xa8 || number == 0x010021 || number == 0x010022
+}
+
+pub fn termination(number: u32) -> bool {
+    number == EXIT || number == ABORT
 }
 
 pub fn handles(number: u32) -> bool {
@@ -215,23 +267,22 @@ fn inspect_pointer(
     if header > backing.len() || backing.len() - header < 7 {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
-    let id = (backing[header] as u16) << 8 | backing[header + 1] as u16;
-    let kind = match pointer_abi::from_id(id) {
+    let fields = match pointer_abi::read_header(&backing, header, header + 7) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+    };
+    let kind = match pointer_abi::from_id(fields.raw_type) {
         Some(k) => k,
         None => {
             return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
         }
     };
-    if backing[header + 2] != 1 {
-        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
-    }
     if !pointer_abi::allowed(Profile::BaselineAbiV1, kind) {
         return pointer_failure(&mut host, Failure::AbiTypeNotAllowed, 0);
     }
-    let payload = (backing[header + 3] as u64) << 24
-        | (backing[header + 4] as u64) << 16
-        | (backing[header + 5] as u64) << 8
-        | backing[header + 6] as u64;
+    let payload = fields.length as u64;
     let extent = (payload + 39) as usize;
     if !owned(&host, pointer, extent) {
         return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
@@ -270,8 +321,14 @@ pub fn invoke(
     backing: &[u8],
     published: &mut [u8],
 ) -> Effect {
-    if !handles(number) {
+    let ledger_depth = number == ledger_instruction::SET_EXECUTION_DEPTH
+        && ledger_instruction::enabled(&host.ledger);
+    if !handles(number) && !ledger_depth {
         host.fault = Failure::Unavailable;
+        if !baseline_surface::allows(number, true) {
+            host.fault = Failure::UnknownSyscall;
+            host.fault_syscall = number;
+        }
         return effect(0, false, 0);
     }
     if !ready(&host, &space, &published) || space.output_used > 32768 {
@@ -279,6 +336,12 @@ pub fn invoke(
         return effect(0, false, 0);
     }
     host.fault = Failure::Clear;
+    if ledger_depth {
+        if ledger_instruction::pending(&host.ledger) {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        return set_execution_depth(argument, budget, &mut host);
+    }
     if block_sysvar(number) {
         if budget < 16 {
             return pointer_failure(&mut host, Failure::OutOfGas, 0);
@@ -335,15 +398,15 @@ pub fn invoke(
 }
 
 fn value_header(data: &[u8], first: usize, literal: bool) -> Option<Value> {
-    if first > data.len() || data.len() - first < 7 || data[first + 2] != 1 {
-        return None;
+    match pointer_abi::read_header(&data, first, data.len()) {
+        Some(v) => Some(Value {
+            literal: literal,
+            first: first,
+            type_id: v.raw_type,
+            length: v.length,
+        }),
+        None => None,
     }
-    let id = (data[first] as u16) << 8 | data[first + 1] as u16;
-    let length = ((data[first + 3] as usize) << 24)
-        | ((data[first + 4] as usize) << 16)
-        | ((data[first + 5] as usize) << 8)
-        | data[first + 6] as usize;
-    Some(Value { literal: literal, first: first, type_id: id, length: length })
 }
 
 // Read only the structural header and check guest ownership before reserving gas.
@@ -694,7 +757,9 @@ pub fn invoke_image(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    if int_constructor(number) { return int_from_word(number, argument, budget, &mut host, &space, &mut backing); }
+    if int_constructor(number) {
+        return int_from_word(number, argument, budget, &mut host, &space, &mut backing);
+    }
     if handles_authority(number, has_authority(&host)) {
         return authority_result(budget, &mut host, &space, &mut backing);
     }
@@ -744,16 +809,29 @@ fn chain_id_result(budget: u64, host: &mut State, space: &Layout, backing: &mut 
     sysvar_blob(&label, used, budget, &mut host, &space, &mut backing)
 }
 
-fn sysvar_blob(payload: &[u8], n: usize, budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
+fn sysvar_blob(
+    payload: &[u8],
+    n: usize,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
     host.fault = Failure::Clear;
     let charge = 16 + n as u64;
-    if budget < charge { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
-    if n == 0 { return effect(charge, true, 0); }
+    if budget < charge {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if n == 0 {
+        return effect(charge, true, 0);
+    }
     let mut envelope = [0u8; 167];
     let encoded = pointer_abi::encode(Kind::Blob, &payload, n, &mut envelope);
     let used = match encoded {
         Some(v) => v,
-        None => { return pointer_failure(&mut host, Failure::Workspace, 0); }
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
     };
     publish_bytes(&envelope, 0, used, charge, &mut host, &space, &mut backing)
 }
@@ -1532,12 +1610,21 @@ fn signed_authority_reserves_exact_gas_and_publishes_distinct_typed_handles() {
     assert mapped && !bound && absent.value == 0 && absent.charge == 16;
     set_ed25519_authority(&mut host, [0x54u8; 32]);
     let short = authority_result(134, &mut host, &space, &mut store);
-    assert host.fault == Failure::OutOfGas && !short.write_register && short.charge == 0 && store == [0u8; 320];
+    assert host.fault == Failure::OutOfGas
+        && !short.write_register
+        && short.charge == 0
+        && store == [0u8; 320];
     let first = authority_result(135, &mut host, &space, &mut store);
     let again = authority_result(135, &mut host, &space, &mut store);
-    assert first.charge == 135 && again.charge == 135 && first.value == 0x200000 && again.value == 0x2000a0;
+    assert first.charge == 135
+        && again.charge == 135
+        && first.value == 0x200000
+        && again.value == 0x2000a0;
     let typed = pointer_abi::open(&store, 158);
-    let good = match typed { Some(v) => v.kind == Kind::AccountId && v.length == 119, None => false };
+    let good = match typed {
+        Some(v) => v.kind == Kind::AccountId && v.length == 119,
+        None => false,
+    };
     assert good && store[63] == 0x54 && store[125] == 0x54;
 }
 
@@ -1551,20 +1638,44 @@ fn chain_id_checks_ownership_and_charges_the_complete_blob() {
     let mapped = baseline_memory::add_window(&mut space, 0x200000, 64);
     let mut backing = [0u8; 64];
     let refused = chain_id_result(27, &mut host, &space, &mut backing);
-    let untouched = input_used(&host) == 0 && backing == [0u8; 64] && host.fault == Failure::OutOfGas;
+    let untouched = input_used(&host) == 0
+        && backing == [0u8; 64]
+        && host.fault == Failure::OutOfGas;
     let read = chain_id_result(28, &mut host, &space, &mut backing);
     let wrong = b"a/b";
     let replaced = set_chain_id(&mut host, &wrong, wrong.len());
     let absent = chain_id_result(16, &mut host, &space, &mut backing);
     let cursor = input_used(&host);
     let still_bound = has_chain_id(&host);
-    assert mapped && bound && present && untouched && refused.charge == 0
-        && read.value == 0x200000 && read.charge == 28 && cursor == 51
-        && !replaced && !still_bound && absent.write_register && absent.value == 0;
+    assert mapped
+        && bound
+        && present
+        && untouched
+        && refused.charge == 0
+        && read.value == 0x200000
+        && read.charge == 28
+        && cursor == 51
+        && !replaced
+        && !still_bound
+        && absent.write_register
+        && absent.value == 0;
 }
 
 pub fn int_constructor(number: u32) -> bool {
     number == INT_FROM_I64 || number == INT_FROM_U64
+}
+
+fn new_meter(number: u32) -> StagedGas {
+    StagedGas {
+        number: number,
+        entry: 0,
+        operand_stages: [0u64; 5],
+        pointer_fault: 0,
+        numeric_fault: 0,
+        arithmetic: 0,
+        output_serialization: 0,
+        exhausted_phase: 255,
+    }
 }
 
 fn stage_exhausted(host: &mut State, meter: StagedGas, phase: u8) -> Effect {
@@ -1585,13 +1696,7 @@ fn int_from_word(
     space: &Layout,
     backing: &mut [u8],
 ) -> Effect {
-    let mut meter = StagedGas {
-        number: number,
-        entry: 0,
-        arithmetic: 0,
-        output_serialization: 0,
-        exhausted_phase: 255,
-    };
+    let mut meter = new_meter(number);
     host.fault = Failure::Clear;
     if budget < 384 {
         return stage_exhausted(&mut host, meter, 0);
@@ -1676,5 +1781,383 @@ fn deployed_context_requires_a_canonical_address_and_a_selected_name() {
     address[2] = 65;
     let invalid = set_contract_address(&mut host, &address);
     let bound = has_contract_address(&host);
-    assert !unbound && valid && selected && !oversized && !invalid && !bound && host.selector_len == 0;
+    assert !unbound
+        && valid
+        && selected
+        && !oversized
+        && !invalid
+        && !bound
+        && host.selector_len == 0;
+}
+
+pub fn int_projection(number: u32) -> bool {
+    number == 0x010102 || number == 0x010103
+}
+
+pub fn int_scalar_result(number: u32) -> bool {
+    int_projection(number) || (number >= 0x01010a && number <= 0x01010f)
+}
+
+fn numeric_charge(meter: &StagedGas) -> u64 {
+    meter.entry
+        + meter.arithmetic
+        + meter.operand_stages[0]
+        + meter.operand_stages[1]
+        + meter.operand_stages[2]
+        + meter.operand_stages[3]
+        + meter.operand_stages[4]
+}
+
+fn debit_numeric(meter: &mut StagedGas, budget: u64, phase: u8, amount: u64) -> bool {
+    if amount > budget - numeric_charge(&meter) {
+        meter.exhausted_phase = phase;
+        return false;
+    }
+    if phase == 0 {
+        meter.entry += amount;
+    } else if phase == 6 {
+        meter.arithmetic += amount;
+    } else {
+        meter.operand_stages[phase as usize - 1] += amount;
+    }
+    true
+}
+
+// Leave the meter free of pointer traps for a missing backing window. Semantic failures live in the
+// meter, so a caller can retry a local deferral without publishing partial charges.
+fn read_int(
+    pointer: u64,
+    budget: u64,
+    meter: &mut StagedGas,
+    host: &State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+    value: &mut SignedInt,
+) -> bool {
+    let funded = debit_numeric(&mut meter, budget, 1, 7);
+    if !funded {
+        return false;
+    }
+    let literal = pointer < 0x100000;
+    let mut first: usize = 0;
+    let mut limit: usize = 0;
+    if literal {
+        let cell = match baseline_image::pointer(&image, &view, pointer) {
+            Some(c) => c,
+            None => {
+                meter.pointer_fault = 1;
+                return false;
+            }
+        };
+        first = cell.start;
+        limit = cell.end - first;
+        if limit < 7 {
+            meter.pointer_fault = 1;
+            return false;
+        }
+    } else {
+        if !owned(&host, pointer, 7) {
+            meter.pointer_fault = 1;
+            return false;
+        }
+    }
+    let mut envelope = [0u8; 147];
+    let mut i: usize = 0;
+    while i < 7
+        decreases 7 - i
+    {
+        if literal {
+            envelope[i] = image[first + i];
+        } else {
+            let at = match baseline_memory::offset(&space, pointer + i as u64, 1) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if at >= backing.len() {
+                return false;
+            }
+            envelope[i] = backing[at];
+        }
+        i += 1;
+    }
+    let raw_type = (envelope[0] as u16) << 8 | envelope[1] as u16;
+    if pointer_abi::from_id(raw_type) == None {
+        meter.pointer_fault = 2;
+        return false;
+    }
+    if raw_type != 17 {
+        meter.pointer_fault = 4;
+        return false;
+    }
+    if envelope[2] != 1 {
+        meter.pointer_fault = 5;
+        return false;
+    }
+    let length = ((envelope[3] as usize) << 24)
+        | ((envelope[4] as usize) << 16)
+        | ((envelope[5] as usize) << 8)
+        | (envelope[6] as usize);
+    if length > 108 {
+        meter.pointer_fault = 6;
+        return false;
+    }
+    let transport = debit_numeric(&mut meter, budget, 2, length as u64);
+    if !transport {
+        return false;
+    }
+    let auth = debit_numeric(&mut meter, budget, 3, 32 + length as u64);
+    if !auth {
+        return false;
+    }
+    let total = length + 39;
+    if (literal && total > limit) || (!literal && !owned(&host, pointer, total)) {
+        meter.pointer_fault = 7;
+        return false;
+    }
+    while i < total
+        decreases total - i
+    {
+        if literal {
+            envelope[i] = image[first + i];
+        } else {
+            let at = match baseline_memory::offset(&space, pointer + i as u64, 1) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if at >= backing.len() {
+                return false;
+            }
+            envelope[i] = backing[at];
+        }
+        i += 1;
+    }
+    if pointer_abi::open(&envelope, total) == None {
+        meter.pointer_fault = 8;
+        return false;
+    }
+    let words = if length == 0 { 1u64 } else { ((length + 7) / 8) as u64 };
+    let structural = debit_numeric(&mut meter, budget, 4, 4 * words);
+    if !structural {
+        return false;
+    }
+    let mut frame_bytes = [0u8; 108];
+    i = 0;
+    while i < length
+        decreases length - i
+    {
+        frame_bytes[i] = envelope[7 + i];
+        i += 1;
+    }
+    let structure = int_operand::int_structure(&frame_bytes, length);
+    if structure != IntFrameStatus::Valid {
+        meter.pointer_fault = if structure == IntFrameStatus::WrongSchema { 10u8 } else { 9u8 };
+        return false;
+    }
+    let body_words = if length <= 40 { 1u64 } else { ((length - 40 + 7) / 8) as u64 };
+    let canonical = debit_numeric(&mut meter, budget, 5, 4 * body_words);
+    if !canonical {
+        return false;
+    }
+    let decoded = int_operand::int_body(&frame_bytes, length, &mut value);
+    if decoded != IntFrameStatus::Valid {
+        meter.pointer_fault = if decoded == IntFrameStatus::NonCanonical { 11u8 } else { 9u8 };
+        return false;
+    }
+    true
+}
+
+fn operand_failure(host: &mut State, meter: StagedGas) -> Effect {
+    if meter.exhausted_phase == 255 && meter.pointer_fault == 0 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    host.staged = meter;
+    let fault = if meter.pointer_fault == 0 {
+        Failure::StagedOutOfGas
+    } else {
+        Failure::PointerAbiFault
+    };
+    pointer_failure(&mut host, fault, numeric_charge(&meter))
+}
+
+// Projection validates the full left operand before checking the register convention.
+fn project_int(
+    number: u32,
+    args: [u64; 5],
+    value: &SignedInt,
+    budget: u64,
+    prior: StagedGas,
+    host: &mut State,
+) -> Effect {
+    let mut meter = prior;
+    if args[1] != 0 || args[2] != 0 || args[3] != 0 {
+        meter.numeric_fault = 12;
+    } else if args[4] > 1 {
+        meter.numeric_fault = 11;
+    }
+    if meter.numeric_fault != 0 {
+        host.staged = meter;
+        return pointer_failure(&mut host, Failure::NumericFault, numeric_charge(&meter));
+    }
+    let funded = debit_numeric(&mut meter, budget, 6, 4 * int_operand::int_limbs(&value));
+    if !funded {
+        return operand_failure(&mut host, meter);
+    }
+    let word = int_operand::to_word(&value, number == 0x010102);
+    if word == None {
+        meter.numeric_fault = 7;
+    }
+    host.staged = meter;
+    if meter.numeric_fault != 0 && args[4] == 0 {
+        return pointer_failure(&mut host, Failure::NumericFault, numeric_charge(&meter));
+    }
+    host.fault = Failure::Clear;
+    effect(
+        numeric_charge(&meter),
+        true,
+        match word {
+            Some(bits) => bits,
+            None => 0,
+        },
+    )
+}
+
+pub fn int_scalar_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !int_scalar_result(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut meter = new_meter(number);
+    let entry = debit_numeric(&mut meter, budget, 0, 384);
+    if !entry {
+        return operand_failure(&mut host, meter);
+    }
+    let mut lhs = int_operand::zero_int();
+    let first = read_int(
+        args[0],
+        budget,
+        &mut meter,
+        &host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut lhs,
+    );
+    if !first {
+        return operand_failure(&mut host, meter);
+    }
+    if int_projection(number) {
+        let projection = project_int(number, args, &lhs, budget, meter, &mut host);
+        return projection;
+    }
+    let mut rhs = int_operand::zero_int();
+    let second = read_int(
+        args[1],
+        budget,
+        &mut meter,
+        &host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut rhs,
+    );
+    if !second {
+        return operand_failure(&mut host, meter);
+    }
+    let left_limbs = int_operand::int_limbs(&lhs);
+    let right_limbs = int_operand::int_limbs(&rhs);
+    let limbs = if left_limbs > right_limbs { left_limbs } else { right_limbs };
+    let work = debit_numeric(&mut meter, budget, 6, 4 * limbs);
+    if !work {
+        return operand_failure(&mut host, meter);
+    }
+    let order = int_operand::int_order(&lhs, &rhs);
+    let answer = match number {
+        0x01010a => order == 0,
+        0x01010b => order != 0,
+        0x01010c => order < 0,
+        0x01010d => order <= 0,
+        0x01010e => order > 0,
+        _ => order >= 0,
+    };
+    host.staged = meter;
+    host.fault = Failure::Clear;
+    effect(numeric_charge(&meter), true, if answer { 1u64 } else { 0u64 })
+}
+
+#[test]
+fn comparison_reports_unfunded_header_and_preserves_local_workspace_resumability() {
+    let space = baseline_memory::windowed_layout(100, 0, false);
+    let image = b"";
+    let backing = b"";
+    let view = baseline_image::raw(0);
+    let mut host = start(0);
+    let low = int_scalar_call(
+        0x01010a,
+        [0x200000, 0x200000, 0, 0, 0],
+        384,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::StagedOutOfGas
+        && low.charge == 384
+        && host.staged.exhausted_phase == 1
+        && host.staged.pointer_fault == 0;
+    let missing = int_scalar_call(
+        0x01010a,
+        [0x200000, 0x200000, 0, 0, 0],
+        4096,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::Workspace
+        && missing.charge == 0
+        && !missing.write_register
+        && host.staged.exhausted_phase == 1
+        && host.staged.operand_stages == [0u64; 5];
+    let invalid = int_scalar_call(
+        0x01010f,
+        [0, 0x200000, 0, 0, 0],
+        4096,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::PointerAbiFault
+        && invalid.charge == 391
+        && host.staged.pointer_fault == 1
+        && host.staged.exhausted_phase == 255;
+}
+
+fn set_execution_depth(raw: u64, budget: u64, host: &mut State) -> Effect {
+    let charge = ledger_instruction::set_depth(&mut host.ledger, raw, budget);
+    host.fault = match host.ledger.fault {
+        OutputFault::Clear => Failure::Clear,
+        OutputFault::OutOfGas => Failure::OutOfGas,
+        _ => Failure::HostOutputBudgetExceeded,
+    };
+    effect(charge, false, 0)
 }

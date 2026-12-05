@@ -92,6 +92,8 @@ fn check_machine(
         2
     } else if host.fault == Failure::OutOfMemory {
         3
+    } else if run.stage == Stage::StackOutOfBounds && run.stop == Stop::MemoryFault {
+        5
     } else if run.binding == Binding::BadSignature {
         4
     } else {

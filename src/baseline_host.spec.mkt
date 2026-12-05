@@ -1,3 +1,7 @@
+use ledger_instruction::OutputFault;
+use ledger_instruction::Queue;
+use int_operand::IntFrameStatus;
+use int_operand::SignedInt;
 use baseline_image::View;
 use value_syscall::Value;
 use baseline_memory::Layout;
@@ -7,6 +11,7 @@ use pointer_abi::Kind;
 /// Invocation-owned state for the standalone default host. The caller supplies the published
 /// byte buffer; only the prefix ending at output_used is visible as committed host output.
 pub struct State {
+    pub ledger: Queue,
     authority: [u8; 32],
     authority_bound: bool,
     block_height: u64,
@@ -22,6 +27,8 @@ pub struct State {
     input_used: usize,
     output_used: usize,
     pub fault: Failure,
+    /// Original u32 argument on a direct UnknownSyscall failure.
+    pub fault_syscall: u32,
     /// Most recent completed staged numeric call (number zero before the first such invocation).
     pub staged: StagedGas,
     /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
@@ -39,6 +46,10 @@ pub enum Failure {
     Workspace,
     QuoteExceeded,
     StagedOutOfGas,
+    PointerAbiFault,
+    HostOutputBudgetExceeded,
+    UnknownSyscall,
+    NumericFault,
 }
 
 /// Completed stage debits, with the stable Rust phase tag for an unfunded stage.
@@ -46,12 +57,23 @@ pub enum Failure {
 pub struct StagedGas {
     pub number: u32,
     pub entry: u64,
+    /// Ordered aggregate debits for header, envelope, hash, Norito and canonical value.
+    pub operand_stages: [u64; 5],
+    /// Canonical PointerAbiFaultV1 tag, zero unless this call trapped on a pointer.
+    pub pointer_fault: u8,
+    /// Rust NumericFaultV1 tag for a trapped or recovered arithmetic-domain failure.
+    pub numeric_fault: u8,
     pub arithmetic: u64,
     pub output_serialization: u64,
     pub exhausted_phase: u8,
 }
 
 pub const INT_FROM_I64: u32 = 0x010100;
+pub const EXIT: u32 = 1;
+pub const ABORT: u32 = 2;
+/// EXIT and ABORT reserve 16 gas after the opcode price. Both complete one cycle and
+/// advance the PC, preserving the public status word in r10. ABORT fails the invocation.
+pub fn termination(number: u32) -> bool;
 pub const INT_FROM_U64: u32 = 0x010101;
 /// Return true for the baseline scalar-to-Int constructors that publish r10 and clear r11.
 pub fn int_constructor(number: u32) -> bool;
@@ -64,6 +86,14 @@ pub struct Effect {
 
 /// Create the host with the stock per-instance allocation ceiling selected by the caller.
 pub fn start(heap_ceiling: usize) -> State;
+/// Create a generic ledger invocation with an authenticated Ed25519 authority and
+/// the transaction's retained-output budget. Extract records at InstructionReady.
+pub fn start_ledger(
+    heap_ceiling: usize,
+    authority: [u8; 32],
+    max_items: u64,
+    max_bytes: u64,
+) -> State;
 
 /// Baseline v1 SYSVAR_CHAIN_ID reads the display label bound by the ledger.
 pub const SYSVAR_CHAIN_ID: u32 = 0x010020;
@@ -210,6 +240,20 @@ pub fn sm4_aead_call(
     host: &mut State,
     space: &Layout,
     backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Comparisons and scalar projections of typed IntValueV1 operands.
+pub fn int_scalar_result(number: u32) -> bool;
+pub fn int_projection(number: u32) -> bool;
+pub fn int_scalar_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
     image: &[u8],
     view: &View,
 ) -> Effect;

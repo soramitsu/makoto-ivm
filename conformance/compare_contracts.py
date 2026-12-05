@@ -44,8 +44,11 @@ def main():
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
     selected = parser.add_mutually_exclusive_group()
+    selected.add_argument("--termination", action="store_true", help="run protected EXIT and ABORT cases")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
+    selected.add_argument("--root-frames", action="store_true", help="compare signed root frame sizes, stack extents and bitmap gas")
+    selected.add_argument("--int-comparisons", action="store_true", help="run signed Int comparisons using indexed literal pointers")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     selected.add_argument("--sm4-gcm", action="store_true", help="run signed GCM calls and gas controls")
@@ -78,6 +81,12 @@ def main():
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
         if args.int_words:
             selection = ["--int-words"]
+        if args.root_frames:
+            selection = ["--root-frames"]
+        if args.int_comparisons:
+            selection = ["--int-comparisons"]
+        if args.termination:
+            selection = ["--termination"]
         if args.chain_id:
             selection = ["--chain-id"]
         stock = subprocess.run([binary, *selection], capture_output=True)

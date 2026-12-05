@@ -4,15 +4,24 @@ use ivm::{IvmProfileId, Memory, VMError, VmTrap};
 use std::io::{self, Write};
 
 fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Result<()> {
-    let verified = if mutation == 9 {
+    let verified = if mutation == 9 || mutation == 17 {
         let reason =
             ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap_err();
-        assert!(
-            reason
-                .to_string()
-                .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
-        );
+        if mutation == 9 {
+            assert!(
+                reason
+                    .to_string()
+                    .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
+            );
+        } else {
+            let mut refused = ivm::IVM::new(gas);
+            assert!(
+                refused
+                    .load_program_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
+                    .is_err()
+            );
+        }
         ivm::verify_contract_artifact_for_profile(
             &contract_artifact(),
             IvmProfileId::BASELINE_ABI_V1,
@@ -30,7 +39,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     )
     .unwrap();
     let mut manifest = verified.manifest.clone();
-    if mutation == 9 {
+    if mutation == 9 || mutation == 17 {
         manifest.code_hash = Some(ivm::contract_code_hash(image));
     }
     if mutation == 6 {
@@ -64,7 +73,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_block_height(u64::MAX);
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
-    let mut vm = ivm::IVM::new(100);
+    let mut vm = ivm::IVM::new(gas);
     vm.set_host(host);
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
@@ -105,6 +114,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             6
         }
         9 => 9,
+        17 => 400,
         8 => {
             // Standalone Rust lacks live verifier authority. It first validates its call pointer.
             let mut standalone = ivm::IVM::new(10_000);
@@ -141,7 +151,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     0
                 }
                 Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds)) => 401,
                 Err(VMError::Trap(VmTrap::SyscallOutOfGas { phase, .. })) => 100 + u64::from(phase),
+                Err(VMError::Trap(VmTrap::PointerAbiFault(fault))) => 200 + fault.tag(),
+                Err(VMError::Trap(VmTrap::NumericFault(fault))) => 300 + fault.tag(),
                 Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
                 Err(VMError::Trap(VmTrap::DecodeError)) => 10,
                 Err(VMError::Trap(VmTrap::NoritoInvalid)) => 11,
@@ -284,6 +297,114 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    if selected.as_deref() == Some("--root-frames") {
+        let parsed =
+            ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+        let mut interface = parsed.contract_interface.unwrap();
+        for size in [
+            0u32,
+            1,
+            8,
+            15,
+            16,
+            17,
+            32,
+            65_520,
+            65_536,
+            65_552,
+            80_000,
+            80_016,
+            4_194_288,
+            4_194_304,
+            4_194_320,
+            u32::MAX,
+        ] {
+            interface.callables[0].frame_bytes = size;
+            let mut image =
+                interface.encode_section_with_prefix(original[..parsed.header_len].to_vec());
+            // Make the incoming protected SP observable in a scratch result register.
+            image.extend(0x20051f00u32.to_le_bytes());
+            image.extend_from_slice(&original[parsed.code_offset..]);
+            if !size.is_multiple_of(16) || size > 4_194_304 {
+                run(&image, 40_000, 17)?;
+                continue;
+            }
+            let ready = 8 + u64::from(size) / 8 + 1;
+            for gas in [
+                0,
+                7,
+                8,
+                ready - 1,
+                ready,
+                ready + 1,
+                ready + 32,
+                20_000,
+                1_048_576,
+            ] {
+                run(&image, gas, 0)?;
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--int-comparisons") {
+        let negative = ivm_abi::numeric_tlv::encode_int(&(-129i64).into()).unwrap();
+        let positive = ivm_abi::numeric_tlv::encode_int(&128i64.into()).unwrap();
+        let literals = [negative, positive];
+        for number in 0x01010au32..=0x01010f {
+            // A literal start, its neighbour, the same pointer twice and a null operand.
+            for right in [0x340b0001, 0x340b0000, 0x200b0000] {
+                let setup = [0x340a0000, right, 0x62000000 | number, 0x20050a00];
+                let words = [setup.as_slice(), end.as_slice()].concat();
+                let image = literal_workload(&original, &words, &literals);
+                for gas in [16, 410, 550, 700, 10_000] {
+                    run(&image, gas, 0)?;
+                }
+            }
+        }
+        for number in [0x010102u32, 0x010103] {
+            for (literal, mode, reserved) in [(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 2, 0), (0, 2, 1)]
+            {
+                // Preserve the protected result slot in r8 while r12 is a reserved argument.
+                let setup = [
+                    0x20080c00,
+                    0x340a0000 | literal,
+                    0x200b0000,
+                    0x200c0000 | reserved,
+                    0x200d0000,
+                    0x200e0000 | mode,
+                    0x62000000 | number,
+                    0x20050a00,
+                    0x200c0800,
+                ];
+                let words = [setup.as_slice(), end.as_slice()].concat();
+                let image = literal_workload(&original, &words, &literals);
+                for gas in [17, 412, 550, 10_000] {
+                    run(&image, gas, 0)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--termination") {
+        for call in [0x60000001, 0x62000001, 0x60000002, 0x62000002] {
+            for setup in [vec![0x200a00ff], end[..3].to_vec()] {
+                // Even fully initialized public outputs need a protected return to commit.
+                let words = [setup.as_slice(), &[call], end.as_slice()].concat();
+                let image = workload(&original, &words, None);
+                for gas in [0, 8, 9, 14, 15, 30, 31, 32, 33, 1000] {
+                    run(&image, gas, 0)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--int-words") {
         // Both constructors run on original signed contract entrypoints, including -1 as unsigned.
         for call in [0x62010100, 0x62010101] {

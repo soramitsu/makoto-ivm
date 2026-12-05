@@ -1,0 +1,78 @@
+// Rust's counted SetParameter instruction is 82 bytes plus 64 retained bytes per item.
+const DEPTH_RECORD_BYTES: u64 = 146;
+
+pub fn start(authority: [u8; 32], max_items: u64, max_bytes: u64) -> Queue {
+    Queue {
+        enabled: true,
+        authority: authority,
+        max_items: max_items,
+        max_bytes: max_bytes,
+        items: 0,
+        bytes: 0,
+        pending_depth: 0,
+        fault: OutputFault::Clear,
+        attempted: 0,
+        limit: 0,
+    }
+}
+
+pub fn disabled() -> Queue {
+    let mut queue = start([0u8; 32], 0, 0);
+    queue.enabled = false;
+    queue
+}
+
+pub fn enabled(queue: &Queue) -> bool {
+    queue.enabled
+}
+pub fn pending(queue: &Queue) -> bool {
+    queue.pending_depth != 0
+}
+pub fn items(queue: &Queue) -> u64 {
+    queue.items
+}
+pub fn bytes(queue: &Queue) -> u64 {
+    queue.bytes
+}
+
+pub fn take(queue: &mut Queue) -> Option<SetExecutionDepth> {
+    if queue.pending_depth == 0 {
+        return None;
+    }
+    let record = SetExecutionDepth { authority: queue.authority, depth: queue.pending_depth };
+    queue.pending_depth = 0;
+    Some(record)
+}
+
+pub fn set_depth(queue: &mut Queue, raw: u64, available: u64) -> u64 {
+    if queue.fault == OutputFault::Items || queue.fault == OutputFault::Bytes {
+        return available;
+    }
+    queue.fault = OutputFault::Clear;
+    let price: u64 = if raw == 0 { 16 } else { 128 };
+    if available < price {
+        queue.fault = OutputFault::OutOfGas;
+        return available;
+    }
+    if raw == 0 {
+        return price;
+    }
+    // The counted instruction encoding has constant width for every nonzero u8.
+    if queue.max_bytes - queue.bytes < DEPTH_RECORD_BYTES {
+        queue.fault = OutputFault::Bytes;
+        queue.limit = queue.max_bytes;
+        queue.attempted = if queue.limit == u64::MAX { queue.limit } else { queue.limit + 1 };
+        return available;
+    }
+    if queue.items == queue.max_items {
+        queue.fault = OutputFault::Items;
+        queue.limit = queue.max_items;
+        queue.attempted = if queue.limit == u64::MAX { queue.limit } else { queue.limit + 1 };
+        return available;
+    }
+    let depth = if raw > 255 { 255u8 } else { raw as u8 };
+    queue.pending_depth = depth;
+    queue.items += 1;
+    queue.bytes += DEPTH_RECORD_BYTES;
+    price
+}

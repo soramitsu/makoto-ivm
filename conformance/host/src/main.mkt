@@ -29,7 +29,7 @@ fn number() -> u64
     }
 }
 
-fn status(s: Stop, host_fault: Failure) -> u64 {
+fn status(s: Stop, host_fault: Failure, number: u32) -> u64 {
     if s == Stop::HostFault && host_fault == Failure::NoritoInvalid {
         return 20;
     }
@@ -37,10 +37,13 @@ fn status(s: Stop, host_fault: Failure) -> u64 {
         return 0;
     }
     if s == Stop::GenericSyscallNotAllowed {
-        return 17;
+        return 17 | ((number as u64) << 8);
     }
     if s == Stop::UnknownSyscall {
-        return 9;
+        return 9 | ((number as u64) << 8);
+    }
+    if s == Stop::AssertionFailed {
+        return 21;
     }
     if s == Stop::CycleLimit {
         return 3;
@@ -156,16 +159,21 @@ fn one(
             148,
             79,
         ];
-        if base == 1 {
+        if base >> 8 != 0 {
+            envelope[0] = (base >> 16) as% u8;
+            envelope[1] = (base >> 8) as% u8;
+        }
+        let variant = base & 0xff;
+        if variant == 1 {
             envelope[44] ^= 1;
         }
-        if base == 2 {
+        if variant == 2 {
             envelope[1] = 12;
         }
-        if base == 3 {
+        if variant == 3 {
             envelope[2] = 0;
         }
-        if base == 4 {
+        if variant == 4 {
             envelope[3] = 0xff;
         }
         let input = heap_resident + published.len();
@@ -201,9 +209,33 @@ fn one(
         64,
     );
     let allocated = baseline_host::heap_used(&host);
+    if outcome == Stop::UnknownSyscall {
+        let ids = [m.fault_syscall, u32::MAX];
+        let mut j: usize = 0;
+        while j < ids.len()
+            decreases ids.len() - j
+        {
+            let refused = baseline_host::invoke(
+                ids[j],
+                arg,
+                gas,
+                &mut host,
+                &mut space,
+                &backing,
+                &mut published,
+            );
+            if host.fault != Failure::UnknownSyscall
+                || host.fault_syscall != ids[j]
+                || refused.charge != 0
+                || refused.write_register {
+                return false;
+            }
+            j += 1;
+        }
+    }
     let visible = baseline_host::output_used(&host);
     let observed = [
-        status(outcome, host.fault),
+        status(outcome, host.fault, m.fault_syscall),
         m.pc,
         m.gas,
         m.cycles,

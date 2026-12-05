@@ -7,6 +7,8 @@ pub fn start(gas: u64) -> Machine {
         gas: gas,
         cycles: 0,
         halted: false,
+        assertion_failed: false,
+        fault_syscall: 0,
         vector_length: 4,
         fault_vector_length: 0,
     }
@@ -192,7 +194,7 @@ pub fn run_with_memory(
     )
 }
 
-fn standalone_calls(code: &[u8], used: usize, first: usize) -> Stop {
+fn standalone_calls(code: &[u8], used: usize, first: usize, machine: &mut Machine) -> Stop {
     if first > used || used > code.len() || used - first > 1048576 || (used - first) % 4 != 0 {
         return Stop::FetchFault;
     }
@@ -207,6 +209,7 @@ fn standalone_calls(code: &[u8], used: usize, first: usize) -> Stop {
                 number |= (code[at + 1] as u32) << 8 | (code[at + 2] as u32) << 16;
             }
             if !baseline_surface::allows(number, false) {
+                machine.fault_syscall = number;
                 if baseline_surface::allows(number, true) {
                     return Stop::GenericSyscallNotAllowed;
                 }
@@ -229,7 +232,7 @@ pub fn run_with_host(
     max_cycles: u64,
     step_limit: usize,
 ) -> Stop {
-    let admitted = standalone_calls(&code, used, 0);
+    let admitted = standalone_calls(&code, used, 0, &mut machine);
     if admitted != Stop::SliceComplete {
         return admitted;
     }
@@ -278,7 +281,7 @@ pub fn run_image(
     if (image[6] & !2u8) != 0 || image[7] > 64 {
         return ImageRun { loaded: false, literal: literal, stop: Stop::ExternalInstruction };
     }
-    let admitted = standalone_calls(&image, used, region.header + region.first);
+    let admitted = standalone_calls(&image, used, region.header + region.first, &mut machine);
     if admitted != Stop::SliceComplete {
         return ImageRun { loaded: false, literal: literal, stop: admitted };
     }
@@ -369,6 +372,9 @@ fn execute(
     host_enabled: bool,
     deployed_entry: bool,
 ) -> Stop {
+    if host_enabled && ledger_instruction::pending(&host.ledger) {
+        return Stop::InstructionReady;
+    }
     let region = baseline_image::segment(&view);
     if region.header > code.len() || used > code.len() - region.header {
         return Stop::FetchFault;
@@ -378,7 +384,7 @@ fn execute(
         decreases left
     {
         if machine.halted {
-            return Stop::Halted;
+            return terminal_stop(&machine);
         }
         if machine.pc == used as u64 {
             return Stop::MissingHalt;
@@ -419,29 +425,74 @@ fn execute(
                 return Stop::OutOfGas;
             }
             let number = if op == 96 { word & 255 } else { word & 0xffffff };
-            let deployed_identity = deployed_entry && baseline_host::has_contract_address(&host)
-                && baseline_host::identity_sysvar(number) && baseline_surface::allows(number, true);
-            if !baseline_surface::allows(number, false) && !deployed_identity {
+            let deployed_identity = deployed_entry
+                && baseline_host::has_contract_address(&host)
+                && baseline_host::identity_sysvar(number)
+                && baseline_surface::allows(number, true);
+            if !baseline_surface::allows(number, deployed_entry) {
+                machine.fault_syscall = number;
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
                     return Stop::GenericSyscallNotAllowed;
                 }
                 return Stop::UnknownSyscall;
             }
+            if host_enabled && baseline_host::termination(number) {
+                machine.gas -= price;
+                if machine.gas < 16 {
+                    host.fault = Failure::OutOfGas;
+                    return Stop::OutOfGas;
+                }
+                host.fault = Failure::Clear;
+                machine.gas -= 16;
+                machine.pc += 4;
+                machine.cycles += 1;
+                machine.halted = true;
+                // A protected EXIT lacks the completed result table installed by a root return.
+                machine.assertion_failed = number == baseline_host::ABORT || deployed_entry;
+                return terminal_stop(&machine);
+            }
+            let ledger_depth = number == ledger_instruction::SET_EXECUTION_DEPTH
+                && !deployed_entry
+                && ledger_instruction::enabled(&host.ledger);
             if !host_enabled
                 || (number != signature_syscall::NUMBER
+                    && !ledger_depth
                     && !deployed_identity
                     && number != baseline_host::SYSVAR_CHAIN_ID
+                    && !baseline_host::int_scalar_result(number)
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
-                    && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
+                    && !baseline_host::handles_authority(
+                        number,
+                        baseline_host::has_authority(&host),
+                    )
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if value_syscall::handles(number) {
+            let change = if baseline_host::int_scalar_result(number) {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                ];
+                let scalar = baseline_host::int_scalar_call(
+                    number,
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                );
+                scalar
+            } else if value_syscall::handles(number) {
                 let value = baseline_host::value_call(
                     number,
                     argument,
@@ -511,7 +562,9 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) { store(&mut machine, 11, 0); }
+                if baseline_host::int_constructor(number) || baseline_host::int_projection(number) {
+                    store(&mut machine, 11, host.staged.numeric_fault as u64);
+                }
             }
         }
         let memory = memory_enabled && op >= 48 && op <= 51;
@@ -703,7 +756,9 @@ fn execute(
                 if op == 74 || op == 75 {
                     let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
                     target = pc +% (offset *% 4);
-                    if op == 75 { store(&mut machine, 1, next); }
+                    if op == 75 {
+                        store(&mut machine, 1, next);
+                    }
                 }
                 if op == 97 {
                     let gas = machine.gas;
@@ -713,9 +768,16 @@ fn execute(
         }
         machine.pc = target;
         machine.cycles = machine.cycles +% cycles;
+        if syscall && ledger_instruction::pending(&host.ledger) {
+            return Stop::InstructionReady;
+        }
         left -= 1;
     }
-    if machine.halted { Stop::Halted } else { Stop::SliceComplete }
+    if machine.halted { terminal_stop(&machine) } else { Stop::SliceComplete }
+}
+
+fn terminal_stop(machine: &Machine) -> Stop {
+    if machine.assertion_failed { Stop::AssertionFailed } else { Stop::Halted }
 }
 
 #[test]
@@ -725,12 +787,18 @@ fn standalone_jals_publishes_the_link_only_after_the_instruction_is_funded() {
     let mut machine = start(1);
     machine.registers[1] = 91;
     let refused = run(&code, code.len(), &mut machine, 0, 1);
-    assert refused == Stop::OutOfGas && machine.pc == 0 && machine.cycles == 0
-        && machine.gas == 1 && machine.registers[1] == 91;
+    assert refused == Stop::OutOfGas
+        && machine.pc == 0
+        && machine.cycles == 0
+        && machine.gas == 1
+        && machine.registers[1] == 91;
     machine.gas = 6;
     let called = run(&code, code.len(), &mut machine, 0, 1);
-    assert called == Stop::SliceComplete && machine.pc == 8 && machine.registers[1] == 4
-        && machine.gas == 4 && machine.cycles == 1;
+    assert called == Stop::SliceComplete
+        && machine.pc == 8
+        && machine.registers[1] == 4
+        && machine.gas == 4
+        && machine.cycles == 1;
     let returned = run(&code, code.len(), &mut machine, 0, 1);
     assert returned == Stop::SliceComplete && machine.pc == 4 && machine.registers[1] == 4;
     let finished = run(&code, code.len(), &mut machine, 0, 1);
@@ -893,6 +961,20 @@ fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
     let mut machine = start_with_memory(200, &space);
     let mut backing = [0u8; 1];
     let mut published = [0u8; 1];
-    let stopped = run_with_host(&code, code.len(), &mut machine, &mut space, &mut backing, &mut host, &mut published, 0, 8);
-    assert valid && bound && stopped == Stop::GenericSyscallNotAllowed && machine.gas == 200 && machine.pc == 0;
+    let stopped = run_with_host(
+        &code,
+        code.len(),
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        0,
+        8,
+    );
+    assert valid
+        && bound
+        && stopped == Stop::GenericSyscallNotAllowed
+        && machine.gas == 200
+        && machine.pc == 0;
 }

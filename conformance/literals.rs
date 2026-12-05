@@ -3,6 +3,7 @@ use ivm::pointer_abi::{PointerType, encode_tlv};
 use ivm::{IVM, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
 use std::io::{self, Write};
 
+mod digest_cases;
 mod signature_cases;
 mod sm4_cases;
 
@@ -132,6 +133,11 @@ fn main() -> io::Result<()> {
         cases: 0,
     };
     let selection = std::env::args().nth(1);
+    if selection.as_deref() == Some("--digests") {
+        digest_cases::run(&mut o)?;
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
     if matches!(selection.as_deref(), Some("--sm4-gcm" | "--sm4-ccm")) {
         if selection.as_deref()==Some("--sm4-gcm") { sm4_cases::run_gcm(&mut o)?; } else { sm4_cases::run(&mut o)?; }
         eprintln!("{}", o.cases);

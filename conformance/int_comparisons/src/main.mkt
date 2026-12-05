@@ -1,0 +1,189 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+
+fn field(value: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(value);
+}
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut word: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        word = word | ((b as u64) << ((i * 8) as u32));
+        i += 1;
+    }
+    Some(word)
+}
+
+fn main() -> u8
+    uses io
+{
+    let count = match read_word() {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let mut case: u64 = 0;
+    while case < count
+        decreases count - case
+    {
+        let mut fields = [0u64; 8];
+        let mut i: usize = 0;
+        while i < 8
+            decreases 8 - i
+        {
+            fields[i] = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 2;
+                }
+            };
+            i += 1;
+        }
+        let mut memory = [0u8; 320];
+        i = 0;
+        while i < 320
+            decreases 320 - i
+        {
+            memory[i] = match read_byte() {
+                Some(v) => v,
+                None => {
+                    return 2;
+                }
+            };
+            i += 1;
+        }
+        let heap = fields[4] as usize;
+        if heap > 320 {
+            return 2;
+        }
+        let mut layout = baseline_memory::windowed_layout(100, heap, false);
+        let mapped = baseline_memory::add_window(&mut layout, 0x200000, 320);
+        let tail = baseline_memory::add_window(&mut layout, 0x20fff0, 16);
+        let mut backing = [0u8; 656];
+        i = 0;
+        while i < 320
+            decreases 320 - i
+        {
+            backing[i] = memory[i];
+            i += 1;
+        }
+        // The last seven public bytes duplicate the header for the truncated-tail vector.
+        i = 0;
+        while i < 7
+            decreases 7 - i
+        {
+            backing[329 + i] = memory[i];
+            i += 1;
+        }
+        let mut host = baseline_host::start(heap);
+        let mut stdout = [0u8; 0];
+        if heap > 0 {
+            let mapped_heap = baseline_memory::add_window(&mut layout, 0x100000, heap);
+            if !mapped_heap {
+                return 3;
+            }
+            let allocated = baseline_host::invoke(
+                0xf0,
+                fields[4],
+                1000,
+                &mut host,
+                &mut layout,
+                &backing,
+                &mut stdout,
+            );
+            if !allocated.write_register || allocated.value != 0x100000 {
+                return 3;
+            }
+            i = 0;
+            while i < heap
+                decreases heap - i
+            {
+                backing[336 + i] = memory[i];
+                i += 1;
+            }
+        }
+        let original = backing;
+        let mut vm = baseline_run::start_with_memory(fields[1], &layout);
+        vm.registers[10] = fields[2];
+        vm.registers[11] = fields[3];
+        vm.registers[12] = fields[5];
+        vm.registers[13] = fields[6];
+        vm.registers[14] = fields[7];
+        let code = [fields[0] as u8, 1u8, 1, 0x62, 0, 0, 0, 0x49];
+        let stop = baseline_run::run_with_host(
+            &code,
+            8,
+            &mut vm,
+            &mut layout,
+            &mut backing,
+            &mut host,
+            &mut stdout,
+            0,
+            8,
+        );
+        if !mapped
+            || !tail
+            || original != backing
+            || vm.registers[12] != fields[5]
+            || vm.registers[13] != fields[6]
+            || vm.registers[14] != fields[7] {
+            return 3;
+        }
+        let status = if stop == Stop::Halted {
+            0u64
+        } else if stop == Stop::OutOfGas {
+            1u64
+        } else if stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
+            10 + host.staged.exhausted_phase as u64
+        } else if stop == Stop::HostFault && host.fault == Failure::PointerAbiFault {
+            30 + host.staged.pointer_fault as u64
+        } else if stop == Stop::HostFault && host.fault == Failure::NumericFault {
+            50 + host.staged.numeric_fault as u64
+        } else {
+            return 4;
+        };
+        print_uint(status);
+        field(vm.pc);
+        field(vm.gas);
+        field(vm.cycles);
+        field(vm.registers[10]);
+        field(vm.registers[11]);
+        field(host.staged.number as u64);
+        let completion = if host.staged.number == 0 {
+            0u64
+        } else if host.fault != Failure::Clear {
+            3u64
+        } else if host.staged.numeric_fault != 0 {
+            2u64
+        } else {
+            1u64
+        };
+        field(completion);
+        field(host.staged.entry);
+        i = 0;
+        while i < 5
+            decreases 5 - i
+        {
+            field(host.staged.operand_stages[i]);
+            i += 1;
+        }
+        field(host.staged.arithmetic);
+        println();
+        case += 1;
+    }
+    0
+}

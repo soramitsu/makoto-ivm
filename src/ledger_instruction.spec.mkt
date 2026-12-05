@@ -1,0 +1,43 @@
+/// A validated SetParameter(SmartContract(ExecutionDepth)) for the invoking ledger.
+/// The transaction owner supplies its authenticated single-Ed25519 authority.
+#[derive(Copy)]
+pub struct SetExecutionDepth {
+    pub authority: [u8; 32],
+    pub depth: u8,
+}
+
+pub enum OutputFault {
+    Clear,
+    OutOfGas,
+    Items,
+    Bytes,
+}
+
+pub struct Queue {
+    enabled: bool,
+    authority: [u8; 32],
+    max_items: u64,
+    max_bytes: u64,
+    items: u64,
+    bytes: u64,
+    pending_depth: u8,
+    pub fault: OutputFault,
+    pub attempted: u64,
+    pub limit: u64,
+}
+
+pub const SET_EXECUTION_DEPTH: u32 = 0xa3;
+pub fn disabled() -> Queue;
+pub fn start(authority: [u8; 32], max_items: u64, max_bytes: u64) -> Queue;
+pub fn enabled(queue: &Queue) -> bool;
+pub fn pending(queue: &Queue) -> bool;
+pub fn items(queue: &Queue) -> u64;
+pub fn bytes(queue: &Queue) -> u64;
+/// Move the next instruction to the caller's transaction-scoped effect list.
+/// Counters continue to charge all effects retained for this invocation.
+pub fn take(queue: &mut Queue) -> Option<SetExecutionDepth>;
+/// Prepare exactly one depth change after the base opcode fee. An unfunded
+/// nonempty reservation consumes the full reserve. Zero pays the no-op fee.
+pub fn set_depth(queue: &mut Queue, raw: u64, available: u64) -> u64
+    requires queue.enabled && queue.pending_depth == 0
+    ensures result <= available;

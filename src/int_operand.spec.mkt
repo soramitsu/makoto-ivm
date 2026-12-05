@@ -1,0 +1,27 @@
+/// Stages of the stock IntValueV1 decoder, with distinct nominal and value failures.
+pub enum IntFrameStatus {
+    Valid,
+    Malformed,
+    WrongSchema,
+    NonCanonical,
+}
+
+/// A decoded signed 512-bit integer. Zero occupies one logical metering limb.
+#[derive(Copy)]
+pub struct SignedInt {
+    magnitude: [u8; 64],
+    negative: bool,
+    limbs: u64,
+}
+
+pub fn zero_int() -> SignedInt;
+/// Number of logical 64-bit magnitude limbs charged by the stock VM.
+pub fn int_limbs(value: &SignedInt) -> u64;
+/// Verify the Norito header, integer schema, payload extent and CRC before body metering.
+pub fn int_structure(frame_bytes: &[u8], length: usize) -> IntFrameStatus;
+/// Decode the length and minimal little-endian two's-complement mantissa after structure validation.
+pub fn int_body(frame_bytes: &[u8], length: usize, value: &mut SignedInt) -> IntFrameStatus;
+/// Return -1, 0 or 1 for signed mathematical ordering.
+pub fn int_order(left: &SignedInt, right: &SignedInt) -> i8;
+/// Project to a complete signed or unsigned 64-bit word, returning None for an inexact result.
+pub fn to_word(value: &SignedInt, signed: bool) -> Option<u64>;

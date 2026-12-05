@@ -13,6 +13,10 @@ pub struct Machine {
     pub gas: u64,
     pub cycles: u64,
     pub halted: bool,
+    /// A completed ABORT or a premature EXIT from a protected call fails the invocation.
+    pub assertion_failed: bool,
+    /// Rejected number when the loader or runner reports UnknownSyscall or GenericSyscallNotAllowed.
+    pub fault_syscall: u32,
     /// Effective logical vector width in the current invocation.
     pub vector_length: usize,
     /// Value carried by the last invalid vector length trap.
@@ -37,6 +41,10 @@ pub enum Stop {
     VectorDisabled,
     RegisterOutOfBounds,
     InvalidVectorLength,
+    AssertionFailed,
+    /// A generic ledger invocation produced a validated instruction. Call ledger_instruction::take
+    /// and retain the record until the transaction succeeds, then resume at the completed PC.
+    InstructionReady,
 }
 
 /// Initialize a public standalone scalar invocation with a gas budget.

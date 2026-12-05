@@ -8,6 +8,7 @@ use baseline_image::Segment;
 use contract_binding::Binding;
 use contract_binding::Arguments;
 use contract_binding::Selected;
+use contract_binding::RootFrame;
 use literal_admission::LiteralStatus;
 use program_header::Profile;
 use byteorder::Endian;
@@ -18,6 +19,8 @@ pub enum Stage {
     Bytecode,
     RequiresHost,
     Workspace,
+    /// The admitted root frame extends below the configured guest stack.
+    StackOutOfBounds,
     Execution,
     BadReturn,
     InvalidArguments,

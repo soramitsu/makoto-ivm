@@ -1,0 +1,178 @@
+use payload::Layout;
+
+pub fn zero_int() -> SignedInt {
+    SignedInt { magnitude: [0u8; 64], negative: false, limbs: 1 }
+}
+
+pub fn int_structure(frame_bytes: &[u8], length: usize) -> IntFrameStatus {
+    if length < 40
+        || length > 108
+        || length > frame_bytes.len()
+        || frame_bytes[0] != 78
+        || frame_bytes[1] != 82
+        || frame_bytes[2] != 84
+        || frame_bytes[3] != 48
+        || frame_bytes[4] != 0
+        || frame_bytes[5] != 0 {
+        return IntFrameStatus::Malformed;
+    }
+    let id = [
+        0x07u8,
+        0xc0,
+        0x39,
+        0x45,
+        0x73,
+        0x63,
+        0xb9,
+        0xe1,
+        0xd3,
+        0x6b,
+        0xbd,
+        0x31,
+        0xd9,
+        0x3d,
+        0xec,
+        0x4a,
+    ];
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if frame_bytes[6 + i] != id[i] {
+            return IntFrameStatus::WrongSchema;
+        }
+        i += 1;
+    }
+    if frame_bytes[22] != 0 || frame_bytes[39] != 0 {
+        return IntFrameStatus::Malformed;
+    }
+    match frame::open_frame(&frame_bytes, length, &id, 1) {
+        Some(v) => if v.start == 40 && v.layout == Layout::Fixed {
+            IntFrameStatus::Valid
+        } else {
+            IntFrameStatus::Malformed
+        },
+        None => IntFrameStatus::Malformed,
+    }
+}
+
+pub fn int_body(frame_bytes: &[u8], length: usize, value: &mut SignedInt) -> IntFrameStatus {
+    if length < 44 || length > 108 || length > frame_bytes.len() {
+        return IntFrameStatus::Malformed;
+    }
+    let width = frame_bytes[40] as usize;
+    if width > 64 || frame_bytes[41] != 0 || frame_bytes[42] != 0 || frame_bytes[43] != 0 {
+        return IntFrameStatus::NonCanonical;
+    }
+    if width > length - 44 {
+        return IntFrameStatus::Malformed;
+    }
+    if width == 1 && frame_bytes[44] == 0 {
+        return IntFrameStatus::NonCanonical;
+    }
+    if width > 1 {
+        let high = frame_bytes[43 + width];
+        let next = frame_bytes[42 + width];
+        if (high == 0 && next < 128) || (high == 255 && next >= 128) {
+            return IntFrameStatus::NonCanonical;
+        }
+    }
+    if width != length - 44 {
+        return IntFrameStatus::Malformed;
+    }
+    let mut decoded = zero_int();
+    decoded.negative = width != 0 && frame_bytes[43 + width] >= 128;
+    let mut carry: u16 = 1;
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        let raw = frame_bytes[44 + i];
+        let byte = if decoded.negative {
+            let next = ((!raw) as u16) + carry;
+            carry = next >> 8;
+            next as% u8
+        } else {
+            raw
+        };
+        decoded.magnitude[i] = byte;
+        if byte != 0 {
+            decoded.limbs = (i / 8 + 1) as u64;
+        }
+        i += 1;
+    }
+    value.magnitude = decoded.magnitude;
+    value.negative = decoded.negative;
+    value.limbs = decoded.limbs;
+    IntFrameStatus::Valid
+}
+
+pub fn int_limbs(value: &SignedInt) -> u64 {
+    value.limbs
+}
+
+pub fn to_word(value: &SignedInt, signed: bool) -> Option<u64> {
+    if value.limbs > 1 || (!signed && value.negative) {
+        return None;
+    }
+    let mut bits: u64 = 0;
+    let mut i: usize = 8;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        bits = (bits << 8) | value.magnitude[i] as u64;
+    }
+    if value.negative {
+        if bits > 0x8000000000000000 { None } else { Some(0u64 -% bits) }
+    } else if signed && bits > 0x7fffffffffffffff {
+        None
+    } else {
+        Some(bits)
+    }
+}
+
+pub fn int_order(left: &SignedInt, right: &SignedInt) -> i8 {
+    if left.negative != right.negative {
+        return if left.negative { -1i8 } else { 1i8 };
+    }
+    let limbs = if left.limbs > right.limbs { left.limbs } else { right.limbs };
+    let mut i = 8 * (limbs as usize);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if left.magnitude[i] != right.magnitude[i] {
+            let smaller = left.magnitude[i] < right.magnitude[i];
+            return if smaller != left.negative { -1i8 } else { 1i8 };
+        }
+    }
+    0i8
+}
+
+#[test]
+fn compare_full_width_signed_values_and_reject_nonminimal_signs() {
+    let mut frame_bytes = [0u8; 108];
+    frame_bytes[40] = 64;
+    frame_bytes[107] = 128;
+    let mut min = zero_int();
+    let mut max = zero_int();
+    let minimum = int_body(&frame_bytes, 108, &mut min);
+    frame_bytes[107] = 127;
+    let maximum = int_body(&frame_bytes, 108, &mut max);
+    let smaller = int_order(&min, &max);
+    let equal = int_order(&min, &min);
+    let larger = int_order(&max, &min);
+    frame_bytes[107] = 0;
+    let invalid = int_body(&frame_bytes, 108, &mut max);
+    let bad_header = int_structure(&frame_bytes, 108);
+    assert minimum == IntFrameStatus::Valid
+        && maximum == IntFrameStatus::Valid
+        && min.limbs == 8
+        && max.limbs == 8
+        && smaller == -1
+        && equal == 0
+        && larger == 1
+        && invalid == IntFrameStatus::NonCanonical
+        && bad_header == IntFrameStatus::Malformed;
+}

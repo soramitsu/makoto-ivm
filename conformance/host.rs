@@ -1,6 +1,6 @@
 //! Capture ordinary baseline DefaultHost gas, allocation, and independently published output.
 use ivm::host::DefaultHost;
-use ivm::{IVM, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
+use ivm::{IVM, IVMHost, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
 use std::io::{self, Write};
 const HALT: u32 = 0x4900_0000;
 fn w(op: u8, d: u8, s: u8, t: u8) -> u32 {
@@ -11,9 +11,14 @@ fn typed_call(word: u32) -> bool {
     matches!(word >> 24, 0x60 | 0x62) && matches!(word & 0xffffff, 0x77 | 0xe0)
 }
 fn preload_envelopes(vm: &mut IVM, variant: u64) {
-    let mut envelope =
-        ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, b"Makoto").unwrap();
-    match variant {
+    let raw_type = (variant >> 8) as u16;
+    let kind = if raw_type == 0 {
+        ivm::PointerType::Blob
+    } else {
+        ivm::PointerType::from_u16(raw_type).unwrap()
+    };
+    let mut envelope = ivm::pointer_abi::encode_tlv(kind, b"Makoto").unwrap();
+    match variant & 0xff {
         1 => envelope[44] ^= 1,
         2 => envelope[1] = 12,
         3 => envelope[2] = 0,
@@ -69,8 +74,21 @@ impl<W: Write> Cases<W> {
             });
         let stop = match execution {
             Err(VMError::Trap(VmTrap::NoritoInvalid)) => 20,
-            Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { .. })) => 17,
-            Err(VMError::Trap(VmTrap::UnknownSyscall(_))) => 9,
+            Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall })) => {
+                17 | (u64::from(syscall) << 8)
+            }
+            Err(VMError::Trap(VmTrap::UnknownSyscall(number))) => {
+                // Also check the host boundary where the argument is a full u32.
+                let mut host = DefaultHost::new();
+                for id in [number, u32::MAX] {
+                    assert!(matches!(host.prepare_syscall(id, vm.syscall_quote()),
+                        Err(VMError::Trap(VmTrap::UnknownSyscall(n))) if n == id));
+                    assert!(matches!(host.syscall(id, &mut vm),
+                        Err(VMError::Trap(VmTrap::UnknownSyscall(n))) if n == id));
+                }
+                9 | (u64::from(number) << 8)
+            }
+            Err(VMError::Trap(VmTrap::AssertionFailed)) => 21,
             Ok(()) => 0,
             Err(VMError::Trap(VmTrap::OutOfGas)) => 4,
             Err(VMError::Trap(VmTrap::OutOfMemory)) => 10,
@@ -116,6 +134,43 @@ fn main() -> io::Result<()> {
         total: 0,
     };
     let out = Memory::OUTPUT_START;
+    for opcode in [0x6000_0000, 0x6200_0000] {
+        for number in [ivm::syscalls::SYSCALL_EXIT, ivm::syscalls::SYSCALL_ABORT] {
+            for status in [0, 7, Memory::STACK_START, u64::MAX] {
+                for gas in [0, 4, 5, 6, 20, 21, 22, 100] {
+                    // The store after termination must never become observable.
+                    c.run(
+                        &[opcode | number, w(49, 1, 2, 0), HALT],
+                        status,
+                        out,
+                        gas,
+                        0,
+                        64,
+                        1,
+                    )?;
+                }
+            }
+        }
+    }
+    // The loader scans the entire program and preserves the actual 8- or 24-bit number.
+    // Include gaps on both sides of assigned ranges and private test-only numbers.
+    for word in [
+        0x60ab_cd05,
+        0x6000_000f,
+        0x6200_0065,
+        0x6200_00ff + 1,
+        0x6201_0003,
+        0x6201_0163,
+        0x6201_022b,
+        0x62fe_0001,
+        0x62fe_000a,
+        0x62ff_ffff,
+        0x6000_0050,
+        0x6201_0031,
+    ] {
+        c.run(&[word, HALT], 19, out, 0, 0, 64, 0)?;
+        c.run(&[HALT, word], 19, out, 100, 0, 64, 0)?;
+    }
     // A standalone VM starts with zero-valued block sysvars. Preserve a
     // nonzero input in r10 so charging and failure can be distinguished.
     for call in [0x6000_00a8, 0x6200_00a8, 0x6201_0021, 0x6201_0022] {
@@ -261,6 +316,36 @@ fn main() -> io::Result<()> {
             }
         }
     }
+    let before_typed = c.total;
+    for &kind in ivm::PointerType::all() {
+        let fixture = u64::from(kind as u16) << 8;
+        for op in [0x60, 0x62] {
+            for number in [0x77, 0xe0] {
+                let call = w(op, 0, 0, number);
+                let funded = if number == 0x77 { 27 } else { 66 };
+                for (ptr, flags, gas) in [
+                    (Memory::INPUT_START + 3, 0, funded + 1),
+                    (Memory::INPUT_START + 3, 0, funded - 1),
+                    (Memory::INPUT_START + 3, 1, funded),
+                    (Memory::INPUT_START + 3, 1, funded - 1),
+                    (Memory::INPUT_START + Memory::INPUT_SIZE - 7, 0, 100),
+                    (Memory::HEAP_START, 0, 100),
+                ] {
+                    c.run(&[call, HALT], ptr, fixture | flags, gas, 64, 64, 0)?;
+                }
+                c.run(
+                    &[w(op, 0, 0, 0xf0), call, HALT],
+                    45,
+                    fixture,
+                    100,
+                    64,
+                    64,
+                    0,
+                )?;
+            }
+        }
+    }
+    eprintln!("{} per-kind pointer syscall runs", c.total - before_typed);
     for forbidden in [0x60000050, 0x62000036, 0x62010031, 0x600000f2, 0x62ff_ffff] {
         // Both reachable and unreachable forbidden calls are rejected during artifact
         // preparation, before any earlier store or host publication can be installed.
