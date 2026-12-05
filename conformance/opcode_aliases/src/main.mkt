@@ -1,0 +1,77 @@
+use baseline_run::Stop;
+fn main() -> u8
+    uses io
+{
+    let mut row: usize = 0;
+    while row < 2000
+        decreases 2000 - row
+    {
+        let mut code = [0u8, 0, 0, 0, 0, 0, 0, 0x49];
+        let mut i: usize = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            code[i] = match read_byte() {
+                Some(v) => v,
+                None => {
+                    if i == 0 {
+                        return 0;
+                    }
+                    return 2;
+                }
+            };
+            i += 1;
+        }
+        let mut space = baseline_memory::windowed_layout(100, 0, false);
+        let mut vm = baseline_run::start_with_memory(4, &space);
+        vm.registers[10] = 0xabc;
+        let before = vm.registers;
+        let mut backing = [0u8; 0];
+        let mut output = [0u8; 0];
+        let mut host = baseline_host::start(0);
+        let stop = baseline_run::run_with_host(
+            &code,
+            8,
+            &mut vm,
+            &mut space,
+            &mut backing,
+            &mut host,
+            &mut output,
+            0,
+            8,
+        );
+        let status = if stop == Stop::OutOfGas {
+            1u64
+        } else if stop == Stop::UnknownSyscall {
+            2u64
+        } else if stop == Stop::GenericSyscallNotAllowed {
+            3u64
+        } else {
+            return 3;
+        };
+        i = 0;
+        while i < 256
+            decreases 256 - i
+        {
+            if vm.registers[i] != before[i] {
+                return 4;
+            }
+            i += 1;
+        }
+        if host.staged.number != 0 {
+            return 5;
+        }
+        print_uint(status);
+        print_str(" ");
+        print_uint(vm.fault_syscall as u64);
+        print_str(" ");
+        print_uint(vm.gas);
+        print_str(" ");
+        print_uint(vm.pc);
+        print_str(" ");
+        print_uint(vm.cycles);
+        print_str("\n");
+        row += 1;
+    }
+    6
+}

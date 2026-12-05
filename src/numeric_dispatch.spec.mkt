@@ -1,0 +1,23 @@
+use baseline_host::State;
+use baseline_host::StagedGas;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+use int_operand::SignedInt;
+use int_operand::IntFrameStatus;
+use pointer_abi::Kind;
+
+/// Families with pointer-returning arithmetic and scaled-value comparisons.
+pub fn handles(number: u32) -> bool;
+/// Execute on r10 through r15 after pricing the instruction.
+pub fn call(
+    number: u32,
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

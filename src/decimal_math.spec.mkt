@@ -1,0 +1,35 @@
+use numeric_wide::Wide;
+use baseline_host::StagedGas;
+
+/// A signed mantissa and its base-ten scale. Inputs arrive canonical with scale 0..28.
+/// Intermediates may exceed signed512 until normalization and finalization.
+#[derive(Copy)]
+pub struct Decimal {
+    pub mantissa: Wide,
+    pub scale: u32,
+}
+
+/// Compare exact values at the larger scale. Rust charges for conservative aligned widths
+/// before comparing. The six results are encoded as a public word and preserve r11.
+pub fn compare(
+    number: u32,
+    left: &Decimal,
+    right: &Decimal,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> u64;
+
+/// Compute the exact mathematical result. A rejected debit records exhausted_phase; an
+/// arithmetic rejection records numeric_fault. The caller owns status recovery/publication.
+/// Input validation probes, scale alignment, arithmetic, normalization and finalization
+/// are separate debits even when consecutive steps use the same phase.
+pub fn evaluate(
+    number: u32,
+    left: &Decimal,
+    right: &Decimal,
+    divisor: &Decimal,
+    scale: u32,
+    rounding: u64,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Decimal;

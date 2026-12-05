@@ -1,0 +1,109 @@
+pub fn handles(number: u32) -> bool {
+    int_arithmetic::handles(number) || decimal_host::handles(number)
+}
+
+pub fn call(
+    number: u32,
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if decimal_host::handles(number) {
+        return decimal_host::call(
+            number,
+            args,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+    }
+    if !int_arithmetic::handles(number) {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut meter = baseline_host::new_meter(number);
+    let entry = baseline_host::debit_numeric(&mut meter, budget, 0, 384);
+    if !entry {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let mut left = int_operand::zero_int();
+    let mut right = int_operand::zero_int();
+    let mut scale: u32 = 0;
+    let first = baseline_host::read_numeric_value(
+        args[0],
+        17,
+        budget,
+        &mut meter,
+        &host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut left,
+        &mut scale,
+    );
+    if !first {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let unary = int_arithmetic::unary(number);
+    if !unary {
+        let second = baseline_host::read_numeric_value(
+            args[1],
+            17,
+            budget,
+            &mut meter,
+            &host,
+            &space,
+            &backing,
+            &image,
+            &view,
+            &mut right,
+            &mut scale,
+        );
+        if !second {
+            return baseline_host::operand_failure(&mut host, meter);
+        }
+    }
+    if !int_arithmetic::wrapping(number) {
+        if (unary && args[1] != 0) || args[2] != 0 || args[3] != 0 {
+            meter.numeric_fault = 12;
+        } else if args[4] > 1 {
+            meter.numeric_fault = 11;
+        }
+        if meter.numeric_fault != 0 {
+            host.staged = meter;
+            return baseline_host::pointer_failure(
+                &mut host,
+                Failure::NumericFault,
+                baseline_host::numeric_charge(&meter),
+            );
+        }
+    }
+    let available = budget - baseline_host::numeric_charge(&meter);
+    let evaluated = int_arithmetic::evaluate(number, &left, &right, available);
+    meter.arithmetic += evaluated.charge;
+    if evaluated.exhausted {
+        meter.exhausted_phase = 6;
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    if evaluated.fault != 0 {
+        meter.numeric_fault = evaluated.fault;
+        host.staged = meter;
+        if args[4] == 1 {
+            host.fault = Failure::Clear;
+            return baseline_host::effect(baseline_host::numeric_charge(&meter), true, 0);
+        }
+        return baseline_host::pointer_failure(
+            &mut host,
+            Failure::NumericFault,
+            baseline_host::numeric_charge(&meter),
+        );
+    }
+    numeric_host::publish(17, &evaluated.value, 0, budget, meter, &mut host, &space, &mut backing)
+}

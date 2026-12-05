@@ -1,0 +1,275 @@
+use baseline_host::Failure;
+use baseline_host::StagedGas;
+use decimal_math::Decimal;
+
+const QTY: u16 = 16;
+const INT: u16 = 17;
+const DEC: u16 = 18;
+
+pub fn handles(number: u32) -> bool {
+    (number >= 0x010120 && number <= 0x010130) || (number >= 0x010140 && number <= 0x010150)
+}
+
+pub fn comparison(number: u32) -> bool {
+    (number >= 0x010127 && number <= 0x01012c) || (number >= 0x01014a && number <= 0x01014f)
+}
+
+fn unary(number: u32) -> bool {
+    number == 0x010120
+        || number == 0x010121
+        || (number >= 0x01012d && number <= 0x01012f)
+        || (number >= 0x010140 && number <= 0x010142)
+}
+
+fn failure_mode_checked(number: u32) -> bool {
+    number != 0x010120
+        && number != 0x010142
+        && number != 0x01012e
+        && number != 0x01012f
+        && number != 0x010130
+        && number != 0x010150
+        && !comparison(number)
+}
+
+fn result_type(number: u32) -> u16 {
+    if number >= 0x01012d && number <= 0x01012f {
+        return INT;
+    }
+    if number < 0x010140 || number == 0x010142 || number == 0x010148 || number == 0x010149 {
+        return DEC;
+    }
+    QTY
+}
+
+fn operand_kind(number: u32, first: bool) -> u16 {
+    if first {
+        if number == 0x010120 || number == 0x010140 {
+            return INT;
+        }
+        if number < 0x010140 || number == 0x010141 {
+            return DEC;
+        }
+    } else if number < 0x010140
+        || (number >= 0x010145 && number <= 0x010147)
+        || number == 0x010150 {
+        return DEC;
+    }
+    QTY
+}
+
+fn numeric_fault(host: &mut State, meter: StagedGas, status: bool) -> Effect {
+    host.staged = meter;
+    let cost = baseline_host::numeric_charge(&meter);
+    if status {
+        host.fault = Failure::Clear;
+        return baseline_host::effect(cost, true, 0);
+    }
+    baseline_host::pointer_failure(&mut host, Failure::NumericFault, cost)
+}
+
+fn operand(
+    pointer: u64,
+    kind: u16,
+    budget: u64,
+    meter: &mut StagedGas,
+    host: &State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+    value: &mut Decimal,
+) -> bool {
+    let mut raw = int_operand::zero_int();
+    let mut scale: u32 = 0;
+    let decoded = baseline_host::read_numeric_value(
+        pointer,
+        kind,
+        budget,
+        &mut meter,
+        &host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut raw,
+        &mut scale,
+    );
+    if decoded {
+        value.mantissa = numeric_wide::from_int(&raw);
+        value.scale = scale;
+    }
+    decoded
+}
+
+pub fn call(
+    number: u32,
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !handles(number) {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut meter = baseline_host::new_meter(number);
+    let entry = baseline_host::debit_numeric(&mut meter, budget, 0, 384);
+    if !entry {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let fused = number == 0x010130 || number == 0x010150;
+    if fused && args[5] != 0 {
+        meter.numeric_fault = 12;
+        return numeric_fault(&mut host, meter, false);
+    }
+    let mut left = Decimal { mantissa: numeric_wide::word(0), scale: 0 };
+    let mut right = left;
+    let mut divisor = left;
+    let read_left = operand(
+        args[0],
+        operand_kind(number, true),
+        budget,
+        &mut meter,
+        &host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut left,
+    );
+    if !read_left {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    if !unary(number) {
+        let read_right = operand(
+            args[1],
+            operand_kind(number, false),
+            budget,
+            &mut meter,
+            &host,
+            &space,
+            &backing,
+            &image,
+            &view,
+            &mut right,
+        );
+        if !read_right {
+            return baseline_host::operand_failure(&mut host, meter);
+        }
+    }
+    if comparison(number) {
+        let answer = decimal_math::compare(number, &left, &right, budget, &mut meter);
+        if meter.exhausted_phase != 255 {
+            return baseline_host::operand_failure(&mut host, meter);
+        }
+        host.fault = Failure::Clear;
+        host.staged = meter;
+        return baseline_host::effect(baseline_host::numeric_charge(&meter), true, answer);
+    }
+    let rounded_division = number == 0x010126 || number == 0x010147 || number == 0x010149;
+    let rounding = if fused { args[4] } else { args[3] };
+    let mut scale: u32 = 0;
+    let mut invalid_scale = false;
+    if fused {
+        let read_third = operand(
+            args[2],
+            DEC,
+            budget,
+            &mut meter,
+            &host,
+            &space,
+            &backing,
+            &image,
+            &view,
+            &mut divisor,
+        );
+        if !read_third {
+            return baseline_host::operand_failure(&mut host, meter);
+        }
+    }
+    if rounded_division || fused {
+        let scale_pointer = if fused { args[3] } else { args[2] };
+        let mut scale_int = int_operand::zero_int();
+        let mut unused: u32 = 0;
+        let read_scale = baseline_host::read_numeric_value(
+            scale_pointer,
+            INT,
+            budget,
+            &mut meter,
+            &host,
+            &space,
+            &backing,
+            &image,
+            &view,
+            &mut scale_int,
+            &mut unused,
+        );
+        if !read_scale {
+            return baseline_host::operand_failure(&mut host, meter);
+        }
+        let word = int_operand::to_word(&scale_int, false);
+        match word {
+            Some(v) => {
+                invalid_scale = v > 28;
+                scale = v as% u32;
+            }
+            None => {
+                invalid_scale = true;
+            }
+        }
+    }
+    if fused && invalid_scale {
+        meter.numeric_fault = 6;
+    } else if number == 0x01012f && (args[1] != 0 || args[2] != 0) {
+        meter.numeric_fault = 12;
+    } else if (fused || rounded_division || number == 0x01012f) && rounding > 6 {
+        meter.numeric_fault = 10;
+    } else if failure_mode_checked(number) {
+        if !rounded_division && ((unary(number) && args[1] != 0) || args[2] != 0 || args[3] != 0) {
+            meter.numeric_fault = 12;
+        } else if args[4] > 1 {
+            meter.numeric_fault = 11;
+        }
+    }
+    if meter.numeric_fault != 0 {
+        return numeric_fault(&mut host, meter, false);
+    }
+    let status = failure_mode_checked(number) && args[4] == 1;
+    if invalid_scale {
+        meter.numeric_fault = 6;
+        return numeric_fault(&mut host, meter, status);
+    }
+    let answer = decimal_math::evaluate(
+        number,
+        &left,
+        &right,
+        &divisor,
+        scale,
+        rounding,
+        budget,
+        &mut meter,
+    );
+    if meter.exhausted_phase != 255 {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let kind = result_type(number);
+    if meter.numeric_fault == 0 && kind == QTY && answer.mantissa.negative {
+        meter.numeric_fault = if number == 0x010144 { 9u8 } else { 8u8 };
+    }
+    if meter.numeric_fault != 0 {
+        return numeric_fault(&mut host, meter, status);
+    }
+    let encoded = numeric_wide::to_int(&answer.mantissa);
+    numeric_host::publish(
+        kind,
+        &encoded,
+        answer.scale,
+        budget,
+        meter,
+        &mut host,
+        &space,
+        &mut backing,
+    )
+}

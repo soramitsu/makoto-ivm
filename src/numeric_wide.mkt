@@ -1,0 +1,468 @@
+pub fn word(x: u64) -> Wide {
+    let mut out = Wide { words: [0u64; 20], used: 1, negative: false };
+    out.words[0] = x;
+    out
+}
+
+fn copy_wide(x: &Wide) -> Wide {
+    Wide { words: x.words, used: x.used, negative: x.negative }
+}
+
+pub fn is_zero(x: &Wide) -> bool {
+    x.used == 1 && x.words[0] == 0
+}
+
+fn finish(x: &mut Wide) {
+    while x.used > 1 && x.words[x.used - 1] == 0
+        decreases x.used
+    {
+        x.used -= 1;
+    }
+    if x.used == 1 && x.words[0] == 0 {
+        x.negative = false;
+    }
+}
+
+pub fn from_int(x: &SignedInt) -> Wide {
+    let mut out = word(0);
+    out.used = x.limbs as usize;
+    out.negative = x.negative;
+    let mut i: usize = 0;
+    while i < out.used
+        decreases out.used - i
+    {
+        let p = i * 8;
+        out.words[i] = (x.magnitude[p] as u64)
+            | ((x.magnitude[p + 1] as u64) << 8)
+            | ((x.magnitude[p + 2] as u64) << 16)
+            | ((x.magnitude[p + 3] as u64) << 24)
+            | ((x.magnitude[p + 4] as u64) << 32)
+            | ((x.magnitude[p + 5] as u64) << 40)
+            | ((x.magnitude[p + 6] as u64) << 48)
+            | ((x.magnitude[p + 7] as u64) << 56);
+        i += 1;
+    }
+    out
+}
+
+pub fn to_int(x: &Wide) -> SignedInt {
+    let mut out = int_operand::zero_int();
+    out.negative = x.negative;
+    out.limbs = x.used as u64;
+    let mut i: usize = 0;
+    while i < x.used
+        decreases x.used - i
+    {
+        let w = x.words[i];
+        let p = i * 8;
+        out.magnitude[p] = w as% u8;
+        out.magnitude[p + 1] = (w >> 8) as% u8;
+        out.magnitude[p + 2] = (w >> 16) as% u8;
+        out.magnitude[p + 3] = (w >> 24) as% u8;
+        out.magnitude[p + 4] = (w >> 32) as% u8;
+        out.magnitude[p + 5] = (w >> 40) as% u8;
+        out.magnitude[p + 6] = (w >> 48) as% u8;
+        out.magnitude[p + 7] = (w >> 56) as% u8;
+        i += 1;
+    }
+    out
+}
+
+pub fn fits_int(x: &Wide) -> bool {
+    if x.used != 8 {
+        return x.used < 8;
+    }
+    let top = x.words[7];
+    if top < 0x8000000000000000 {
+        return true;
+    }
+    if !x.negative || top != 0x8000000000000000 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 7
+        decreases 7 - i
+    {
+        if x.words[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn width(w: u64) -> usize {
+    let mut v = w;
+    let mut n: usize = 0;
+    if v >> 32 != 0 {
+        v = v >> 32;
+        n += 32;
+    }
+    if v >> 16 != 0 {
+        v = v >> 16;
+        n += 16;
+    }
+    if v >> 8 != 0 {
+        v = v >> 8;
+        n += 8;
+    }
+    if v >> 4 != 0 {
+        v = v >> 4;
+        n += 4;
+    }
+    if v >> 2 != 0 {
+        v = v >> 2;
+        n += 2;
+    }
+    if v >> 1 != 0 {
+        v = v >> 1;
+        n += 1;
+    }
+    n + v as usize
+}
+
+pub fn bits(x: &Wide) -> usize {
+    64 * (x.used - 1) + width(x.words[x.used - 1])
+}
+
+fn magnitude_order(a: &Wide, b: &Wide) -> i8 {
+    if a.used != b.used {
+        return if a.used < b.used { -1i8 } else { 1i8 };
+    }
+    let mut i = a.used;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if a.words[i] != b.words[i] {
+            return if a.words[i] < b.words[i] { -1i8 } else { 1i8 };
+        }
+    }
+    0i8
+}
+
+pub fn order(a: &Wide, b: &Wide) -> i8 {
+    if a.negative != b.negative {
+        return if a.negative { -1i8 } else { 1i8 };
+    }
+    let cmp = magnitude_order(&a, &b);
+    if a.negative { -cmp } else { cmp }
+}
+
+pub fn negative(x: &Wide) -> Wide {
+    let mut out = copy_wide(&x);
+    out.negative = !x.negative && !is_zero(&x);
+    out
+}
+
+fn add_magnitudes(a: &Wide, b: &Wide) -> Wide {
+    let mut out = word(0);
+    out.negative = a.negative;
+    out.used = if a.used < b.used { b.used } else { a.used };
+    let mut carry = 0u64;
+    let mut i: usize = 0;
+    while i < out.used
+        decreases out.used - i
+    {
+        let s = a.words[i] +% b.words[i];
+        let v = s +% carry;
+        carry = if s < a.words[i] || v < s { 1u64 } else { 0u64 };
+        out.words[i] = v;
+        i += 1;
+    }
+    if carry != 0 {
+        out.words[i] = carry;
+        out.used += 1;
+    }
+    out
+}
+
+fn subtract_magnitudes(a: &Wide, b: &Wide) -> Wide {
+    let mut out = word(0);
+    out.negative = a.negative;
+    out.used = a.used;
+    let mut borrow = 0u64;
+    let mut i: usize = 0;
+    while i < a.used
+        decreases a.used - i
+    {
+        let d = a.words[i] -% b.words[i];
+        out.words[i] = d -% borrow;
+        borrow = if a.words[i] < b.words[i] || d < borrow { 1u64 } else { 0u64 };
+        i += 1;
+    }
+    finish(&mut out);
+    out
+}
+
+pub fn plus(a: &Wide, b: &Wide) -> Wide {
+    if a.negative == b.negative {
+        return add_magnitudes(&a, &b);
+    }
+    if magnitude_order(&a, &b) < 0 {
+        subtract_magnitudes(&b, &a)
+    } else {
+        subtract_magnitudes(&a, &b)
+    }
+}
+
+// Portable high half of the exact u64 product. The performance compiler
+// recognizes this expression and lowers it to a native multiply-high instruction.
+fn mul_high(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xffffffffu64;
+    let a1 = a >> 32;
+    let b0 = b & 0xffffffffu64;
+    let b1 = b >> 32;
+    let lo = a0 *% b0;
+    let t = a1 *% b0 +% (lo >> 32);
+    let u = a0 *% b1 +% (t & 0xffffffffu64);
+    a1 *% b1 +% (t >> 32) +% (u >> 32)
+}
+
+pub fn product(a: &Wide, b: &Wide) -> Wide {
+    let mut out = word(0);
+    if is_zero(&a) || is_zero(&b) {
+        return out;
+    }
+    out.negative = a.negative != b.negative;
+    let mut i: usize = 0;
+    while i < a.used
+        decreases a.used - i
+    {
+        let mut carry = 0u64;
+        let mut j: usize = 0;
+        while j < b.used
+            decreases b.used - j
+        {
+            let p = a.words[i] *% b.words[j];
+            let s = p +% out.words[i + j];
+            let t = s +% carry;
+            carry = mul_high(a.words[i], b.words[j])
+                +% (if s < p { 1u64 } else { 0u64 })
+                +% (if t < s { 1u64 } else { 0u64 });
+            out.words[i + j] = t;
+            j += 1;
+        }
+        if carry != 0 {
+            out.words[i + j] = carry;
+        }
+        i += 1;
+    }
+    let n = a.used + b.used;
+    out.used = if n > 20 { 20usize } else { n };
+    finish(&mut out);
+    out
+}
+
+pub fn wrap(x: &Wide) -> Wide {
+    if fits_int(&x) {
+        return copy_wide(&x);
+    }
+    let mut out = word(0);
+    out.used = 8;
+    out.negative = x.negative;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out.words[i] = x.words[i];
+        i += 1;
+    }
+    finish(&mut out);
+    if !fits_int(&out) {
+        let mut carry = 1u64;
+        i = 0;
+        while i < 8
+            decreases 8 - i
+        {
+            let w = (!out.words[i]) +% carry;
+            carry = if w == 0 && carry != 0 { 1u64 } else { 0u64 };
+            out.words[i] = w;
+            i += 1;
+        }
+        out.negative = !out.negative;
+        finish(&mut out);
+    }
+    out
+}
+
+fn set_remainder(rem: &mut Wide, x: &Wide, sign: bool) {
+    rem.words = x.words;
+    rem.used = x.used;
+    rem.negative = sign && !is_zero(&x);
+}
+
+// Divide a two-word unsigned numerator by a normalized u64. Estimate each
+// half-word quotient from the top half of the divisor, then correct by at
+// most two units. hi < d and d >= 2^63 guarantee a single-word quotient.
+fn half_quotient(above: u64, digit: u64, d: u64) -> u64 {
+    let radix = 0x100000000u64;
+    let top = d >> 32;
+    let low = d & 0xffffffffu64;
+    let mut q = above / top;
+    let mut r = above % top;
+    let mut limit: usize = 2;
+    while limit > 0 && (q >= radix || q *% low > (r << 32) +% digit)
+        decreases limit
+    {
+        q -= 1;
+        r += top;
+        if r >= radix {
+            return q;
+        }
+        limit -= 1;
+    }
+    q
+}
+
+fn double_div(hi: u64, lo: u64, d: u64) -> u64 {
+    let upper = lo >> 32;
+    let lower = lo & 0xffffffffu64;
+    let q1 = half_quotient(hi, upper, d);
+    let remainder = (hi <<% 32) +% upper -% q1 *% d;
+    let q0 = half_quotient(remainder, lower, d);
+    (q1 << 32) | q0
+}
+
+pub fn divide(a: &Wide, b: &Wide, rem: &mut Wide) -> Wide {
+    let nonzero = !is_zero(&b);
+    assert nonzero;
+    let mut q = word(0);
+    if a.used == 1 && b.used == 1 {
+        let r = word(a.words[0] % b.words[0]);
+        set_remainder(&mut rem, &r, a.negative);
+        q.words[0] = a.words[0] / b.words[0];
+        q.negative = q.words[0] != 0 && a.negative != b.negative;
+        return q;
+    }
+    if magnitude_order(&a, &b) < 0 {
+        set_remainder(&mut rem, &a, a.negative);
+        return q;
+    }
+    // Base 2^64 long division. Normalization ensures an estimate formed
+    // from two numerator words and one divisor word needs at most two
+    // decrements, followed by at most one add-back after the subtraction.
+    let n = b.used;
+    let shift = (64 - width(b.words[n - 1])) as u32;
+    let mut v = [0u64; 20];
+    let mut u = [0u64; 21];
+    let mut carry = 0u64;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let w = b.words[i];
+        v[i] = (w <<% shift) | carry;
+        carry = if shift == 0 { 0u64 } else { w >> (64 - shift) };
+        i += 1;
+    }
+    carry = 0;
+    i = 0;
+    while i < a.used
+        decreases a.used - i
+    {
+        let w = a.words[i];
+        u[i] = (w <<% shift) | carry;
+        carry = if shift == 0 { 0u64 } else { w >> (64 - shift) };
+        i += 1;
+    }
+    u[a.used] = carry;
+    let d = v[n - 1];
+    let mut j = a.used - n + 1;
+    q.used = j;
+    q.negative = a.negative != b.negative;
+    while j > 0
+        decreases j
+    {
+        j -= 1;
+        let hi = u[j + n];
+        let lo = u[j + n - 1];
+        let mut trial = if hi == d { u64::MAX } else { double_div(hi, lo, d) };
+        let mut residual = lo -% trial *% d;
+        let mut wrapped = hi == d && residual < lo;
+        if n > 1 {
+            let mut adjustments: usize = 2;
+            while adjustments > 0 && !wrapped
+                decreases adjustments
+            {
+                let h = mul_high(trial, v[n - 2]);
+                let l = trial *% v[n - 2];
+                if h > residual || (h == residual && l > u[j + n - 2]) {
+                    trial -= 1;
+                    residual = residual +% d;
+                    wrapped = residual < d;
+                    adjustments -= 1;
+                } else {
+                    adjustments = 0;
+                }
+            }
+        }
+        let mut debt = 0u64;
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            let low = trial *% v[i];
+            let sub = low +% debt;
+            let high = mul_high(trial, v[i]);
+            debt = high
+                +% (if sub < low { 1u64 } else { 0u64 })
+                +% (if u[j + i] < sub { 1u64 } else { 0u64 });
+            u[j + i] = u[j + i] -% sub;
+            i += 1;
+        }
+        let add_back = u[j + n] < debt;
+        u[j + n] = u[j + n] -% debt;
+        if add_back {
+            trial -= 1;
+            carry = 0;
+            i = 0;
+            while i < n
+                decreases n - i
+            {
+                let s = u[j + i] +% v[i];
+                let t = s +% carry;
+                carry = if s < v[i] || t < s { 1u64 } else { 0u64 };
+                u[j + i] = t;
+                i += 1;
+            }
+            u[j + n] = u[j + n] +% carry;
+        }
+        q.words[j] = trial;
+    }
+    let mut r = word(0);
+    r.used = n;
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        r.words[i] = (u[i] >> shift) | (if shift == 0 { 0u64 } else { u[i + 1] <<% (64 - shift) });
+        i += 1;
+    }
+    finish(&mut r);
+    finish(&mut q);
+    set_remainder(&mut rem, &r, a.negative);
+    q
+}
+
+#[test]
+fn signed_product_survives_long_division_at_word_boundaries() {
+    let mut a = word(u64::MAX);
+    a.used = 8;
+    a.words[7] = 0x8000000000000000;
+    a.negative = true;
+    let mut b = word(0xfedcba9876543210);
+    b.used = 6;
+    b.words[5] = 0x8000000000000001;
+    let p = product(&a, &b);
+    let one = word(1);
+    let v = plus(&p, &one);
+    let mut rem = word(0);
+    let quotient = divide(&v, &b, &mut rem);
+    let next = plus(&a, &one);
+    let minus_b = negative(&b);
+    let tail = plus(&minus_b, &one);
+    let q_order = order(&quotient, &next);
+    let r_order = order(&rem, &tail);
+    assert q_order == 0 && r_order == 0;
+}

@@ -1,0 +1,29 @@
+use int_operand::SignedInt;
+
+/// Signed magnitude for exact intermediate arithmetic. Twenty radix-2^64 limbs
+/// hold a 512-by-512 product aligned by any supported decimal power (up to 10^56).
+/// The high used word is nonzero except for zero, which has one word and positive sign.
+#[derive(Copy)]
+pub struct Wide {
+    pub words: [u64; 20],
+    pub used: usize,
+    pub negative: bool,
+}
+
+pub fn word(x: u64) -> Wide;
+pub fn from_int(x: &SignedInt) -> Wide;
+/// Encode a value previously checked by fits_int.
+pub fn to_int(x: &Wide) -> SignedInt;
+pub fn fits_int(x: &Wide) -> bool;
+pub fn bits(x: &Wide) -> usize;
+pub fn is_zero(x: &Wide) -> bool;
+pub fn order(a: &Wide, b: &Wide) -> i8;
+pub fn negative(x: &Wide) -> Wide;
+/// The exact sum and product must fit the 20-word magnitude.
+pub fn plus(a: &Wide, b: &Wide) -> Wide;
+pub fn product(a: &Wide, b: &Wide) -> Wide;
+/// Truncating signed division. The divisor must be nonzero. The remainder has
+/// the dividend's sign unless zero, and its magnitude is smaller than the divisor.
+pub fn divide(a: &Wide, b: &Wide, rem: &mut Wide) -> Wide;
+/// Interpret the low 512 bits in signed two's complement.
+pub fn wrap(x: &Wide) -> Wide;

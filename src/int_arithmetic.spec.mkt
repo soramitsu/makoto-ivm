@@ -1,0 +1,24 @@
+use int_operand::SignedInt;
+use numeric_wide::Wide;
+
+/// Only completed arithmetic debits are reported. An unfunded debit stops
+/// immediately, before any later arithmetic-domain fault or publication.
+pub struct Evaluation {
+    pub value: SignedInt,
+    pub charge: u64,
+    pub exhausted: bool,
+    pub fault: u8,
+}
+
+pub fn handles(number: u32) -> bool;
+pub fn unary(number: u32) -> bool;
+pub fn wrapping(number: u32) -> bool;
+/// Evaluate two already validated operands. Unary calls ignore right.
+/// Checked division and remainder reject zero before arithmetic and both
+/// validate the signed quotient. Wrapping calls charge for the exact
+/// intermediate first, then for conversion to 512 signed bits. The helper
+/// calls (square root through mean) charge separately for each mathematical
+/// step, including input and output domain scans. Mean truncates toward zero.
+/// MIN/-1, abs(MIN) and a positive gcd of 2^511 have fault 1; division by
+/// zero has fault 3; a negative square root has fault 13.
+pub fn evaluate(number: u32, left: &SignedInt, right: &SignedInt, budget: u64) -> Evaluation;

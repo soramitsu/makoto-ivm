@@ -9,9 +9,9 @@ pub enum IntFrameStatus {
 /// A decoded signed 512-bit integer. Zero occupies one logical metering limb.
 #[derive(Copy)]
 pub struct SignedInt {
-    magnitude: [u8; 64],
-    negative: bool,
-    limbs: u64,
+    pub magnitude: [u8; 64],
+    pub negative: bool,
+    pub limbs: u64,
 }
 
 pub fn zero_int() -> SignedInt;
@@ -25,3 +25,20 @@ pub fn int_body(frame_bytes: &[u8], length: usize, value: &mut SignedInt) -> Int
 pub fn int_order(left: &SignedInt, right: &SignedInt) -> i8;
 /// Project to a complete signed or unsigned 64-bit word, returning None for an inexact result.
 pub fn to_word(value: &SignedInt, signed: bool) -> Option<u64>;
+
+/// Fixed Norito schema for each exact numeric pointer kind.
+pub fn schema(kind: u16) -> [u8; 16];
+pub fn structure(kind: u16, frame_bytes: &[u8], length: usize) -> IntFrameStatus;
+pub fn seal(kind: u16, bytes: &mut [u8], length: usize) -> Option<usize>;
+
+/// Byte length of the fixed-layout canonical frame of a validated Int, Decimal or Quantity.
+pub fn frame_size(kind: u16, value: &SignedInt) -> usize;
+/// Write a canonical numeric value after the caller has obtained its exact frame size.
+/// The caller can reserve the serialization gas between sizing and emission.
+pub fn encode_frame(
+    kind: u16,
+    value: &SignedInt,
+    scale: u32,
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize>;

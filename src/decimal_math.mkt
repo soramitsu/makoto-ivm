@@ -1,0 +1,618 @@
+fn min_word(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max_word(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn width(value: &Wide) -> u64 {
+    value.used as u64
+}
+
+// All supported exponents fit three limbs. Powers through 10^19 fit one limb,
+// 10^20 through 10^38 fit two. The table supplies exact bit widths at rounding boundaries.
+fn power_bits(exponent: u32) -> u64 {
+    let widths = [
+        1u8,
+        4,
+        7,
+        10,
+        14,
+        17,
+        20,
+        24,
+        27,
+        30,
+        34,
+        37,
+        40,
+        44,
+        47,
+        50,
+        54,
+        57,
+        60,
+        64,
+        67,
+        70,
+        74,
+        77,
+        80,
+        84,
+        87,
+        90,
+        94,
+        97,
+        100,
+        103,
+        107,
+        110,
+        113,
+        117,
+        120,
+        123,
+        127,
+        130,
+        133,
+        137,
+        140,
+        143,
+        147,
+        150,
+        153,
+        157,
+        160,
+        163,
+        167,
+        170,
+        173,
+        177,
+        180,
+        183,
+        187,
+    ];
+    widths[exponent as usize] as u64
+}
+
+fn scaling_work(value: &Wide, exponent: u32) -> u64 {
+    if exponent == 0 || numeric_wide::is_zero(&value) {
+        return width(&value);
+    }
+    let n = exponent as u64;
+    let second = if n > 20 { n - 20 } else { 0u64 };
+    let third = if n > 39 { n - 39 } else { 0u64 };
+    n + second + third + width(&value) * ((power_bits(exponent) + 63) / 64)
+}
+
+// Select the power in at most three one-word chunks; no heap and no decimal-digit loop.
+fn scaled(value: &Wide, exponent: u32) -> Wide {
+    let powers = [
+        1u64,
+        10,
+        100,
+        1000,
+        10000,
+        100000,
+        1000000,
+        10000000,
+        100000000,
+        1000000000,
+        10000000000,
+        100000000000,
+        1000000000000,
+        10000000000000,
+        100000000000000,
+        1000000000000000,
+        10000000000000000,
+        100000000000000000,
+        1000000000000000000,
+        10000000000000000000,
+    ];
+    let mut answer = value;
+    if numeric_wide::is_zero(&value) {
+        return answer;
+    }
+    let mut remain = exponent;
+    while remain > 0
+        decreases remain
+    {
+        let part = if remain > 19 { 19u32 } else { remain };
+        let chunk = numeric_wide::word(powers[part as usize]);
+        answer = numeric_wide::product(&answer, &chunk);
+        remain -= part;
+    }
+    answer
+}
+
+fn aligned_width(value: &Wide, exponent: u32) -> u64 {
+    if exponent == 0 || numeric_wide::is_zero(&value) {
+        return width(&value);
+    }
+    (numeric_wide::bits(&value) as u64 + power_bits(exponent) + 63) / 64
+}
+
+fn charge(meter: &mut StagedGas, budget: u64, phase: u8, work: u64) -> bool {
+    baseline_host::debit_numeric(&mut meter, budget, phase, 4 * work)
+}
+
+pub fn compare(
+    number: u32,
+    left: &Decimal,
+    right: &Decimal,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> u64 {
+    let target = if left.scale > right.scale { left.scale } else { right.scale };
+    let l = target - left.scale;
+    let r = target - right.scale;
+    let work = scaling_work(&left.mantissa, l)
+        + scaling_work(&right.mantissa, r)
+        + max_word(aligned_width(&left.mantissa, l), aligned_width(&right.mantissa, r));
+    let funded = charge(&mut meter, budget, 6, work);
+    if !funded {
+        return 0;
+    }
+    let index = if number >= 0x01014a { number - 0x01014a } else { number - 0x010127 };
+    // Canonical nonzero scales have no trailing decimal zero. Distinct scales
+    // therefore identify distinct values, even when both mantissas are signed.
+    if left.scale != right.scale && index < 2 {
+        return index as u64;
+    }
+    let order = if left.scale == right.scale {
+        numeric_wide::order(&left.mantissa, &right.mantissa)
+    } else if l != 0 {
+        let aligned = scaled(&left.mantissa, l);
+        numeric_wide::order(&aligned, &right.mantissa)
+    } else {
+        let aligned = scaled(&right.mantissa, r);
+        numeric_wide::order(&left.mantissa, &aligned)
+    };
+    let yes = match index {
+        0 => order == 0,
+        1 => order != 0,
+        2 => order < 0,
+        3 => order <= 0,
+        4 => order > 0,
+        _ => order >= 0,
+    };
+    if yes { 1 } else { 0 }
+}
+
+fn quotient_work(a: u64, b: u64, round: bool) -> u64 {
+    let q = if b > a { 1u64 } else { a - b + 1 };
+    let base = 2 * a + b + 2 * q * b;
+    if !round {
+        return base;
+    }
+    let r = min_word(a, b);
+    base + 2 * r + b + max_word(r + 1, b) + q + 2
+}
+
+fn validate(value: &Decimal, budget: u64, meter: &mut StagedGas) -> bool {
+    if value.scale == 0 {
+        return true;
+    }
+    // The decoder established the divisibility answer. The arithmetic primitive still
+    // reports this second canonicality observation at its separate gas boundary.
+    charge(&mut meter, budget, 5, quotient_work(width(&value.mantissa), 1, false))
+}
+
+fn canonical(value: Wide, scale: u32, budget: u64, meter: &mut StagedGas) -> Decimal {
+    let mut answer = Decimal { mantissa: value, scale: scale };
+    if numeric_wide::is_zero(&value) {
+        answer.scale = 0;
+    }
+    let ten = numeric_wide::word(10);
+    let mut attempts = answer.scale;
+    while attempts > 0
+        decreases attempts
+    {
+        let probe = charge(&mut meter, budget, 7, quotient_work(width(&answer.mantissa), 1, false));
+        if !probe {
+            return answer;
+        }
+        let mut remainder = numeric_wide::word(0);
+        let quotient = numeric_wide::divide(&answer.mantissa, &ten, &mut remainder);
+        if numeric_wide::is_zero(&remainder) {
+            answer.mantissa = quotient;
+            answer.scale -= 1;
+            attempts -= 1;
+        } else {
+            attempts = 0;
+        }
+    }
+    if answer.scale > 28 {
+        meter.numeric_fault = 2;
+        return answer;
+    }
+    let final_scan = charge(&mut meter, budget, 6, width(&answer.mantissa));
+    if final_scan && !numeric_wide::fits_int(&answer.mantissa) {
+        meter.numeric_fault = 1;
+    }
+    answer
+}
+
+fn align(value: &Wide, places: u32, budget: u64, meter: &mut StagedGas) -> Wide {
+    let funded = charge(&mut meter, budget, 6, scaling_work(&value, places));
+    if !funded {
+        return numeric_wide::word(0);
+    }
+    scaled(&value, places)
+}
+
+fn combine(
+    number: u32,
+    left: &Decimal,
+    right: &Decimal,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Decimal {
+    let target = if left.scale >= right.scale { left.scale } else { right.scale };
+    let lhs = align(&left.mantissa, target - left.scale, budget, &mut meter);
+    if meter.exhausted_phase != 255 {
+        return left;
+    }
+    let rhs = align(&right.mantissa, target - right.scale, budget, &mut meter);
+    if meter.exhausted_phase != 255 {
+        return left;
+    }
+    let add = charge(&mut meter, budget, 6, max_word(width(&lhs), width(&rhs)));
+    if !add {
+        return left;
+    }
+    let other = if number == 0x010123 || number == 0x010144 {
+        numeric_wide::negative(&rhs)
+    } else {
+        rhs
+    };
+    let sum = numeric_wide::plus(&lhs, &other);
+    canonical(sum, target, budget, &mut meter)
+}
+
+fn divide_rounded(
+    lhs: &Wide,
+    rhs: &Wide,
+    mode: u64,
+    inexact_fails: bool,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Wide {
+    let funded = charge(&mut meter, budget, 6, quotient_work(width(&lhs), width(&rhs), true));
+    if !funded {
+        return numeric_wide::word(0);
+    }
+    let mut rem = numeric_wide::word(0);
+    let q = numeric_wide::divide(&lhs, &rhs, &mut rem);
+    if numeric_wide::is_zero(&rem) {
+        return q;
+    }
+    if inexact_fails {
+        meter.numeric_fault = 7;
+        return q;
+    }
+    let neg = lhs.negative != rhs.negative;
+    let up = if mode < 4 {
+        mode == 1 || (mode == 2 && neg) || (mode == 3 && !neg)
+    } else {
+        rem.negative = false;
+        let mut denominator = rhs;
+        denominator.negative = false;
+        let double = numeric_wide::plus(&rem, &rem);
+        let order = numeric_wide::order(&double, &denominator);
+        order > 0 || (order == 0 && (mode == 5 || (mode == 4 && (q.words[0] & 1) == 1)))
+    };
+    if !up {
+        return q;
+    }
+    let mut unit = numeric_wide::word(1);
+    unit.negative = neg;
+    numeric_wide::plus(&q, &unit)
+}
+
+fn to_integer(
+    number: u32,
+    input: &Decimal,
+    rounding: u64,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Decimal {
+    if input.scale == 0 {
+        return canonical(input.mantissa, 0, budget, &mut meter);
+    }
+    let one = numeric_wide::word(1);
+    let denominator = align(&one, input.scale, budget, &mut meter);
+    if meter.exhausted_phase != 255 {
+        return input;
+    }
+    let mode = if number == 0x01012f { rounding } else { 0u64 };
+    let quotient = divide_rounded(
+        &input.mantissa,
+        &denominator,
+        mode,
+        number == 0x01012d,
+        budget,
+        &mut meter,
+    );
+    if meter.exhausted_phase != 255 || meter.numeric_fault != 0 {
+        return input;
+    }
+    canonical(quotient, 0, budget, &mut meter)
+}
+
+fn division_pair(
+    left: &Decimal,
+    right: &Decimal,
+    scale: u32,
+    budget: u64,
+    meter: &mut StagedGas,
+    denominator: &mut Wide,
+) -> Wide {
+    let target = right.scale + scale;
+    let l = if target > left.scale { target - left.scale } else { 0u32 };
+    let r = if left.scale > target { left.scale - target } else { 0u32 };
+    let numerator = align(&left.mantissa, l, budget, &mut meter);
+    if meter.exhausted_phase != 255 {
+        return numerator;
+    }
+    let divisor = align(&right.mantissa, r, budget, &mut meter);
+    denominator.words = divisor.words;
+    denominator.used = divisor.used;
+    denominator.negative = divisor.negative;
+    numerator
+}
+
+fn div_class(
+    lhs: &Wide,
+    rhs: &Wide,
+    budget: u64,
+    meter: &mut StagedGas,
+    remainder: &mut Wide,
+) -> Wide {
+    let funded = charge(&mut meter, budget, 6, quotient_work(width(&lhs), width(&rhs), false));
+    if !funded {
+        return numeric_wide::word(0);
+    }
+    numeric_wide::divide(&lhs, &rhs, &mut remainder)
+}
+
+// Cancel the rational's GCD, then divide its denominator by 2 and 5. Each division,
+// including the first failed prime trial, has a consensus-visible fee. Any remaining
+// prime makes the decimal repeat; only then can the 28-place limit be checked.
+fn exact_scale(lhs: &Wide, rhs: &Wide, budget: u64, meter: &mut StagedGas) -> u32 {
+    let ready = charge(&mut meter, budget, 6, width(&lhs) + 2 * width(&rhs));
+    if !ready {
+        return 0;
+    }
+    let mut a = lhs;
+    a.negative = false;
+    let mut denominator = rhs;
+    denominator.negative = false;
+    let mut b = denominator;
+    // Each pair of Euclidean steps reduces the larger operand by at least one bit.
+    let mut bound: usize = 2562;
+    while !numeric_wide::is_zero(&b) && bound > 0
+        decreases bound
+    {
+        let mut rem = numeric_wide::word(0);
+        let q = div_class(&a, &b, budget, &mut meter, &mut rem);
+        if meter.exhausted_phase != 255 {
+            return 0;
+        }
+        a = b;
+        b = rem;
+        bound -= 1;
+    }
+    let one = numeric_wide::word(1);
+    if numeric_wide::order(&a, &one) != 0 {
+        let mut rem = numeric_wide::word(0);
+        denominator = div_class(&denominator, &a, budget, &mut meter, &mut rem);
+        if meter.exhausted_phase != 255 {
+            return 0;
+        }
+    }
+    let mut scale: u32 = 0;
+    let mut i: u32 = 0;
+    while i < 2
+        decreases 2 - i
+    {
+        let prime = numeric_wide::word(if i == 0 { 2u64 } else { 5u64 });
+        let mut count: u32 = 0;
+        let mut attempts = 1280u32;
+        while numeric_wide::order(&denominator, &one) > 0 && attempts > 0
+            decreases attempts
+        {
+            let mut rem = numeric_wide::word(0);
+            let quotient = div_class(&denominator, &prime, budget, &mut meter, &mut rem);
+            if meter.exhausted_phase != 255 {
+                return 0;
+            }
+            if numeric_wide::is_zero(&rem) {
+                denominator = quotient;
+                count += 1;
+                attempts -= 1;
+            } else {
+                attempts = 0;
+            }
+        }
+        if count > scale {
+            scale = count;
+        }
+        i += 1;
+    }
+    if numeric_wide::order(&denominator, &one) != 0 {
+        meter.numeric_fault = 4;
+    } else if scale > 28 {
+        meter.numeric_fault = 5;
+    }
+    scale
+}
+
+fn division(
+    left: &Decimal,
+    right: &Decimal,
+    scale: u32,
+    rounding: u64,
+    exact: bool,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Decimal {
+    let mut denominator = numeric_wide::word(0);
+    let mut output_scale = scale;
+    if exact {
+        let n = division_pair(&left, &right, 0, budget, &mut meter, &mut denominator);
+        if meter.exhausted_phase != 255 {
+            return left;
+        }
+        output_scale = exact_scale(&n, &denominator, budget, &mut meter);
+        if meter.numeric_fault != 0 || meter.exhausted_phase != 255 {
+            return left;
+        }
+    }
+    let n = division_pair(&left, &right, output_scale, budget, &mut meter, &mut denominator);
+    if meter.exhausted_phase != 255 {
+        return left;
+    }
+    let quotient = if exact {
+        let mut rem = numeric_wide::word(0);
+        div_class(&n, &denominator, budget, &mut meter, &mut rem)
+    } else {
+        divide_rounded(&n, &denominator, rounding, false, budget, &mut meter)
+    };
+    if meter.exhausted_phase != 255 {
+        return left;
+    }
+    canonical(quotient, output_scale, budget, &mut meter)
+}
+
+pub fn evaluate(
+    number: u32,
+    left: &Decimal,
+    right: &Decimal,
+    divisor: &Decimal,
+    scale: u32,
+    rounding: u64,
+    budget: u64,
+    meter: &mut StagedGas,
+) -> Decimal {
+    if number == 0x010120 || (number >= 0x010140 && number <= 0x010142) {
+        let funded = charge(&mut meter, budget, 6, width(&left.mantissa));
+        return left;
+    }
+    let first = validate(&left, budget, &mut meter);
+    if !first {
+        return left;
+    }
+    if number == 0x010121 {
+        let funded = charge(&mut meter, budget, 6, width(&left.mantissa));
+        if !funded {
+            return left;
+        }
+        let neg = numeric_wide::negative(&left.mantissa);
+        return canonical(neg, left.scale, budget, &mut meter);
+    }
+    if number >= 0x01012d && number <= 0x01012f {
+        return to_integer(number, &left, rounding, budget, &mut meter);
+    }
+    let second = validate(&right, budget, &mut meter);
+    if !second {
+        return left;
+    }
+    if number == 0x010122 || number == 0x010123 || number == 0x010143 || number == 0x010144 {
+        return combine(number, &left, &right, budget, &mut meter);
+    }
+    let fused = number == 0x010130 || number == 0x010150;
+    if fused {
+        let third = validate(&divisor, budget, &mut meter);
+        if !third {
+            return left;
+        }
+        if numeric_wide::is_zero(&divisor.mantissa) {
+            meter.numeric_fault = 3;
+            return left;
+        }
+    }
+    if number == 0x010124 || number == 0x010145 || fused {
+        let funded = charge(&mut meter, budget, 6, width(&left.mantissa) * width(&right.mantissa));
+        if !funded {
+            return left;
+        }
+        let product = numeric_wide::product(&left.mantissa, &right.mantissa);
+        let exponent = left.scale + right.scale;
+        if !fused {
+            return canonical(product, exponent, budget, &mut meter);
+        }
+        let value = Decimal { mantissa: product, scale: exponent };
+        return division(&value, &divisor, scale, rounding, false, budget, &mut meter);
+    }
+    if numeric_wide::is_zero(&right.mantissa) {
+        meter.numeric_fault = 3;
+        return left;
+    }
+    let exact = number == 0x010125 || number == 0x010146 || number == 0x010148;
+    division(&left, &right, scale, rounding, exact, budget, &mut meter)
+}
+
+#[test]
+fn normalization_has_separate_canonical_and_arithmetic_gas() {
+    let lhs = Decimal { mantissa: numeric_wide::word(125), scale: 2 };
+    let rhs = Decimal { mantissa: numeric_wide::word(75), scale: 2 };
+    let mut meter = baseline_host::new_meter(0x010122);
+    let answer = evaluate(0x010122, &lhs, &rhs, &rhs, 0, 0, 96, &mut meter);
+    assert meter.exhausted_phase == 255
+        && meter.numeric_fault == 0
+        && meter.operand_stages[4] == 40
+        && meter.arithmetic == 16
+        && meter.normalization == 40
+        && answer.scale == 0
+        && answer.mantissa.words[0] == 2;
+    let mut low = baseline_host::new_meter(0x010122);
+    let deferred = evaluate(0x010122, &lhs, &rhs, &rhs, 0, 0, 91, &mut low);
+    assert low.exhausted_phase == 7
+        && low.normalization == 20
+        && low.arithmetic == 12
+        && deferred.scale == 1;
+}
+
+#[test]
+fn exact_denominator_classification_and_negative_half_rounding() {
+    let one = Decimal { mantissa: numeric_wide::word(1), scale: 0 };
+    let mut divisor = Decimal { mantissa: numeric_wide::word(40), scale: 0 };
+    let mut exact = baseline_host::new_meter(0x010125);
+    let answer = evaluate(0x010125, &one, &divisor, &divisor, 0, 0, 10000, &mut exact);
+    assert exact.numeric_fault == 0 && answer.mantissa.words[0] == 25 && answer.scale == 3;
+    divisor.mantissa = numeric_wide::word(3);
+    let mut repeating = baseline_host::new_meter(0x010125);
+    let unused = evaluate(0x010125, &one, &divisor, &divisor, 0, 0, 10000, &mut repeating);
+    assert repeating.numeric_fault == 4;
+    divisor.mantissa = numeric_wide::word(15);
+    divisor.mantissa.negative = true;
+    divisor.scale = 1;
+    let mut even = baseline_host::new_meter(0x01012f);
+    let rounded = evaluate(0x01012f, &divisor, &one, &one, 0, 4, 10000, &mut even);
+    assert even.numeric_fault == 0 && rounded.mantissa.words[0] == 2 && rounded.mantissa.negative;
+}
+
+#[test]
+fn canonical_decimal_comparisons_pay_alignment_before_shortcuts() {
+    let whole = Decimal { mantissa: numeric_wide::word(1), scale: 0 };
+    let tenth = Decimal { mantissa: numeric_wide::word(1), scale: 1 };
+    let mut eq = baseline_host::new_meter(0x010127);
+    let mut ne = baseline_host::new_meter(0x01014b);
+    let different = compare(0x010127, &whole, &tenth, 16, &mut eq);
+    let distinct = compare(0x01014b, &tenth, &whole, 16, &mut ne);
+    assert different == 0 && distinct == 1 && eq.arithmetic == 16 && ne.arithmetic == 16;
+    let mut short = baseline_host::new_meter(0x01014b);
+    let unfunded = compare(0x01014b, &tenth, &whole, 15, &mut short);
+    assert unfunded == 0 && short.exhausted_phase == 6 && short.arithmetic == 0;
+    let mut same = baseline_host::new_meter(0x010127);
+    let identical = compare(0x010127, &tenth, &tenth, 12, &mut same);
+    assert identical == 1 && same.arithmetic == 12;
+    let signed = Decimal { mantissa: numeric_wide::negative(&tenth.mantissa), scale: 1 };
+    let mut lt = baseline_host::new_meter(0x010129);
+    let smaller = compare(0x010129, &signed, &tenth, 12, &mut lt);
+    assert smaller == 1 && lt.arithmetic == 12;
+    let mut gt = baseline_host::new_meter(0x01014e);
+    let larger = compare(0x01014e, &whole, &tenth, 16, &mut gt);
+    assert larger == 1 && gt.arithmetic == 16;
+}

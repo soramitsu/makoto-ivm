@@ -1,0 +1,284 @@
+pub fn handles(number: u32) -> bool {
+    (number >= 0x010104 && number <= 0x010109) || (number >= 0x010110 && number <= 0x01011a)
+}
+
+pub fn unary(number: u32) -> bool {
+    number == 0x010104 || number == 0x010110 || number == 0x010114 || number == 0x010115
+}
+
+pub fn wrapping(number: u32) -> bool {
+    number >= 0x010110 && number <= 0x010113
+}
+
+struct Work {
+    paid: u64,
+    budget: u64,
+    exhausted: bool,
+    fault: u8,
+}
+
+fn pay(m: &mut Work, limbs: u64) -> bool {
+    let gas = 4 * limbs;
+    if gas > m.budget - m.paid {
+        m.exhausted = true;
+        return false;
+    }
+    m.paid += gas;
+    true
+}
+
+fn largest(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+fn smallest(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+fn quotient_width(a: u64, b: u64) -> u64 {
+    if a < b { 1u64 } else { a - b + 1 }
+}
+fn division_work(a: u64, b: u64) -> u64 {
+    // Normalize both operands, estimate each quotient digit, materialize
+    // its product and subtract it from the dividend.
+    2 * a + b + 2 * b * quotient_width(a, b)
+}
+
+fn checked(number: u32, a: &Wide, b: &Wide, m: &mut Work) -> Wide {
+    let l = a.used as u64;
+    let r = b.used as u64;
+    let widest = if unary(number) { l } else { largest(l, r) };
+    let wraps = wrapping(number);
+    let multiplication = number == 0x010107 || number == 0x010113;
+    let division = number == 0x010108 || number == 0x010109;
+    if division && numeric_wide::is_zero(&b) {
+        m.fault = 3;
+        return numeric_wide::word(0);
+    }
+    let units = if division {
+        division_work(l, r) + 2 * (quotient_width(l, r) + smallest(l, r))
+    } else {
+        let operation = if multiplication { l * r } else { widest };
+        let scans = if multiplication { l + r } else { widest + 1 };
+        operation + scans * (if wraps { 1u64 } else { 2u64 })
+    };
+    let funded = pay(&mut m, units);
+    if !funded {
+        return numeric_wide::word(0);
+    }
+    let value = if unary(number) {
+        numeric_wide::negative(&a)
+    } else if multiplication {
+        numeric_wide::product(&a, &b)
+    } else if division {
+        let mut rem = numeric_wide::word(0);
+        let q = numeric_wide::divide(&a, &b, &mut rem);
+        if !numeric_wide::fits_int(&q) {
+            m.fault = 1;
+            return numeric_wide::word(0);
+        }
+        if number == 0x010109 { rem } else { q }
+    } else if number == 0x010106 || number == 0x010112 {
+        let minus = numeric_wide::negative(&b);
+        numeric_wide::plus(&a, &minus)
+    } else {
+        numeric_wide::plus(&a, &b)
+    };
+    if wraps {
+        let source = (numeric_wide::bits(&value) / 64 + 1) as u64;
+        let reduced = pay(&mut m, source + 24 + smallest(source, 8));
+        if !reduced {
+            return numeric_wide::word(0);
+        }
+        return numeric_wide::wrap(&value);
+    }
+    value
+}
+
+fn abs_value(a: &Wide) -> Wide {
+    Wide { words: a.words, used: a.used, negative: false }
+}
+
+fn sqrt(a: &Wide, m: &mut Work) -> Wide {
+    if a.negative {
+        m.fault = 13;
+        return numeric_wide::word(0);
+    }
+    if numeric_wide::is_zero(&a) {
+        let copied = pay(&mut m, 1);
+        return numeric_wide::word(0);
+    }
+    let exponent = (numeric_wide::bits(&a) + 1) / 2;
+    let mut root = numeric_wide::word(0);
+    root.used = exponent / 64 + 1;
+    let seed = pay(&mut m, root.used as u64);
+    if !seed {
+        return root;
+    }
+    root.words[exponent / 64] = 1u64 << ((exponent % 64) as u32);
+    let two = numeric_wide::word(2);
+    let mut rem = numeric_wide::word(0);
+    while m.paid < m.budget
+        decreases m.budget - m.paid
+    {
+        let div = pay(&mut m, division_work(a.used as u64, root.used as u64));
+        if !div {
+            return root;
+        }
+        let q = numeric_wide::divide(&a, &root, &mut rem);
+        let added = pay(&mut m, largest(root.used as u64, q.used as u64));
+        if !added {
+            return root;
+        }
+        let sum = numeric_wide::plus(&root, &q);
+        let half = pay(&mut m, division_work(sum.used as u64, 1));
+        if !half {
+            return root;
+        }
+        let next = numeric_wide::divide(&sum, &two, &mut rem);
+        let cmp = pay(&mut m, largest(root.used as u64, next.used as u64));
+        if !cmp || numeric_wide::order(&next, &root) >= 0 {
+            return root;
+        }
+        root = next;
+    }
+    m.exhausted = true;
+    root
+}
+
+fn observed(number: u32, a: &Wide, b: &Wide, m: &mut Work) -> Wide {
+    let l = a.used as u64;
+    let r = b.used as u64;
+    let left_ok = pay(&mut m, l);
+    if !left_ok {
+        return numeric_wide::word(0);
+    }
+    if number == 0x010114 {
+        return sqrt(&a, &mut m);
+    }
+    if number == 0x010115 {
+        let materialized = pay(&mut m, l);
+        return abs_value(&a);
+    }
+    let right_ok = pay(&mut m, r);
+    if !right_ok {
+        return numeric_wide::word(0);
+    }
+    if number == 0x010116 || number == 0x010117 {
+        let compare_ok = pay(&mut m, largest(l, r));
+        if !compare_ok {
+            return numeric_wide::word(0);
+        }
+        let cmp = numeric_wide::order(&a, &b);
+        if (number == 0x010116 && cmp <= 0) || (number == 0x010117 && cmp >= 0) {
+            let copied = pay(&mut m, l);
+            return Wide { words: a.words, used: a.used, negative: a.negative };
+        }
+        let copied = pay(&mut m, r);
+        return Wide { words: b.words, used: b.used, negative: b.negative };
+    }
+    let mut rem = numeric_wide::word(0);
+    if number == 0x010119 {
+        let abs_left_ok = pay(&mut m, l);
+        if !abs_left_ok {
+            return rem;
+        }
+        let abs_right_ok = pay(&mut m, r);
+        if !abs_right_ok {
+            return rem;
+        }
+        let mut x = abs_value(&a);
+        let mut y = abs_value(&b);
+        while !numeric_wide::is_zero(&y)
+            decreases m.budget - m.paid
+        {
+            let funded = pay(&mut m, division_work(x.used as u64, y.used as u64));
+            if !funded {
+                return rem;
+            }
+            let quotient = numeric_wide::divide(&x, &y, &mut rem);
+            x = y;
+            y = rem;
+        }
+        return x;
+    }
+    if number == 0x01011a {
+        let added = pay(&mut m, largest(l, r));
+        if !added {
+            return rem;
+        }
+        let sum = numeric_wide::plus(&a, &b);
+        let divided = pay(&mut m, division_work(sum.used as u64, 1));
+        if !divided {
+            return rem;
+        }
+        let two = numeric_wide::word(2);
+        return numeric_wide::divide(&sum, &two, &mut rem);
+    }
+    if numeric_wide::is_zero(&b) {
+        m.fault = 3;
+        return rem;
+    }
+    let divided = pay(&mut m, division_work(l, r));
+    if !divided {
+        return rem;
+    }
+    let q = numeric_wide::divide(&a, &b, &mut rem);
+    if a.negative == b.negative && !numeric_wide::is_zero(&rem) {
+        let plus_one = pay(&mut m, q.used as u64);
+        if !plus_one {
+            return q;
+        }
+        let one = numeric_wide::word(1);
+        return numeric_wide::plus(&q, &one);
+    }
+    q
+}
+
+pub fn evaluate(number: u32, left: &SignedInt, right: &SignedInt, budget: u64) -> Evaluation {
+    let mut m = Work { paid: 0, budget: budget, exhausted: false, fault: 0 };
+    let a = numeric_wide::from_int(&left);
+    let b = numeric_wide::from_int(&right);
+    let observed_call = number >= 0x010114;
+    let wide = if observed_call {
+        observed(number, &a, &b, &mut m)
+    } else {
+        checked(number, &a, &b, &mut m)
+    };
+    if observed_call && !m.exhausted && m.fault == 0 {
+        let scanned = pay(&mut m, wide.used as u64);
+    }
+    let mut value = int_operand::zero_int();
+    if !m.exhausted && m.fault == 0 {
+        if numeric_wide::fits_int(&wide) {
+            value = numeric_wide::to_int(&wide);
+        } else {
+            m.fault = 1;
+        }
+    }
+    Evaluation { value: value, charge: m.paid, exhausted: m.exhausted, fault: m.fault }
+}
+
+#[test]
+fn zero_divisor_and_signed_limit_charge_different_phases() {
+    let mut limit = int_operand::zero_int();
+    limit.negative = true;
+    limit.limbs = 8;
+    limit.magnitude[63] = 128;
+    let zero = int_operand::zero_int();
+    let div = evaluate(0x010108, &limit, &zero, 0);
+    let ceil = evaluate(0x010118, &limit, &zero, 35);
+    let zero_ceil = evaluate(0x010118, &limit, &zero, 36);
+    let absolute = evaluate(0x010115, &limit, &zero, 96);
+    let wrapped = evaluate(0x010110, &limit, &zero, 10000);
+    assert div.fault == 3
+        && div.charge == 0
+        && !div.exhausted
+        && ceil.exhausted
+        && ceil.fault == 0
+        && ceil.charge == 32
+        && zero_ceil.fault == 3
+        && zero_ceil.charge == 36
+        && absolute.fault == 1
+        && absolute.charge == 96
+        && wrapped.fault == 0
+        && wrapped.value == limit;
+}

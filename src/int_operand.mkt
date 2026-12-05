@@ -5,8 +5,12 @@ pub fn zero_int() -> SignedInt {
 }
 
 pub fn int_structure(frame_bytes: &[u8], length: usize) -> IntFrameStatus {
+    structure(17, &frame_bytes, length)
+}
+
+pub fn structure(kind: u16, frame_bytes: &[u8], length: usize) -> IntFrameStatus {
     if length < 40
-        || length > 108
+        || length > (if kind == 17 { 108usize } else { 109usize })
         || length > frame_bytes.len()
         || frame_bytes[0] != 78
         || frame_bytes[1] != 82
@@ -16,24 +20,7 @@ pub fn int_structure(frame_bytes: &[u8], length: usize) -> IntFrameStatus {
         || frame_bytes[5] != 0 {
         return IntFrameStatus::Malformed;
     }
-    let id = [
-        0x07u8,
-        0xc0,
-        0x39,
-        0x45,
-        0x73,
-        0x63,
-        0xb9,
-        0xe1,
-        0xd3,
-        0x6b,
-        0xbd,
-        0x31,
-        0xd9,
-        0x3d,
-        0xec,
-        0x4a,
-    ];
+    let id = schema(kind);
     let mut i: usize = 0;
     while i < 16
         decreases 16 - i
@@ -175,4 +162,72 @@ fn compare_full_width_signed_values_and_reject_nonminimal_signs() {
         && larger == 1
         && invalid == IntFrameStatus::NonCanonical
         && bad_header == IntFrameStatus::Malformed;
+}
+
+pub fn schema(kind: u16) -> [u8; 16] {
+    match kind {
+        16 => [228, 118, 153, 132, 200, 28, 224, 232, 182, 120, 242, 235, 6, 39, 78, 227],
+        18 => [186, 47, 254, 213, 46, 77, 142, 225, 111, 23, 239, 239, 225, 130, 133, 36],
+        _ => [
+            0x07u8,
+            0xc0,
+            0x39,
+            0x45,
+            0x73,
+            0x63,
+            0xb9,
+            0xe1,
+            0xd3,
+            0x6b,
+            0xbd,
+            0x31,
+            0xd9,
+            0x3d,
+            0xec,
+            0x4a,
+        ],
+    }
+}
+
+pub fn seal(kind: u16, bytes: &mut [u8], length: usize) -> Option<usize> {
+    let id = schema(kind);
+    frame::seal_frame(&mut bytes, &id, Layout::Fixed, 1, length)
+}
+
+pub fn frame_size(kind: u16, value: &SignedInt) -> usize {
+    let zero = value.limbs == 1 && to_word(&value, true) == Some(0u64);
+    let width = if zero {
+        0usize
+    } else {
+        signed_le::encoded_len(&value.magnitude, value.negative)
+    };
+    44 + width + if kind != 17 { 1usize } else { 0usize }
+}
+
+pub fn encode_frame(
+    kind: u16,
+    value: &SignedInt,
+    scale: u32,
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let overhead = if kind == 17 { 44usize } else { 45usize };
+    if size < overhead || size > overhead + 64 || size > out.len() {
+        return None;
+    }
+    let width = size - overhead;
+    if width != 0 {
+        let written = signed_le::write(&value.magnitude, value.negative, &mut out, 44);
+        if written != Some(width) {
+            return None;
+        }
+    }
+    out[40] = width as u8;
+    out[41] = 0;
+    out[42] = 0;
+    out[43] = 0;
+    if kind != 17 {
+        out[44 + width] = scale as u8;
+    }
+    seal(kind, &mut out, size)
 }

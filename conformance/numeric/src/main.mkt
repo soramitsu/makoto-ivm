@@ -1,0 +1,224 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+
+fn field(value: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(value);
+}
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut word: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        word = word | ((b as u64) << ((i * 8) as u32));
+        i += 1;
+    }
+    Some(word)
+}
+
+fn one(fields: &[u64; 11], input: &[u8; 640]) -> bool
+    uses io
+{
+    let op = fields[0];
+    let reserved = fields[8] as usize;
+    let heap = fields[9] as usize;
+    let used_heap = fields[10] as usize;
+    let mut host = baseline_host::start(heap);
+    let ready = baseline_host::reserve_input(&mut host, reserved);
+    let mut layout = baseline_memory::windowed_layout(100, heap, false);
+    let front = baseline_memory::add_window(&mut layout, 0x200000, 832);
+    let tail = baseline_memory::add_window(&mut layout, 0x20fff0, 16);
+    let mut arena = true;
+    if heap != 0 {
+        arena = baseline_memory::add_window(&mut layout, 0x100000, heap);
+    }
+    if !ready || !front || !tail || !arena || heap > 832 || used_heap > 640 {
+        return false;
+    }
+    let mut backing = [0u8; 1680];
+    let mut output = [0u8; 0];
+    if used_heap != 0 {
+        let allocation = baseline_host::invoke(
+            0xf0,
+            used_heap as u64,
+            4096,
+            &mut host,
+            &mut layout,
+            &backing,
+            &mut output,
+        );
+        if !allocation.write_register {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    while i < 640
+        decreases 640 - i
+    {
+        backing[i] = input[i];
+        if i < used_heap {
+            backing[848 + i] = input[i];
+        }
+        i += 1;
+    }
+    // A header fits in the final seven INPUT bytes. Its declared envelope does not.
+    if reserved == 65536 {
+        i = 0;
+        while i < 7
+            decreases 7 - i
+        {
+            backing[841 + i] = input[i];
+            i += 1;
+        }
+    }
+    let before = backing;
+    let mut vm = baseline_run::start_with_memory(fields[1], &layout);
+    i = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        vm.registers[10 + i] = fields[2 + i];
+        i += 1;
+    }
+    vm.registers[247] = 0x123456789abcdef;
+    let regs = vm.registers;
+    let number = 0x010100 + op as u32;
+    let code = [op as u8, 1u8, 1, 0x62, 0, 0, 0, 0x49];
+    let stop = baseline_run::run_with_host(
+        &code,
+        8,
+        &mut vm,
+        &mut layout,
+        &mut backing,
+        &mut host,
+        &mut output,
+        0,
+        8,
+    );
+    let status = if stop == Stop::Halted {
+        0u64
+    } else if stop == Stop::OutOfGas {
+        1u64
+    } else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory {
+        2u64
+    } else if stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
+        10 + host.staged.exhausted_phase as u64
+    } else if stop == Stop::HostFault && host.fault == Failure::PointerAbiFault {
+        30 + host.staged.pointer_fault as u64
+    } else if stop == Stop::HostFault && host.fault == Failure::NumericFault {
+        50 + host.staged.numeric_fault as u64
+    } else {
+        return false;
+    };
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if i != 10 && i != 11 && vm.registers[i] != regs[i] {
+            return false;
+        }
+        i += 1;
+    }
+    print_uint(status);
+    field(vm.gas);
+    field(vm.pc);
+    field(vm.cycles);
+    field(vm.registers[10]);
+    field(vm.registers[11]);
+    field(instruction_fetch::syscall_number(0x60000000 | number) as u64);
+    field(instruction_fetch::syscall_number(0x62000000 | number) as u64);
+    field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
+    field(baseline_host::heap_used(&host) as u64);
+    field(host.staged.number as u64);
+    let completion = if host.staged.number == 0 {
+        0u64
+    } else if host.fault != Failure::Clear {
+        3u64
+    } else if host.staged.numeric_fault != 0 {
+        2u64
+    } else {
+        1u64
+    };
+    field(completion);
+    field(host.staged.entry);
+    i = 0;
+    while i < 5
+        decreases 5 - i
+    {
+        field(host.staged.operand_stages[i]);
+        i += 1;
+    }
+    field(host.staged.arithmetic);
+    field(host.staged.normalization);
+    field(host.staged.output_serialization);
+    i = 0;
+    while i < 848 + heap
+        decreases 848 + heap - i
+    {
+        if backing[i] != before[i] {
+            field(i as u64);
+            field(backing[i] as u64);
+        }
+        i += 1;
+    }
+    println();
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let count = match read_word() {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let mut i: u64 = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut fields = [0u64; 11];
+        let mut j: usize = 0;
+        while j < 11
+            decreases 11 - j
+        {
+            fields[j] = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 2;
+                }
+            };
+            j += 1;
+        }
+        let mut input = [0u8; 640];
+        j = 0;
+        while j < 640
+            decreases 640 - j
+        {
+            input[j] = match read_byte() {
+                Some(v) => v,
+                None => {
+                    return 2;
+                }
+            };
+            j += 1;
+        }
+        let passed = one(&fields, &input);
+        if !passed {
+            return 3;
+        }
+        i += 1;
+    }
+    0
+}

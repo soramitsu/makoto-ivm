@@ -1,0 +1,54 @@
+pub fn publish(
+    kind: u16,
+    value: &SignedInt,
+    scale: u32,
+    budget: u64,
+    prior: StagedGas,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let mut meter = prior;
+    let magnitude = value.magnitude;
+    let extra = magnitude[(value.limbs as usize) * 8 - 1] >= 128;
+    let probe = baseline_host::debit_numeric(
+        &mut meter,
+        budget,
+        8,
+        4 * (value.limbs + if extra { 1u64 } else { 0u64 }),
+    );
+    if !probe {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let length = int_operand::frame_size(kind, &value);
+    let funded = baseline_host::debit_numeric(&mut meter, budget, 8, 39 + 3 * length as u64);
+    if !funded {
+        return baseline_host::operand_failure(&mut host, meter);
+    }
+    let mut frame_bytes = [0u8; 109];
+    let sealed = int_operand::encode_frame(kind, &value, scale, length, &mut frame_bytes);
+    let ty = match kind {
+        16 => Kind::Quantity,
+        18 => Kind::Decimal,
+        _ => Kind::Int,
+    };
+    let mut envelope = [0u8; 148];
+    let encoded = pointer_abi::encode(ty, &frame_bytes, length, &mut envelope);
+    if sealed != Some(length) || encoded != Some(length + 39) {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    host.fault = Failure::Clear;
+    let change = baseline_host::publish_bytes(
+        &envelope,
+        0,
+        length + 39,
+        baseline_host::numeric_charge(&meter),
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault != Failure::Workspace {
+        host.staged = meter;
+    }
+    change
+}

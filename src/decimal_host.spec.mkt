@@ -1,0 +1,23 @@
+use baseline_host::Effect;
+use baseline_host::State;
+use baseline_image::View;
+use baseline_memory::Layout;
+
+/// The two contiguous exact Decimal and nonnegative Quantity syscall families.
+pub fn handles(number: u32) -> bool;
+/// Boolean comparisons write r10 alone. All other successes publish the result and status.
+pub fn comparison(number: u32) -> bool;
+/// Execute with the original r10..r15 after the VM prices the instruction. Fused
+/// multiply-divide checks reserved r15 before accessing operands. Other fallible calls
+/// validate operands first, then reserved registers, rounding/failure mode and domain.
+/// A local backing-window deferral leaves the invocation resumable.
+pub fn call(
+    number: u32,
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

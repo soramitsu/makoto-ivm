@@ -1,0 +1,40 @@
+use baseline_memory::Layout;
+use baseline_image::View;
+use int_operand::SignedInt;
+use int_operand::IntFrameStatus;
+
+/// Debits paid while authenticating and decoding one numeric pointer.
+pub struct OperandGas {
+    pub used: u64,
+    pub charges: [u64; 5],
+    pub pointer_fault: u8,
+    pub exhausted_phase: u8,
+}
+
+/// The snapshot is bounded by the nominal type. Decode validates the frame before
+/// the canonical body, then charges the scaled mantissa probe before checking mod 10.
+pub fn read_value(
+    pointer: u64,
+    kind: u16,
+    budget: u64,
+    meter: &mut OperandGas,
+    heap_used: usize,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+    value: &mut SignedInt,
+    scale: &mut u32,
+) -> bool;
+
+/// Validate one authenticated numeric frame independently of the outer pointer.
+pub fn decode_frame(
+    kind: u16,
+    data: &[u8],
+    start: usize,
+    length: usize,
+    budget: u64,
+    meter: &mut OperandGas,
+    value: &mut SignedInt,
+    scale: &mut u32,
+) -> bool;
