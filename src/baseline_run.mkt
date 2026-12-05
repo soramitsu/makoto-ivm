@@ -423,6 +423,7 @@ fn execute(
             if !host_enabled
                 || (number != signature_syscall::NUMBER
                     && number != baseline_host::SYSVAR_CHAIN_ID
+                    && !baseline_host::int_constructor(number)
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
                     && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
@@ -501,6 +502,7 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
+                if baseline_host::int_constructor(number) { store(&mut machine, 11, 0); }
             }
         }
         let memory = memory_enabled && op >= 48 && op <= 51;

@@ -45,6 +45,7 @@ def main():
     parser.add_argument("--compiler-rustc", default="rustc")
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     selected.add_argument("--sm4-gcm", action="store_true", help="run signed GCM calls and gas controls")
@@ -75,6 +76,8 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.int_words:
+            selection = ["--int-words"]
         if args.chain_id:
             selection = ["--chain-id"]
         stock = subprocess.run([binary, *selection], capture_output=True)

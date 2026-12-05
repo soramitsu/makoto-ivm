@@ -11,6 +11,7 @@ pub fn start(heap_ceiling: usize) -> State {
         input_used: 0,
         output_used: 0,
         fault: Failure::Clear,
+        staged: StagedGas { number: 0, entry: 0, arithmetic: 0, output_serialization: 0, exhausted_phase: 255 },
         quoted: 0,
         actual: 0,
     }
@@ -653,6 +654,7 @@ pub fn invoke_image(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    if int_constructor(number) { return int_from_word(number, argument, budget, &mut host, &space, &mut backing); }
     if handles_authority(number, has_authority(&host)) {
         return authority_result(budget, &mut host, &space, &mut backing);
     }
@@ -1505,4 +1507,105 @@ fn chain_id_checks_ownership_and_charges_the_complete_blob() {
     assert mapped && bound && present && untouched && refused.charge == 0
         && read.value == 0x200000 && read.charge == 28 && cursor == 51
         && !replaced && !still_bound && absent.write_register && absent.value == 0;
+}
+
+pub fn int_constructor(number: u32) -> bool {
+    number == INT_FROM_I64 || number == INT_FROM_U64
+}
+
+fn stage_exhausted(host: &mut State, meter: StagedGas, phase: u8) -> Effect {
+    host.staged = meter;
+    host.staged.exhausted_phase = phase;
+    pointer_failure(
+        &mut host,
+        Failure::StagedOutOfGas,
+        meter.entry + meter.arithmetic + meter.output_serialization,
+    )
+}
+
+fn int_from_word(
+    number: u32,
+    word: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let mut meter = StagedGas {
+        number: number,
+        entry: 0,
+        arithmetic: 0,
+        output_serialization: 0,
+        exhausted_phase: 255,
+    };
+    host.fault = Failure::Clear;
+    if budget < 384 {
+        return stage_exhausted(&mut host, meter, 0);
+    }
+    meter.entry = 384;
+    // Both scalar sources occupy exactly one logical arithmetic limb, including zero.
+    if budget - meter.entry < 4 {
+        return stage_exhausted(&mut host, meter, 6);
+    }
+    meter.arithmetic = 4;
+    let value = numeric_frame::int_word(word, number == INT_FROM_I64);
+    let probe = value.probe_limbs * 4;
+    if budget - 388 < probe {
+        return stage_exhausted(&mut host, meter, 8);
+    }
+    meter.output_serialization = probe;
+    let size = numeric_frame::int_word_frame_len(&value);
+    // One envelope and two complete frame traversals for the Norito CRC and pointer digest.
+    let serialize = 39 + 3 * (size as u64);
+    if budget - 388 - probe < serialize {
+        return stage_exhausted(&mut host, meter, 8);
+    }
+    meter.output_serialization += serialize;
+    let charge = 388 + meter.output_serialization;
+    let mut inner = [0u8; 53];
+    let mut envelope = [0u8; 92];
+    let frame_size = numeric_frame::write_int_word(&value, &mut inner);
+    if frame_size != Some(size) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let encoded = pointer_abi::encode(Kind::Int, &inner, size, &mut envelope);
+    if encoded != Some(39 + size) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let change = publish_bytes(&envelope, 0, 39 + size, charge, &mut host, &space, &mut backing);
+    if host.fault != Failure::Workspace {
+        host.staged = meter;
+    }
+    change
+}
+
+#[test]
+fn staged_int_constructor_funds_each_phase_before_publication() {
+    let mut host = start(256);
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let window = baseline_memory::add_window(&mut space, 0x200000, 96);
+    let mut bytes = [0u8; 96];
+    let signed = int_constructor(INT_FROM_I64);
+    let unsigned = int_constructor(INT_FROM_U64);
+    let inverse = int_constructor(0x010102);
+    assert signed && unsigned && !inverse && window;
+    let unfunded = int_from_word(INT_FROM_I64, 0, 383, &mut host, &space, &mut bytes);
+    assert !unfunded.write_register && unfunded.charge == 0 && host.staged.exhausted_phase == 0;
+    let arithmetic = int_from_word(INT_FROM_I64, 0, 387, &mut host, &space, &mut bytes);
+    assert arithmetic.charge == 384 && host.staged.exhausted_phase == 6;
+    let probe = int_from_word(INT_FROM_U64, u64::MAX, 395, &mut host, &space, &mut bytes);
+    assert probe.charge == 388
+        && host.staged.output_serialization == 0
+        && host.staged.exhausted_phase == 8;
+    let serial = int_from_word(INT_FROM_U64, u64::MAX, 593, &mut host, &space, &mut bytes);
+    assert serial.charge == 396 && host.staged.output_serialization == 8 && bytes == [0u8; 96];
+    let funded = int_from_word(INT_FROM_U64, u64::MAX, 594, &mut host, &space, &mut bytes);
+    assert funded.write_register && funded.value == 0x200000 && funded.charge == 594;
+    assert host.fault == Failure::Clear
+        && host.staged.exhausted_phase == 255
+        && host.input_used == 92;
+    let original = bytes;
+    let workspace = int_from_word(INT_FROM_I64, 0, 1000, &mut host, &space, &mut bytes);
+    assert host.fault == Failure::Workspace && !workspace.write_register && workspace.charge == 0;
+    assert host.staged.number == INT_FROM_U64 && host.input_used == 92 && bytes == original;
 }

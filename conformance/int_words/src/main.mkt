@@ -1,0 +1,128 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+
+fn field(value: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(value);
+}
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut word: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        word = word | ((b as u64) << ((i * 8) as u32));
+        i += 1;
+    }
+    Some(word)
+}
+
+fn one(id: u64, value: u64, gas: u64, reserved: usize, heap: usize) -> bool
+    uses io
+{
+    let mut host = baseline_host::start(256);
+    let ready = baseline_host::reserve_input(&mut host, reserved);
+    let mut layout = baseline_memory::windowed_layout(100, heap, false);
+    let low = baseline_memory::add_window(&mut layout, 0x200000, 112);
+    let arena = if heap == 0 {
+        true
+    } else {
+        baseline_memory::add_window(&mut layout, 0x100000, heap)
+    };
+    if !ready || !low || !arena || id > 1 {
+        return false;
+    }
+    let mut memory = [0u8; 224];
+    let mut stdout = [0u8; 0];
+    let code = [id as u8, 1u8, 1, 0x62, 0, 0, 0, 0x49];
+    let mut vm = baseline_run::start_with_memory(gas, &layout);
+    vm.registers[10] = value;
+    vm.registers[11] = 0x5555;
+    let stop = baseline_run::run_with_host(
+        &code,
+        8,
+        &mut vm,
+        &mut layout,
+        &mut memory,
+        &mut host,
+        &mut stdout,
+        0,
+        8,
+    );
+    let status = if stop == Stop::Halted {
+        0u64
+    } else if stop == Stop::OutOfGas {
+        1u64
+    } else if stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
+        10 + host.staged.exhausted_phase as u64
+    } else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory {
+        2u64
+    } else {
+        return false;
+    };
+    print_uint(status);
+    field(vm.pc);
+    field(vm.gas);
+    field(vm.cycles);
+    field(vm.registers[10]);
+    field(vm.registers[11]);
+    field(baseline_host::heap_used(&host) as u64);
+    field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
+    field(host.staged.number as u64);
+    field(host.staged.entry);
+    field(host.staged.arithmetic);
+    field(host.staged.output_serialization);
+    let mut i: usize = 0;
+    while i < 112 + heap
+        decreases 112 + heap - i
+    {
+        field(memory[i] as u64);
+        i += 1;
+    }
+    println();
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let count = match read_word() {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let mut i: u64 = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut args = [0u64; 5];
+        let mut j: usize = 0;
+        while j < 5
+            decreases 5 - j
+        {
+            args[j] = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 2;
+                }
+            };
+            j += 1;
+        }
+        let ok = one(args[0], args[1], args[2], args[3] as usize, args[4] as usize);
+        if !ok {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}

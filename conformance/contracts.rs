@@ -141,6 +141,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     0
                 }
                 Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+                Err(VMError::Trap(VmTrap::SyscallOutOfGas { phase, .. })) => 100 + u64::from(phase),
                 Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
                 Err(VMError::Trap(VmTrap::DecodeError)) => 10,
                 Err(VMError::Trap(VmTrap::NoritoInvalid)) => 11,
@@ -283,6 +284,22 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    if selected.as_deref() == Some("--int-words") {
+        // Both constructors run on original signed contract entrypoints, including -1 as unsigned.
+        for call in [0x62010100, 0x62010101] {
+            for immediate in [0u32, 0x7f, 0x80, 0xff] {
+                let setup = [0x200a0000 | immediate, 0x200b0041, call, 0x20050a00];
+                let words = [setup.as_slice(), end.as_slice()].concat();
+                let image = workload(&original, &words, None);
+                for gas in [10, 390, 394, 399, 403, 560, 590, 10_000] {
+                    run(&image, gas, 0)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--chain-id") {
         for instructions in [
             vec![0x62010020, 0x20050a00],

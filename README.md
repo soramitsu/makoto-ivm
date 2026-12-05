@@ -104,3 +104,9 @@ Run `conformance/compare_literals.py --sm4-ccm` and `conformance/compare_contrac
 Bind the invoking ledger's canonical display label with `baseline_host::set_chain_id`. The setter accepts the complete Rust `ChainId` grammar through 128 ASCII bytes. An invalid input clears the binding. `SYSVAR_CHAIN_ID` (`0x010020`) allocates a fresh authenticated Blob containing the exact bytes and charges 16 gas plus the label length in addition to its instruction price. A standalone invocation without a label returns zero and charges 16 gas. A registered contract using this call requires a bound ledger label before it can execute.
 
 Run `python3 conformance/chain_id/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu /path/to/kamotsu` to compare 80 original Rust executions, including the complete resident memory, funded and unfunded calls, and input-arena spill into the heap. Use `--chain-id` with `conformance/compare_contracts.py` to compare the signed contract entries.
+
+## Scalar-to-Int constructors
+
+`INT_FROM_I64` and `INT_FROM_U64` accept the complete signed and unsigned 64-bit domains at `r10`. Success publishes an authenticated `IntValueV1` pointer in `r10` and clears `r11`. A staged gas refusal preserves the registers and exposes the failed phase through `host.staged.exhausted_phase`. Completed entry, arithmetic and output-serialization charges remain observable in `host.staged`. Both ordinary baseline programs and registered signed contracts use these calls.
+
+Run `conformance/int_words/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu /path/to/kamotsu` for byte, register, staged-gas and allocator comparisons with Rust. `conformance/compare_contracts.py --int-words` exercises registered signed entries with the same operations.

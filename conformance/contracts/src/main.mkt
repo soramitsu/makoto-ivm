@@ -89,6 +89,8 @@ fn check_machine(
         0u64
     } else if invocation.stage == Stage::Execution && invocation.stop == Stop::OutOfGas {
         1
+    } else if invocation.stage == Stage::Execution && invocation.stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
+        100 + host.staged.exhausted_phase as u64
     } else if invocation.stage == Stage::BadReturn {
         2
     } else if invocation.stage == Stage::Execution && invocation.stop == Stop::HostFault && host.fault == Failure::NoritoInvalid {

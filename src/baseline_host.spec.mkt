@@ -18,6 +18,8 @@ pub struct State {
     input_used: usize,
     output_used: usize,
     pub fault: Failure,
+    /// Most recent completed staged numeric call (number zero before the first such invocation).
+    pub staged: StagedGas,
     /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
     pub quoted: u64,
     pub actual: u64,
@@ -32,7 +34,23 @@ pub enum Failure {
     OutOfGas,
     Workspace,
     QuoteExceeded,
+    StagedOutOfGas,
 }
+
+/// Completed stage debits, with the stable Rust phase tag for an unfunded stage.
+#[derive(Copy)]
+pub struct StagedGas {
+    pub number: u32,
+    pub entry: u64,
+    pub arithmetic: u64,
+    pub output_serialization: u64,
+    pub exhausted_phase: u8,
+}
+
+pub const INT_FROM_I64: u32 = 0x010100;
+pub const INT_FROM_U64: u32 = 0x010101;
+/// Return true for the baseline scalar-to-Int constructors that publish r10 and clear r11.
+pub fn int_constructor(number: u32) -> bool;
 
 pub struct Effect {
     pub charge: u64,
