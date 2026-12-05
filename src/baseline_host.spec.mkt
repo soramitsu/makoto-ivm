@@ -11,6 +11,8 @@ pub struct State {
     authority_bound: bool,
     block_height: u64,
     block_time_ms: u64,
+    chain_id: [u8; 128],
+    chain_id_len: usize,
     heap_ceiling: usize,
     heap_used: usize,
     input_used: usize,
@@ -40,6 +42,14 @@ pub struct Effect {
 
 /// Create the host with the stock per-instance allocation ceiling selected by the caller.
 pub fn start(heap_ceiling: usize) -> State;
+
+/// Baseline v1 SYSVAR_CHAIN_ID reads the display label bound by the ledger.
+pub const SYSVAR_CHAIN_ID: u32 = 0x010020;
+
+/// Bind the exact canonical ChainId bytes. A refused label clears the previous binding.
+pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool;
+/// True when a deployed invocation can authenticate its display chain label.
+pub fn has_chain_id(host: &State) -> bool;
 
 /// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);

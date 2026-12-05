@@ -4,6 +4,8 @@ pub fn start(heap_ceiling: usize) -> State {
         authority_bound: false,
         block_height: 0,
         block_time_ms: 0,
+        chain_id: [0u8; 128],
+        chain_id_len: 0,
         heap_ceiling: heap_ceiling,
         heap_used: 0,
         input_used: 0,
@@ -48,6 +50,22 @@ fn authority_result(budget: u64, host: &mut State, space: &Layout, backing: &mut
     let wrapped = pointer_abi::encode(Kind::AccountId, &account, 119, &mut envelope);
     if wrapped != Some(158) { return pointer_failure(&mut host, Failure::Workspace, 0); }
     publish_bytes(&envelope, 0, 158, charge, &mut host, &space, &mut backing)
+}
+
+pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
+    host.chain_id_len = 0;
+    if !chain_label::valid(&label, 0, used) { return false; }
+    let mut i: usize = 0;
+    while i < used decreases used - i {
+        host.chain_id[i] = label[i];
+        i += 1;
+    }
+    host.chain_id_len = used;
+    true
+}
+
+pub fn has_chain_id(host: &State) -> bool {
+    host.chain_id_len != 0
 }
 
 pub fn input_used(host: &State) -> usize {
@@ -638,6 +656,9 @@ pub fn invoke_image(
     if handles_authority(number, has_authority(&host)) {
         return authority_result(budget, &mut host, &space, &mut backing);
     }
+    if number == SYSVAR_CHAIN_ID {
+        return chain_id_result(budget, &mut host, &space, &mut backing);
+    }
     if digest_syscall::handles(number) {
         return hash_blob(number, argument, budget, &mut host, &space, &mut backing, &image, &view);
     }
@@ -664,6 +685,21 @@ pub fn invoke_image(
         return effect(quote, true, payload as u64);
     }
     publish_bytes(&image, cell.start, length, quote, &mut host, &space, &mut backing)
+}
+
+fn chain_id_result(budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
+    host.fault = Failure::Clear;
+    let n = host.chain_id_len;
+    let charge = 16 + n as u64;
+    if budget < charge { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+    if n == 0 { return effect(charge, true, 0); }
+    let mut envelope = [0u8; 167];
+    let encoded = pointer_abi::encode(Kind::Blob, &host.chain_id, n, &mut envelope);
+    let used = match encoded {
+        Some(v) => v,
+        None => { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    };
+    publish_bytes(&envelope, 0, used, charge, &mut host, &space, &mut backing)
 }
 
 #[derive(Copy)]
@@ -1447,4 +1483,26 @@ fn signed_authority_reserves_exact_gas_and_publishes_distinct_typed_handles() {
     let typed = pointer_abi::open(&store, 158);
     let good = match typed { Some(v) => v.kind == Kind::AccountId && v.length == 119, None => false };
     assert good && store[63] == 0x54 && store[125] == 0x54;
+}
+
+#[test]
+fn chain_id_checks_ownership_and_charges_the_complete_blob() {
+    let mut host = start(256);
+    let label = b"SORA.Dev_0:4";
+    let bound = set_chain_id(&mut host, &label, label.len());
+    let present = has_chain_id(&host);
+    let mut space = baseline_memory::windowed_layout(100, 256, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 64);
+    let mut backing = [0u8; 64];
+    let refused = chain_id_result(27, &mut host, &space, &mut backing);
+    let untouched = input_used(&host) == 0 && backing == [0u8; 64] && host.fault == Failure::OutOfGas;
+    let read = chain_id_result(28, &mut host, &space, &mut backing);
+    let wrong = b"a/b";
+    let replaced = set_chain_id(&mut host, &wrong, wrong.len());
+    let absent = chain_id_result(16, &mut host, &space, &mut backing);
+    let cursor = input_used(&host);
+    let still_bound = has_chain_id(&host);
+    assert mapped && bound && present && untouched && refused.charge == 0
+        && read.value == 0x200000 && read.charge == 28 && cursor == 51
+        && !replaced && !still_bound && absent.write_register && absent.value == 0;
 }

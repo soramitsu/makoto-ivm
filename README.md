@@ -96,3 +96,9 @@ A signed baseline contract or generic image can call `SM4_CCM_SEAL` and `SM4_CCM
 Run `conformance/compare_literals.py --sm4-ccm` and `conformance/compare_contracts.py --sm4-ccm` with the compiler and stock IVM paths from the preceding sections to compare both Makoto backends against original Rust programs.
 
 `SM4_GCM_SEAL` and `SM4_GCM_OPEN` use a 12-byte nonce and 16-byte tag. Both modes use the same Blob and gas rules. GCM ignores the CCM tag selector in r14. The host authenticates every supplied tag byte before releasing plaintext. Run both comparison commands with `--sm4-gcm` to replay the GCM controls and their complete guest results.
+
+## Chain identity in the baseline host
+
+Bind the invoking ledger's canonical display label with `baseline_host::set_chain_id`. The setter accepts the complete Rust `ChainId` grammar through 128 ASCII bytes. An invalid input clears the binding. `SYSVAR_CHAIN_ID` (`0x010020`) allocates a fresh authenticated Blob containing the exact bytes and charges 16 gas plus the label length in addition to its instruction price. A standalone invocation without a label returns zero and charges 16 gas. A registered contract using this call requires a bound ledger label before it can execute.
+
+Run `python3 conformance/chain_id/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu /path/to/kamotsu` to compare 80 original Rust executions, including the complete resident memory, funded and unfunded calls, and input-arena spill into the heap. Use `--chain-id` with `conformance/compare_contracts.py` to compare the signed contract entries.

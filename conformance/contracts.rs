@@ -63,6 +63,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     let mut host = ivm::host::DefaultHost::new();
     host.set_current_block_height(u64::MAX);
     host.set_current_time_ms(1_876_543_210_123);
+    host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
     vm.set_host(host);
     vm.memory.set_heap_max_limit(256).unwrap();
@@ -282,6 +283,22 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    if selected.as_deref() == Some("--chain-id") {
+        for instructions in [
+            vec![0x62010020, 0x20050a00],
+            vec![0x62010020, 0x62000077, 0x20050a00],
+            vec![0x62010020, 0x62010020, 0x20050a00],
+        ] {
+            let words = [instructions.as_slice(), end.as_slice()].concat();
+            let image = workload(&original, &words, None);
+            for gas in [0, 8, 30, 36, 44, 92, 10_000] {
+                run(&image, gas, 0)?;
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if matches!(selected.as_deref(), Some("--sm4-ccm" | "--sm4-gcm")) {
         signed_aead(
             selected.as_deref() == Some("--sm4-gcm"),
