@@ -221,7 +221,8 @@ fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>])
     }
     bytes
 }
-fn signed_ccm(
+fn signed_aead(
+    gcm: bool,
     original: &[u8],
     end: &[u32],
     run: &mut impl FnMut(&[u8], u64, u64) -> io::Result<()>,
@@ -230,16 +231,24 @@ fn signed_ccm(
     let nonce = [0x62u8; 12];
     let aad = b"chain context";
     let plain = b"signed ledger contract";
-    let (mut ciphertext, tag) = iroha_crypto::Sm4Key::new(key)
-        .encrypt_ccm(&nonce, aad, plain, 8)
-        .unwrap();
-    ciphertext.extend(tag);
+    let cipher = iroha_crypto::Sm4Key::new(key);
+    let ciphertext = if gcm {
+        let (mut bytes, tag) = cipher.encrypt_gcm(&nonce, aad, plain).unwrap();
+        bytes.extend(tag);
+        bytes
+    } else {
+        let (mut bytes, tag) = cipher.encrypt_ccm(&nonce, aad, plain, 8).unwrap();
+        bytes.extend(tag);
+        bytes
+    };
+    let seal = if gcm { 0x60000092 } else { 0x60000094 };
+    let open = if gcm { 0x62000093 } else { 0x62000095 };
     let mut damaged = ciphertext.clone();
     *damaged.last_mut().unwrap() ^= 1;
     for (call, source, expected) in [
-        (0x60000094, plain.as_slice(), 14),
-        (0x62000095, ciphertext.as_slice(), 14),
-        (0x62000095, damaged.as_slice(), 15),
+        (seal, plain.as_slice(), 14),
+        (open, ciphertext.as_slice(), 14),
+        (open, damaged.as_slice(), 15),
     ] {
         let literals: Vec<_> = [key.as_slice(), nonce.as_slice(), aad.as_slice(), source]
             .into_iter()
@@ -272,8 +281,14 @@ fn main() -> io::Result<()> {
         cases += 1;
         signed_case(image, gas, mutation, cases)
     };
-    if std::env::args().nth(1).as_deref() == Some("--sm4-ccm") {
-        signed_ccm(&original, &end, &mut run)?;
+    let selected = std::env::args().nth(1);
+    if matches!(selected.as_deref(), Some("--sm4-ccm" | "--sm4-gcm")) {
+        signed_aead(
+            selected.as_deref() == Some("--sm4-gcm"),
+            &original,
+            &end,
+            &mut run,
+        )?;
         io::stdout().write_all(&0u64.to_le_bytes())?;
         eprintln!("{cases}");
         return Ok(());
@@ -329,7 +344,8 @@ fn main() -> io::Result<()> {
                 run(&image, budget, expected)?;
             }
         }
-        signed_ccm(&original, &end, &mut run)?;
+        signed_aead(false, &original, &end, &mut run)?;
+        signed_aead(true, &original, &end, &mut run)?;
         let publish_then_measure = [
             vec![0x340a0000, 0x600000e0, 0x62000077, 0x20050a00],
             end.to_vec(),

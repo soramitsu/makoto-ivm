@@ -46,6 +46,7 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
+    selected.add_argument("--sm4-gcm", action="store_true", help="run signed GCM calls and gas controls")
     args = parser.parse_args()
     root = args.iroha.resolve(strict=True)
     ivm = args.ivm_rlib.resolve(strict=True)
@@ -72,7 +73,8 @@ def main():
             cmd += ["--extern", f"{name}={path}"]
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
-        stock = subprocess.run([binary, *(["--sm4-ccm"] if args.sm4_ccm else [])], capture_output=True)
+        selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        stock = subprocess.run([binary, *selection], capture_output=True)
         if stock.returncode:
             raise ValueError(stock.stderr.decode())
         wanted = int(stock.stderr.splitlines()[-1])

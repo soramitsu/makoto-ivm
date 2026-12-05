@@ -20,6 +20,7 @@ def main():
     selected.add_argument("--signature-opcodes", action="store_true", help="exercise the direct signature instructions")
     selected.add_argument("--signatures", action="store_true", help="exercise the three VERIFY_SIGNATURE schemes")
     selected.add_argument("--sm4-ccm", action="store_true", help="exercise SM4 CCM seal and open")
+    selected.add_argument("--sm4-gcm", action="store_true", help="exercise SM4 GCM seal and open")
     args = parser.parse_args()
     rust_ivm = args.ivm_rlib.resolve(strict=True)
     compiler = args.kamotsu.resolve(strict=True)
@@ -41,6 +42,8 @@ def main():
         selection = ["--signature-opcodes"] if args.signature_opcodes else ["--signatures"] if args.signatures else []
         if args.sm4_ccm:
             selection = ["--sm4-ccm"]
+        if args.sm4_gcm:
+            selection = ["--sm4-gcm"]
         stock = subprocess.run([oracle, *selection], check=True, capture_output=True)
         count = int(stock.stderr.splitlines()[-1])
         for name, run in [

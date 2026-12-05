@@ -422,7 +422,7 @@ fn execute(
             }
             if !host_enabled
                 || (number != signature_syscall::NUMBER
-                    && !baseline_host::handles_ccm(number)
+                    && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
@@ -442,7 +442,7 @@ fn execute(
                     &view,
                 );
                 value
-            } else if baseline_host::handles_ccm(number) {
+            } else if baseline_host::handles_sm4_aead(number) {
                 let args = [
                     argument,
                     reg(&machine, 11),
@@ -450,7 +450,7 @@ fn execute(
                     reg(&machine, 13),
                     reg(&machine, 14),
                 ];
-                baseline_host::sm4_ccm_call(
+                baseline_host::sm4_aead_call(
                     number,
                     args,
                     machine.gas - price,

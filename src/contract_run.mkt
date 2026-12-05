@@ -52,7 +52,7 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize) -> Stage {
                 return Stage::Bytecode;
             }
             if n != signature_syscall::NUMBER
-                && !baseline_host::handles_ccm(n)
+                && !baseline_host::handles_sm4_aead(n)
                 && !value_syscall::handles(n)
                 && !digest_syscall::handles(n)
                 && !baseline_host::handles(n) {

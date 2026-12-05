@@ -4,7 +4,7 @@ use ivm::{IVM, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
 use std::io::{self, Write};
 
 mod signature_cases;
-mod ccm_cases;
+mod sm4_cases;
 
 const HALT: u32 = 0x4900_0000;
 const PUBLISH: u32 = 0x6000_00e0;
@@ -132,8 +132,8 @@ fn main() -> io::Result<()> {
         cases: 0,
     };
     let selection = std::env::args().nth(1);
-    if selection.as_deref() == Some("--sm4-ccm") {
-        ccm_cases::run(&mut o)?;
+    if matches!(selection.as_deref(), Some("--sm4-gcm" | "--sm4-ccm")) {
+        if selection.as_deref()==Some("--sm4-gcm") { sm4_cases::run_gcm(&mut o)?; } else { sm4_cases::run(&mut o)?; }
         eprintln!("{}", o.cases);
         return Ok(());
     }

@@ -146,3 +146,18 @@ pub fn sm4_ccm_call(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+/// Identify the four baseline SM4 authenticated encryption operations.
+pub fn handles_sm4_aead(number: u32) -> bool;
+
+/// Quote, authenticate and execute SM4-GCM or SM4-CCM with the ordinary guest registers.
+pub fn sm4_aead_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

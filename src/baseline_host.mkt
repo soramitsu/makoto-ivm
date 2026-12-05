@@ -1065,8 +1065,79 @@ pub fn handles_ccm(number: u32) -> bool {
     number == 0x94 || number == 0x95
 }
 
-fn ccm_tag(
-    cipher: &sm4_ccm::Cipher,
+pub fn handles_sm4_aead(number: u32) -> bool {
+    number == 0x92 || number == 0x93 || handles_ccm(number)
+}
+
+fn gcm_context(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    nonce_len: usize,
+    aad: usize,
+    size: usize,
+) -> Option<sm4_gcm::Cipher> {
+    if nonce_len != 12 {
+        return None;
+    }
+    let mut iv = [0u8; 12];
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        iv[i] = nonce[i];
+        i += 1;
+    }
+    sm4_gcm::start(&key, &iv, aad, size)
+}
+
+fn aead_tag(
+    ccm: Option<sm4_ccm::Cipher>,
+    gcm: Option<sm4_gcm::Cipher>,
+    aad: &[u8],
+    a: usize,
+    data: &[u8],
+    d: usize,
+    opening: bool,
+) -> Option<[u8; 16]> {
+    match ccm {
+        Some(c) => sm4_ccm::tag(&c, &aad, a, &data, d, opening),
+        None => match gcm {
+            Some(g) => sm4_gcm::tag(&g, &aad, a, &data, d, opening),
+            None => None,
+        },
+    }
+}
+
+fn tag_matches(ccm: Option<sm4_ccm::Cipher>, tag: &[u8; 16], wire: &[u8], start: usize) -> bool {
+    match ccm {
+        Some(c) => sm4_ccm::verify_tag(&c, &tag, &wire, start),
+        None => sm4_gcm::verify_tag(&tag, &wire, start),
+    }
+}
+
+fn apply_aead(
+    ccm: Option<sm4_ccm::Cipher>,
+    gcm: Option<sm4_gcm::Cipher>,
+    backing: &mut [u8],
+    offset: usize,
+) -> bool {
+    match ccm {
+        Some(c) => {
+            let applied = sm4_ccm::apply_keystream(&c, &mut backing, offset);
+            applied
+        }
+        None => match gcm {
+            Some(g) => {
+                let applied = sm4_gcm::apply_keystream(&g, &mut backing, offset);
+                applied
+            }
+            None => false,
+        },
+    }
+}
+fn guest_aead_tag(
+    ccm: Option<sm4_ccm::Cipher>,
+    gcm: Option<sm4_gcm::Cipher>,
     aad: Value,
     data: Value,
     image: &[u8],
@@ -1077,17 +1148,17 @@ fn ccm_tag(
     let d = data.first + 7;
     if aad.literal {
         if data.literal {
-            return sm4_ccm::tag(&cipher, &image, a, &image, d, opening);
+            return aead_tag(ccm, gcm, &image, a, &image, d, opening);
         }
-        return sm4_ccm::tag(&cipher, &image, a, &backing, d, opening);
+        return aead_tag(ccm, gcm, &image, a, &backing, d, opening);
     }
     if data.literal {
-        return sm4_ccm::tag(&cipher, &backing, a, &image, d, opening);
+        return aead_tag(ccm, gcm, &backing, a, &image, d, opening);
     }
-    sm4_ccm::tag(&cipher, &backing, a, &backing, d, opening)
+    aead_tag(ccm, gcm, &backing, a, &backing, d, opening)
 }
 
-fn copy_ccm_payload(data: Value, size: usize, image: &[u8], backing: &mut [u8], offset: usize) {
+fn copy_aead_payload(data: Value, size: usize, image: &[u8], backing: &mut [u8], offset: usize) {
     let first = data.first + 7;
     // A later host allocation can overlap guest-preloaded INPUT. Preserve its
     // complete initialized bytes while moving the payload to the result slot.
@@ -1121,8 +1192,34 @@ pub fn sm4_ccm_call(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    host.fault = Failure::Clear;
     if !handles_ccm(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let executed = sm4_aead_call(
+        number,
+        args,
+        budget,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    executed
+}
+
+pub fn sm4_aead_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if !handles_sm4_aead(number) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
     let header = quoted_blob(args[0], true, &mut host, &space, &backing, &image, &view);
@@ -1178,8 +1275,9 @@ pub fn sm4_ccm_call(
             if err == Failure::Workspace { 0u64 } else { quote },
         );
     }
-    let width = if args[4] == 0 { 16u64 } else { args[4] };
-    let opening = number == 0x95;
+    let gcm = number == 0x92 || number == 0x93;
+    let width = if gcm || args[4] == 0 { 16u64 } else { args[4] };
+    let opening = number == 0x93 || number == 0x95;
     if width < 4
         || width > 16
         || width % 2 != 0
@@ -1194,20 +1292,20 @@ pub fn sm4_ccm_call(
     let mut nonce = [0u8; 13];
     copy_blob(&mut key, key_blob, &backing, &image);
     copy_blob(&mut nonce, nonce_blob, &backing, &image);
-    let cipher = match sm4_ccm::start(
-        &key,
-        &nonce,
-        nonce_blob.length,
-        aad.length,
-        size,
-        width as usize,
-    ) {
-        Some(c) => c,
-        None => {
-            return effect(quote, true, 0);
-        }
+    let ccm = if gcm {
+        None
+    } else {
+        sm4_ccm::start(&key, &nonce, nonce_blob.length, aad.length, size, width as usize)
     };
-    let tag = match ccm_tag(&cipher, aad, data, &image, &backing, opening) {
+    let gcm_ctx = if gcm {
+        gcm_context(&key, &nonce, nonce_blob.length, aad.length, size)
+    } else {
+        None
+    };
+    if ccm == None && gcm_ctx == None {
+        return effect(quote, true, 0);
+    }
+    let tag = match guest_aead_tag(ccm, gcm_ctx, aad, data, &image, &backing, opening) {
         Some(t) => t,
         None => {
             return pointer_failure(&mut host, Failure::Workspace, 0);
@@ -1216,9 +1314,9 @@ pub fn sm4_ccm_call(
     if opening {
         let tag_at = data.first + 7 + size;
         let valid = if data.literal {
-            sm4_ccm::verify_tag(&cipher, &tag, &image, tag_at)
+            tag_matches(ccm, &tag, &image, tag_at)
         } else {
-            sm4_ccm::verify_tag(&cipher, &tag, &backing, tag_at)
+            tag_matches(ccm, &tag, &backing, tag_at)
         };
         if !valid {
             return effect(quote, true, 0);
@@ -1233,8 +1331,8 @@ pub fn sm4_ccm_call(
         }
     };
     let start = place.dest + 7;
-    copy_ccm_payload(data, size, &image, &mut backing, start);
-    let transformed = sm4_ccm::apply_keystream(&cipher, &mut backing, start);
+    copy_aead_payload(data, size, &image, &mut backing, start);
+    let transformed = apply_aead(ccm, gcm_ctx, &mut backing, start);
     assert transformed;
     if !opening {
         let mut i: usize = 0;

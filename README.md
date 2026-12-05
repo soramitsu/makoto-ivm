@@ -86,8 +86,10 @@ Run `conformance/compare_contracts.py --arguments` with the same Iroha, stock IV
 
 The invocation owner binds block height and deterministic time in milliseconds with `baseline_host::set_block_context`. Signed contracts and standalone programs read these values via `SYSVAR_BLOCK_HEIGHT`, `SYSVAR_BLOCK_TIME_MS` and `CURRENT_TIME_MS`. Each scalar read reserves 16 gas in addition to the instruction price. An unset context supplies zero for both fields.
 
-## SM4-CCM host calls
+## SM4 authenticated encryption host calls
 
 A signed baseline contract or generic image can call `SM4_CCM_SEAL` and `SM4_CCM_OPEN` with ordinary Blob pointers in r10–r13 and the tag selector in r14. The host charges 64 plus the AAD and data byte lengths. It authenticates both writable guest memory and admitted literal data before allocating the result. Sealing appends the selected tag to the ciphertext. Opening returns a plaintext Blob after successful authentication. Invalid key, nonce, tag width or authentication returns zero. Invalid pointer envelopes raise the stock fault. The registry and access checks for an invoking ledger remain with the contract execution owner.
 
 Run `conformance/compare_literals.py --sm4-ccm` and `conformance/compare_contracts.py --sm4-ccm` with the compiler and stock IVM paths from the preceding sections to compare both Makoto backends against original Rust programs.
+
+`SM4_GCM_SEAL` and `SM4_GCM_OPEN` use a 12-byte nonce and 16-byte tag. Both modes use the same Blob and gas rules. GCM ignores the CCM tag selector in r14. The host authenticates every supplied tag byte before releasing plaintext. Run both comparison commands with `--sm4-gcm` to replay the GCM controls and their complete guest results.
