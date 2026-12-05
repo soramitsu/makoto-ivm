@@ -11,7 +11,16 @@ use pointer_abi::Kind;
 /// Invocation-owned state for the standalone default host. The caller supplies the published
 /// byte buffer; only the prefix ending at output_used is visible as committed host output.
 pub struct State {
+    /// Host-owned public input registry in the caller-owned publication buffer beyond guest output.
+    pub public_input_start: usize,
+    pub public_input_end: usize,
+    pub core_input_context: bool,
+    pub trigger_value_end: usize,
+    pub register_cache: register_tree::Cache,
     pub ledger: Queue,
+    pub accounts: account_frame_cache::Cache,
+    pub balance: balance_query::View,
+    pub transfer_query: ledger_policy::Query,
     authority: [u8; 32],
     authority_bound: bool,
     block_height: u64,
@@ -19,6 +28,7 @@ pub struct State {
     chain_id: [u8; 128],
     chain_id_len: usize,
     contract_address: [u8; 60],
+    contract_prefix: [u8; 68],
     address_bound: bool,
     selector: [u8; 64],
     selector_len: usize,
@@ -29,6 +39,8 @@ pub struct State {
     pub fault: Failure,
     /// Original u32 argument on a direct UnknownSyscall failure.
     pub fault_syscall: u32,
+    /// PointerAbiFaultV1 on a nonstaged typed codec failure.
+    pub pointer_fault: u8,
     /// Most recent completed staged numeric call (number zero before the first such invocation).
     pub staged: StagedGas,
     /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
@@ -50,6 +62,14 @@ pub enum Failure {
     HostOutputBudgetExceeded,
     UnknownSyscall,
     NumericFault,
+    DecodeError,
+    PermissionDenied,
+    RegisterOutOfBounds,
+    MemoryOutOfBounds,
+    MemoryAccess,
+    /// The admitted schema needs a codec supplied by the invocation owner.
+    SchemaUnavailable,
+    NotImplemented,
 }
 
 /// Completed stage debits, with the stable Rust phase tag for an unfunded stage.
@@ -64,6 +84,7 @@ pub struct StagedGas {
     /// Rust NumericFaultV1 tag for a trapped or recovered arithmetic-domain failure.
     pub numeric_fault: u8,
     pub arithmetic: u64,
+    pub normalization: u64,
     pub output_serialization: u64,
     pub exhausted_phase: u8,
 }
@@ -106,6 +127,9 @@ pub fn has_chain_id(host: &State) -> bool;
 /// Identity sysvars allowed in a deployed contract, under the original Rust v1 policy.
 pub const SYSVAR_CONTRACT_ADDRESS: u32 = 0x010024;
 pub const SYSVAR_ENTRYPOINT: u32 = 0x010025;
+
+/// Check an exact canonical V1 contract address independently of invocation state.
+pub fn valid_contract_address(address: &[u8; 60]) -> bool;
 
 /// Supply the canonical contract address already bound to this code by the invoking ledger.
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool;
@@ -257,3 +281,81 @@ pub fn int_scalar_call(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+pub fn new_meter(number: u32) -> StagedGas;
+
+pub fn numeric_charge(meter: &StagedGas) -> u64;
+
+pub fn debit_numeric(meter: &mut StagedGas, budget: u64, phase: u8, amount: u64) -> bool;
+
+pub fn operand_failure(host: &mut State, meter: StagedGas) -> Effect;
+
+pub fn pointer_failure(host: &mut State, reason: Failure, charge: u64) -> Effect;
+
+pub fn effect(charge: u64, writes: bool, value: u64) -> Effect;
+
+pub fn owned(host: &State, pointer: u64, width: usize) -> bool;
+
+pub fn publish_bytes(
+    source: &[u8],
+    first: usize,
+    length: usize,
+    quote: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect;
+
+pub fn quoted_value(
+    pointer: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value>;
+
+pub fn authenticate_value(
+    blob: &mut Value,
+    pointer: u64,
+    space: &Layout,
+    backing: &[u8],
+) -> Failure;
+
+pub fn read_numeric_value(
+    pointer: u64,
+    kind: u16,
+    budget: u64,
+    meter: &mut StagedGas,
+    host: &State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+    value: &mut SignedInt,
+    scale: &mut u32,
+) -> bool;
+
+#[derive(Copy)]
+pub struct Slot {
+    address: u64,
+    pub dest: usize,
+    spill: bool,
+    next: usize,
+}
+
+pub fn slot(length: usize, host: &mut State, space: &Layout, backing: &[u8]) -> Option<Slot>;
+pub fn commit_slot(place: Slot, quote: u64, host: &mut State) -> Effect;
+
+/// Allocate an aligned heap extent through the invocation-owned bump pointer.
+pub fn reserve_heap_bytes(host: &mut State, space: &Layout, length: usize) -> Option<u64>;
+
+/// Resolve a logical durable key against the authenticated address of this host invocation.
+pub fn state_key(
+    host: &State,
+    path: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    used: &mut usize,
+) -> state_namespace::Status;

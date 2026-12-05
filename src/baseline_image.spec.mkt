@@ -8,6 +8,7 @@ use byteorder::Endian;
 pub struct View {
     header: usize,
     directory: usize,
+    code_bytes: usize,
     first: usize,
     end: usize,
     count: usize,
@@ -34,6 +35,8 @@ pub struct Literal {
 
 /// Adapt a caller-admitted raw executable extent to the same address space.
 pub fn raw(used: usize) -> View;
+/// Exact extent loaded at guest address zero. Excludes header and unused caller capacity.
+pub fn memory_bytes(view: &View) -> usize;
 /// Re-read the stock baseline fixed header, generic directory over the original bytes.
 pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus;
 /// Read a checked descriptor from the supplied view. The owner must keep the image unchanged.

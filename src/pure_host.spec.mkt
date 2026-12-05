@@ -1,0 +1,41 @@
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+
+pub enum Family {
+    Other,
+    Numeric,
+    JsonGetter,
+    ScalarText,
+    JsonFrame,
+    JsonSetter,
+    TypedData,
+    SchemaCodec,
+    Name,
+    Diagnostics,
+    Sm2,
+    PublicInput,
+    RegisterMerkle,
+    MemoryMerkle,
+    StandaloneProof,
+}
+/// Classify families shared by the signed-entry preflight and baseline interpreter.
+/// Only standalone programs can use the default host's proof fallback.
+pub fn classify(number: u32, standalone: bool) -> Family;
+/// Dispatch from the original six operand registers, immutable code and invocation-owned memory.
+/// The register-proof syscall also commits the first 32 public register values.
+pub fn call(
+    family: Family,
+    number: u32,
+    regs: &[u64; 256],
+    budget: u64,
+    deployed: bool,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    published: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

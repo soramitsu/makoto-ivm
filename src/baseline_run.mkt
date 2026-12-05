@@ -1,3 +1,4 @@
+use pure_host::Family;
 use vector_instructions::VectorFault;
 use crypto_instructions::Outcome;
 pub fn start(gas: u64) -> Machine {
@@ -424,7 +425,7 @@ fn execute(
             if machine.gas < price {
                 return Stop::OutOfGas;
             }
-            let number = if op == 96 { word & 255 } else { word & 0xffffff };
+            let number = instruction_fetch::syscall_number(word);
             let deployed_identity = deployed_entry
                 && baseline_host::has_contract_address(&host)
                 && baseline_host::identity_sysvar(number)
@@ -452,14 +453,22 @@ fn execute(
                 machine.assertion_failed = number == baseline_host::ABORT || deployed_entry;
                 return terminal_stop(&machine);
             }
-            let ledger_depth = number == ledger_instruction::SET_EXECUTION_DEPTH
+            let ledger_call = (number == ledger_instruction::SET_EXECUTION_DEPTH
+                || ledger_supply::handles(number)
+                || number == 0x2c)
                 && !deployed_entry
                 && ledger_instruction::enabled(&host.ledger);
+            let balance_read = number == 0xf9
+                && !deployed_entry
+                && ledger_instruction::enabled(&host.ledger);
+            let family = pure_host::classify(number, !deployed_entry);
             if !host_enabled
                 || (number != signature_syscall::NUMBER
-                    && !ledger_depth
+                    && !balance_read
+                    && !ledger_call
                     && !deployed_identity
                     && number != baseline_host::SYSVAR_CHAIN_ID
+                    && family == Family::Other
                     && !baseline_host::int_scalar_result(number)
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::handles_sm4_aead(number)
@@ -473,7 +482,61 @@ fn execute(
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if baseline_host::int_scalar_result(number) {
+            let change = if balance_read {
+                let operands = [argument, reg(&machine, 11)];
+                ledger_balance::call(
+                    operands,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
+            } else if ledger_call && number == 0x2c {
+                let operands = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                ];
+                ledger_transfer::call(
+                    operands,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                )
+            } else if ledger_call && ledger_supply::handles(number) {
+                let operands = [argument, reg(&machine, 11), reg(&machine, 12)];
+                ledger_supply::call(
+                    number,
+                    operands,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                )
+            } else if family != Family::Other {
+                pure_host::call(
+                    family,
+                    number,
+                    &machine.registers,
+                    machine.gas - price,
+                    deployed_entry,
+                    &mut host,
+                    &mut space,
+                    &mut backing,
+                    &published,
+                    &code,
+                    &view,
+                )
+            } else if baseline_host::int_scalar_result(number) {
                 let args = [
                     argument,
                     reg(&machine, 11),
@@ -549,7 +612,7 @@ fn execute(
                 );
                 invoked
             };
-            if host.fault == Failure::Workspace {
+            if host.fault == Failure::Workspace || host.fault == Failure::SchemaUnavailable {
                 return Stop::HostFault;
             }
             machine.gas -= price;
@@ -562,7 +625,9 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) || baseline_host::int_projection(number) {
+                if baseline_host::int_constructor(number)
+                    || baseline_host::int_projection(number)
+                    || (family == Family::Numeric && !decimal_host::comparison(number)) {
                     store(&mut machine, 11, host.staged.numeric_fault as u64);
                 }
             }

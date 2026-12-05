@@ -3,8 +3,18 @@ use ivm::pointer_abi::{PointerType, encode_tlv};
 use ivm::{IVM, IvmProfileId, Memory, ProgramMetadata, VMError, VmTrap};
 use std::io::{self, Write};
 
+mod standalone_proof_cases;
+mod register_merkle_cases;
+mod memory_merkle_cases;
+#[cfg(ledger_inputs)]
+mod core_input_cases;
+#[cfg(ledger_inputs)]
+mod core_input_context;
+mod public_input_cases;
+mod debug_cases;
 mod digest_cases;
 mod signature_cases;
+mod sm2_cases;
 mod sm4_cases;
 
 const HALT: u32 = 0x4900_0000;
@@ -53,6 +63,10 @@ fn image_with_literals(words: &[u32], data: &[(u8, Vec<u8>)]) -> Vec<u8> {
 
 struct Oracle<W> {
     out: W,
+    public_inputs: bool,
+    proof_output: bool,
+    memory_proof: bool,
+    core_inputs: u64,
     cases: usize,
 }
 impl<W: Write> Oracle<W> {
@@ -64,6 +78,9 @@ impl<W: Write> Oracle<W> {
         heap: u64,
     ) -> io::Result<(u64, u64)> {
         let mut vm = IVM::new(100);
+        #[cfg(ledger_inputs)]
+        if self.core_inputs != 0 {vm.set_host(core_input_context::configured(self.core_inputs));}
+        if self.public_inputs { vm.set_host(public_input_cases::configured()); }
         vm.memory.set_heap_max_limit(heap.max(256)).unwrap();
         vm.memory.set_heap_limit(heap).unwrap();
         vm.set_gas_limit(gas);
@@ -76,7 +93,12 @@ impl<W: Write> Oracle<W> {
         }) {
             Ok(()) => 0,
             Err(VMError::Trap(VmTrap::OutOfGas)) => 4,
+            Err(ref e) if matches!(e.unmetered_trap(),Some(VmTrap::NotImplemented {syscall:0xf6})) => 27,
+            Err(VMError::Trap(VmTrap::MemoryOutOfBounds)) => 28,
+            Err(VMError::Trap(VmTrap::RegisterOutOfBounds)) => 25,
+            Err(VMError::Trap(VmTrap::PrivacyViolation)) => 26,
             Err(VMError::Trap(VmTrap::OutOfMemory)) => 10,
+            Err(VMError::Trap(VmTrap::PermissionDenied)) => 22,
             Err(VMError::Trap(VmTrap::NoritoInvalid)) => 20,
             Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { .. })) => 17,
             Err(VMError::Trap(VmTrap::UnknownSyscall(_))) => 9,
@@ -90,7 +112,7 @@ impl<W: Write> Oracle<W> {
         let fields = [
             artifact.len() as u64,
             gas,
-            input as u64,
+            (input as u64) | ((self.public_inputs as u64) << 63) | ((self.proof_output as u64) << 62) | ((self.memory_proof as u64) << 61) | (1 << 60) | (self.core_inputs << 58),
             heap,
             status,
             vm.pc(),
@@ -110,11 +132,17 @@ impl<W: Write> Oracle<W> {
         }
         self.out.write_all(artifact)?;
         // Compare all materialized allocation bytes and untouched bytes in each resident window.
-        let windows = if artifact.len() > 512 {
+        if self.proof_output { self.out.write_all(&(vm.memory.output_used_len() as u64).to_le_bytes())?; }
+        // This corpus selects only the low-bank registers. Check every other word too.
+        assert!((32..256).all(|r| vm.register(r) == 0));
+        for r in 0..32 { self.out.write_all(&vm.register(r).to_le_bytes())?; }
+        let mut windows = if artifact.len() > 512 {
             vec![(INPUT, 65_536), (HEAP, heap as usize)]
         } else {
             vec![(INPUT, 160), (INPUT + 65_408, 128), (HEAP, heap as usize)]
         };
+        if self.memory_proof { windows.extend([(Memory::OUTPUT_START,32768),(Memory::STACK_START,65536)]); }
+        else if self.proof_output { windows.extend([(Memory::OUTPUT_START,256),(Memory::OUTPUT_START+32736,32)]); }
         for (start, width) in windows {
             let mut data = vec![0; width];
             if width > 0 {
@@ -131,8 +159,49 @@ fn main() -> io::Result<()> {
     let mut o = Oracle {
         out: io::stdout().lock(),
         cases: 0,
+        public_inputs: false,
+        proof_output: false,
+        memory_proof: false,
+        core_inputs: 0,
     };
     let selection = std::env::args().nth(1);
+    #[cfg(ledger_inputs)]
+    if selection.as_deref()==Some("--core-inputs") {
+        core_input_cases::run(&mut o)?;
+        eprintln!("{}",o.cases);
+        return Ok(());
+    }
+    if selection.as_deref()==Some("--memory-merkle") {
+        memory_merkle_cases::run(&mut o)?;
+        eprintln!("{}",o.cases);
+        return Ok(());
+    }
+    if selection.as_deref()==Some("--standalone-proof") {
+        standalone_proof_cases::run(&mut o)?;
+        eprintln!("{}",o.cases);
+        return Ok(());
+    }
+    if selection.as_deref() == Some("--register-merkle") {
+        register_merkle_cases::run(&mut o)?;
+        eprintln!("{}",o.cases);
+        return Ok(());
+    }
+    if selection.as_deref() == Some("--public-inputs") {
+        o.public_inputs = true;
+        public_input_cases::run(&mut o)?;
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
+    if selection.as_deref() == Some("--sm2") {
+        sm2_cases::run(&mut o)?;
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
+    if selection.as_deref() == Some("--debug") {
+        debug_cases::run(&mut o)?;
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
     if selection.as_deref() == Some("--digests") {
         digest_cases::run(&mut o)?;
         eprintln!("{}", o.cases);

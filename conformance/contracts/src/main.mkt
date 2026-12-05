@@ -44,7 +44,29 @@ fn fill(out: &mut [u8], used: usize) -> bool
     true
 }
 
-fn check_machine(
+fn input_mode(name: &[u8], used: usize) -> u64 {
+    let fired = b"fired";
+    let absent = b"no_event";
+    if used > name.len() || (used != fired.len() && used != absent.len()) {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < used
+        decreases used - i
+    {
+        if used == fired.len() {
+            if name[i] != fired[i] {
+                return 0;
+            }
+        } else if name[i] != absent[i] {
+            return 0;
+        }
+        i += 1;
+    }
+    if used == fired.len() { 2u64 } else { 1u64 }
+}
+
+fn check_with_output(
     image: &[u8],
     manifest: &[u8],
     name: &[u8],
@@ -53,12 +75,19 @@ fn check_machine(
     hash: &[u8; 32],
     fields: &[u64; 16],
     memory: &mut [u8],
+    output: &mut [u8],
 ) -> bool
     uses io
 {
     let mut space = baseline_memory::windowed_layout(fields[3], 256, false);
     let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
-    let input = baseline_memory::add_window(&mut space, 0x200000, 160);
+    let mode = input_mode(&name, fields[2] as usize);
+    let core = mode != 0;
+    let input = baseline_memory::add_window(
+        &mut space,
+        0x200000,
+        if core { 256usize } else { 160usize },
+    );
     if !heap || !input {
         return false;
     }
@@ -69,7 +98,36 @@ fn check_machine(
     if !bound {
         return false;
     }
-    let mut output = [0u8; 1];
+    if core {
+        let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        // The pinned signed fixture has one Unit callable. Verify the exact child
+        // binding separately from executing the ordinary signed entry below.
+        let target = protected_call::Target { code_hash: hash, entrypoint: 0 };
+        let mut selected = contract_binding::Selected { after_interface: 0, cycles: 0 };
+        let accepted = protected_call::bind_unit(
+            &target,
+            &address,
+            &address,
+            &hash,
+            &image,
+            fields[0] as usize,
+            &manifest,
+            fields[1] as usize,
+            &key,
+            &signature,
+            &name,
+            fields[2] as usize,
+            &mut selected,
+        );
+        if accepted != Binding::Accepted {
+            return false;
+        }
+        let attached = baseline_host::set_contract_address(&mut host, &address);
+        let configured = public_input_fixture::install(mode, &mut host, &mut output);
+        if !attached || !configured {
+            return false;
+        }
+    }
     let mut vm = baseline_run::start_with_memory(fields[3], &space);
     let invocation = contract_run::run(
         &image,
@@ -115,6 +173,10 @@ fn check_machine(
         && host.fault == Failure::QuoteExceeded
         && host.actual == 32 {
         12 + host.quoted
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::PermissionDenied {
+        402
     } else if invocation.stage == Stage::InvalidResult {
         10
     } else if invocation.binding == Binding::BadSignature {
@@ -168,6 +230,46 @@ fn check_machine(
     true
 }
 
+fn check_machine(
+    image: &[u8],
+    manifest: &[u8],
+    name: &[u8],
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    hash: &[u8; 32],
+    fields: &[u64; 16],
+    memory: &mut [u8],
+) -> bool
+    uses io
+{
+    if input_mode(&name, fields[2] as usize) != 0 {
+        let mut output = [0u8; 33500];
+        return check_with_output(
+            &image,
+            &manifest,
+            &name,
+            &key,
+            &signature,
+            &hash,
+            &fields,
+            &mut memory,
+            &mut output,
+        );
+    }
+    let mut output = [0u8; 1];
+    check_with_output(
+        &image,
+        &manifest,
+        &name,
+        &key,
+        &signature,
+        &hash,
+        &fields,
+        &mut memory,
+        &mut output,
+    )
+}
+
 fn main() -> u8
     uses io
 {
@@ -199,7 +301,7 @@ fn main() -> u8
         let mut key = [0u8; 32];
         let mut sig = [0u8; 64];
         let mut hash = [0u8; 32];
-        let mut ram = [0u8; 176];
+        let mut ram = [0u8; 272];
         let a = fill(&mut image, length as usize);
         let b = fill(&mut frame, fields[1] as usize);
         let c = fill(&mut name, fields[2] as usize);
@@ -215,8 +317,11 @@ fn main() -> u8
             println();
             return 3;
         }
-        let mut expected = [0u8; 176];
-        let got = fill(&mut expected, 176);
+        let mut expected = [0u8; 272];
+        let got = fill(
+            &mut expected,
+            if input_mode(&name, fields[2] as usize) != 0 { 272usize } else { 176usize },
+        );
         if !got || ram != expected {
             print_uint(count + 1);
             println();

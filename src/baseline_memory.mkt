@@ -405,10 +405,9 @@ pub fn load_bytes(
     }
     true
 }
-pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool {
+pub fn check_store(space: &mut Layout, address: u64, n: usize, backing_len: usize) -> bool {
     space.fault = Fault::Clear;
     space.fault_address = 0;
-    let n = bytes.len();
     if n == 0 {
         return true;
     }
@@ -424,10 +423,16 @@ pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: 
     if output && address - 0x210000 < (space.output_used as u64) {
         return block_fault(&mut space, Fault::WriteViolation, address);
     }
-    let ok = mapped(&mut space, address, n, backing.len());
-    if !ok {
-        return false;
+    mapped(&mut space, address, n, backing_len)
+}
+
+pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    let ok = check_store(&mut space, address, n, backing.len());
+    if !ok || n == 0 {
+        return ok;
     }
+    let output = address >= 0x210000 && address < 0x218000;
     let mut i: usize = 0;
     while i < n
         decreases n - i

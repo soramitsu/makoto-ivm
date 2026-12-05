@@ -2,8 +2,12 @@ pub fn segment(view: &View) -> Segment {
     Segment { header: view.header, first: view.first, cycles: view.cycles }
 }
 
+pub fn memory_bytes(view: &View) -> usize {
+    view.code_bytes
+}
+
 pub fn raw(used: usize) -> View {
-    View { header: 0, directory: 0, first: 0, end: used, count: 0, cycles: 0 }
+    View { header: 0, directory: 0, code_bytes: used, first: 0, end: used, count: 0, cycles: 0 }
 }
 
 pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus {
@@ -26,6 +30,7 @@ pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus {
         }
     };
     out.header = 49;
+    out.code_bytes = used - 49;
     out.directory = 49;
     out.first = section.code_start - 49;
     out.end = section.data_end;
@@ -51,6 +56,7 @@ pub fn contract(
     );
     if status == LiteralStatus::Checked {
         out.header = 49;
+        out.code_bytes = used - 49;
         out.directory = after_interface;
         out.first = section.code_start - 49;
         out.end = section.data_end;

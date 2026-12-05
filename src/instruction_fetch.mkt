@@ -36,3 +36,7 @@ fn fetch_preserves_little_endian_words_and_low_fault_addresses() {
         && !extent.valid
         && extent.fault_address == 0;
 }
+
+pub fn syscall_number(word: u32) -> u32 {
+    if word >> 24 == 0x60 { word & 255 } else { word & 0xffffff }
+}

@@ -48,6 +48,8 @@ fn code(outcome: Stop) -> u64 {
         Stop::VectorDisabled => 18,
         Stop::RegisterOutOfBounds => 19,
         Stop::InvalidVectorLength => 20,
+        Stop::AssertionFailed => 21,
+        Stop::InstructionReady => 22,
     }
 }
 

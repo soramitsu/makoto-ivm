@@ -4,15 +4,16 @@ use ivm::{IvmProfileId, Memory, VMError, VmTrap};
 use std::io::{self, Write};
 
 fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Result<()> {
-    let verified = if mutation == 9 || mutation == 17 {
+    let verified = if mutation == 9 || mutation == 17 || mutation == 20 {
         let reason =
             ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap_err();
-        if mutation == 9 {
+        if mutation == 9 || mutation == 20 {
+            let syscall = if mutation == 9 { "0x0000fe" } else { "0x0000a9" };
             assert!(
                 reason
                     .to_string()
-                    .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
+                    .contains(&format!("under-reports transitively reachable Dynamic syscall {syscall}"))
             );
         } else {
             let mut refused = ivm::IVM::new(gas);
@@ -39,7 +40,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     )
     .unwrap();
     let mut manifest = verified.manifest.clone();
-    if mutation == 9 || mutation == 17 {
+    if mutation == 9 || mutation == 17 || mutation == 20 {
         manifest.code_hash = Some(ivm::contract_code_hash(image));
     }
     if mutation == 6 {
@@ -54,6 +55,8 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     let mut hash = ivm::contract_code_hash(image).as_ref().to_vec();
     let mut bytes = image.to_vec();
     let mut name = b"run".to_vec();
+    if mutation == 18 { name = b"fired".to_vec(); }
+    if mutation == 19 { name = b"no_event".to_vec(); }
     match mutation {
         1 => signature[39] ^= 1,
         2 => {
@@ -75,6 +78,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(gas);
     vm.set_host(host);
+    #[cfg(ledger_inputs)]
+    if mutation == 18 || mutation == 19 {
+        vm.set_host(core_input_context::configured(if mutation == 18 { 2 } else { 1 }));
+    }
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
     vm.set_gas_limit(gas);
@@ -113,7 +120,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             assert!(selected.select_entrypoint("absent").is_err());
             6
         }
-        9 => 9,
+        9 | 20 => 9,
         17 => 400,
         8 => {
             // Standalone Rust lacks live verifier authority. It first validates its call pointer.
@@ -129,7 +136,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         _ => {
             vm.load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap();
-            vm.select_entrypoint("run").unwrap();
+            vm.select_entrypoint(std::str::from_utf8(&name).unwrap()).unwrap();
             match vm.run() {
                 Ok(()) => {
                     assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
@@ -158,6 +165,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                 Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
                 Err(VMError::Trap(VmTrap::DecodeError)) => 10,
                 Err(VMError::Trap(VmTrap::NoritoInvalid)) => 11,
+                Err(VMError::Trap(VmTrap::PermissionDenied)) => 402,
                 Err(VMError::Deferred(ivm::error::VmDeferral::SyscallGasQuoteExceeded {
                     quoted,
                     actual,
@@ -196,7 +204,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     for v in [&bytes, &frame, &name, &public, &signature, &hash] {
         out.write_all(v)?;
     }
-    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, 160)] {
+    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, if mutation == 18 || mutation == 19 { 256 } else { 160 })] {
         let mut mem = vec![0; span];
         vm.load_bytes(start, &mut mem).unwrap();
         out.write_all(&mem)?;
@@ -297,6 +305,45 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    if selected.as_deref() == Some("--child-access") {
+        for encoding in [0x60000000, 0x62000000] {
+            let code = [vec![encoding | 0xa9], end.to_vec()].concat();
+            let artifact = workload(&original, &code, None);
+            for gas in [0, 1, 17, 1_000_000] {
+                run(&artifact, gas, 20)?;
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    #[cfg(ledger_inputs)]
+    if selected.as_deref() == Some("--signed-public-inputs") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        let metadata = ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1).unwrap();
+        let mut interface = metadata.contract_interface.unwrap();
+        for (selector, mutation) in [("fired", 18), ("no_event", 19)] {
+            interface.entrypoints[0].name = selector.to_owned();
+            let mut scaffold = interface.encode_section_with_prefix(original[..metadata.header_len].to_vec());
+            scaffold.extend(&original[metadata.code_offset..]);
+            for text in ["trigger_event_json", "alpha", "broken"] {
+                let name = text.parse().unwrap();
+                let payload = ivm::codec::encode_canonical_norito(&name).unwrap();
+                let _ = ivm::host::DefaultHost::new().with_public_inputs([(name, Vec::new())].into_iter().collect());
+                let literal = encode_tlv(PointerType::NoritoBytes, &payload).unwrap();
+                for encoding in [0x60000000, 0x62000000] {
+                    let prefix = [0x340a0000, 0x6000005c, encoding | 0xf1, 0x20050a00];
+                    let words = [prefix.as_slice(), end.as_slice()].concat();
+                    for gas in [0, 11, 140, 255, 420, 1000, 10_000, 5_000_000] {
+                        run(&literal_workload(&scaffold, &words, std::slice::from_ref(&literal)), gas, mutation)?;
+                    }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--root-frames") {
         let parsed =
             ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1)

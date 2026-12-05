@@ -1,6 +1,7 @@
 """Run signed Rust contract artifacts in the Makoto baseline IVM."""
 import argparse
 import json
+from importlib import util
 import os
 from pathlib import Path
 import subprocess
@@ -43,7 +44,10 @@ def main():
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
+    parser.add_argument("--iroha-core-rlib", type=Path, help="stock ledger host for signed public input tests")
     selected = parser.add_mutually_exclusive_group()
+    selected.add_argument("--signed-public-inputs", action="store_true", help="exercise public inputs at authenticated contract entrypoints")
+    selected.add_argument("--child-access", action="store_true", help="reject signed empty-access descriptors containing a dynamic child call")
     selected.add_argument("--termination", action="store_true", help="run protected EXIT and ABORT cases")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
@@ -62,7 +66,7 @@ def main():
     else:
         package = HERE / "contracts"
         binary_name = "contract_cases"
-        memory_bytes = 176
+        memory_bytes = 272 if args.signed_public_inputs else 176
     with tempfile.TemporaryDirectory() as temp:
         build = Path(temp)
         if args.arguments:
@@ -74,11 +78,38 @@ def main():
             combined = build / "contracts.rs"
             combined.write_text((HERE / "contracts.rs").read_text() + "\n" + fixture[start:end] + "\n")
         cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
+        linked = set()
+        if args.signed_public_inputs:
+            if args.iroha_core_rlib is None:
+                parser.error("--signed-public-inputs requires --iroha-core-rlib")
+            spec = util.spec_from_file_location("ledger_depth", HERE / "ledger_depth/compare.py")
+            depth = util.module_from_spec(spec)
+            spec.loader.exec_module(depth)
+            cmd = depth.rust_command(args.iroha_core_rlib.resolve(strict=True), ivm)
+            cmd[0] = args.rustc
+            cmd.extend(["--cfg", "ledger_inputs"])
+            linked = {"ivm", "iroha_core", "iroha_data_model"}
+            # Resolve the StatePath type from the exact data-model fingerprint used by this host.
+            model = dependency_graph(ivm)["iroha_data_model"]
+            stamps = ivm.parent.parent / ".fingerprint"
+            for _, name, _, stamp in json.loads((stamps / model.stem[3:] / "lib-iroha_data_model.json").read_bytes())["deps"]:
+                if name == "iroha_model_base":
+                    fp, = [f for f in stamps.glob("*/lib-" + name) if f.read_text().strip() == stamp.to_bytes(8,"little").hex()]
+                    cmd += ["--extern", f"{name}={ivm.parent / ('lib' + fp.parent.name + '.rlib')}"]
+            core_context = (HERE / "core_input_context.rs").read_text()
+            with combined.open("a") as out:
+                out.write("\nmod core_input_context {\n" + core_context + "\n}\n")
         for name, path in dependency_graph(ivm).items():
+            if name in linked:
+                continue
             cmd += ["--extern", f"{name}={path}"]
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.child_access:
+            selection = ["--child-access"]
+        if args.signed_public_inputs:
+            selection = ["--signed-public-inputs"]
         if args.int_words:
             selection = ["--int-words"]
         if args.root_frames:

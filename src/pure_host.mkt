@@ -1,0 +1,179 @@
+pub fn classify(number: u32, standalone: bool) -> Family {
+    if numeric_dispatch::handles(number) {
+        return Family::Numeric;
+    }
+    if json_getter::handles(number) {
+        return Family::JsonGetter;
+    }
+    if json_codec::handles(number) {
+        return Family::JsonFrame;
+    }
+    if typed_data::handles(number) {
+        return Family::TypedData;
+    }
+    if name_host::handles(number) {
+        return Family::Name;
+    }
+    if debug_host::handles(number) {
+        return Family::Diagnostics;
+    }
+    match number {
+        0x10053 => Family::ScalarText,
+        0x59 => Family::SchemaCodec,
+        0x5a => Family::SchemaCodec,
+        0x82 => Family::JsonSetter,
+        0x91 => Family::Sm2,
+        0xf1 => Family::PublicInput,
+        0xff => Family::RegisterMerkle,
+        0xfa => Family::MemoryMerkle,
+        0xf7 => Family::MemoryMerkle,
+        0xf6 => { if standalone { Family::StandaloneProof } else { Family::Other } },
+        _ => Family::Other,
+    }
+}
+
+pub fn call(
+    family: Family,
+    number: u32,
+    regs: &[u64; 256],
+    budget: u64,
+    deployed: bool,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    published: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let first = regs[10];
+    let second = regs[11];
+    match family {
+        Family::Numeric => {
+            let args = [first, second, regs[12], regs[13], regs[14], regs[15]];
+            numeric_dispatch::call(
+                number,
+                args,
+                budget,
+                &mut host,
+                &space,
+                &mut backing,
+                &image,
+                &view,
+            )
+        }
+        Family::ScalarText => {
+            let args = [first, second, regs[12]];
+            scalar_text::call(args, budget, &mut host, &space, &mut backing, &image, &view)
+        }
+        Family::JsonGetter => json_getter::call(
+            number,
+            first,
+            second,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::JsonFrame => json_codec::call(
+            number,
+            first,
+            second,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::JsonSetter => {
+            let args = [first, second, regs[12]];
+            json_set::call(number, args, budget, &mut host, &space, &mut backing, &image, &view)
+        }
+        Family::TypedData => typed_data::call(
+            number,
+            first,
+            second,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::SchemaCodec => schema_codec::call(
+            number,
+            first,
+            second,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::Name => name_host::call(
+            number,
+            first,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::Diagnostics => debug_host::call(
+            number,
+            first,
+            budget,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        ),
+        Family::Sm2 => {
+            let args = [first, second, regs[12], regs[13]];
+            sm2_host::call(args, budget, &mut host, &space, &backing, &image, &view)
+        }
+        Family::PublicInput => public_input_host::call(
+            first,
+            budget,
+            deployed,
+            &mut host,
+            &space,
+            &mut backing,
+            &published,
+            &image,
+            &view,
+        ),
+        Family::MemoryMerkle => memory_merkle::call(
+            number,
+            &regs,
+            budget,
+            &mut host,
+            &mut space,
+            &mut backing,
+            &image,
+            &view,
+        ),
+        Family::RegisterMerkle => register_merkle::call(
+            &regs,
+            budget,
+            &mut host,
+            &mut space,
+            &mut backing,
+        ),
+        Family::StandaloneProof => proof_host::standalone(
+            first,
+            budget,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        ),
+        Family::Other => baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0),
+    }
+}

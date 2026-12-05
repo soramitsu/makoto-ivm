@@ -42,7 +42,7 @@ pub enum Stop {
     RegisterOutOfBounds,
     InvalidVectorLength,
     AssertionFailed,
-    /// A generic ledger invocation produced a validated instruction. Call ledger_instruction::take
+    /// A generic ledger invocation produced a validated instruction. Call ledger_instruction::take or take_asset
     /// and retain the record until the transaction succeeds, then resume at the completed PC.
     InstructionReady,
 }

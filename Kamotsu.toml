@@ -7,9 +7,12 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["int_operand", "instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "contract_run", "argument_record", "vector_instructions", "crypto_instructions", "ledger_instruction"]
+modules = ["value_graph", "descriptor_names", "descriptor_unicode", "scalar_text", "query_cursor", "pure_host", "proof_host", "schema_record", "schema_codec", "idna_tables", "nft_getter", "json_set", "asset_getter", "register_merkle", "memory_merkle", "protected_call", "register_tree", "public_input_host", "json_getter", "canonical_json", "json_number", "json_codec", "exact_decimal_text", "schema_info", "sm2_host", "name_host", "name_frame", "nfc_tables", "typed_data", "debug_host", "numeric_reader", "numeric_dispatch", "int_arithmetic", "decimal_host", "decimal_math", "numeric_wide", "numeric_host", "int_operand", "instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "contract_run", "argument_record", "vector_instructions", "crypto_instructions", "ledger_instruction", "ledger_supply", "ledger_policy", "ledger_transfer", "state_namespace", "account_frame_cache", "balance_query", "ledger_balance"]
 
 [dependencies]
+iroha_data_model = { path = "../iroha_data_model" }
+sm2 = { path = "../sm2" }
+num_bigint = { path = "../num_bigint" }
 bech32 = { path = "../bech32" }
 aes = { path = "../aes" }
 iroha_primitives = { path = "../iroha_primitives" }
