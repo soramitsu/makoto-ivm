@@ -124,6 +124,23 @@ fn main() -> io::Result<()> {
             o.observe(&[jump, word(32, 201, 201, 1), HALT], [target, 1, 5], 20, 15)?;
         }
     }
+    // A standalone JALS takes a signed 24-bit displacement and writes r1. Rust's
+    // protected contract tables are active only for an admitted deployed entry.
+    for offset in [-8_388_608i32, -2, -1, 0, 1, 2, 3, 8_388_607] {
+        let call = 0x4b00_0000 | (offset as u32 & 0x00ff_ffff);
+        for gas in [0, 1, 2, 3, 8, 100] {
+            for limit in [1, 2, 5] {
+                o.observe(&[call, HALT, word(0x48, 0, 1, 0)], [31, 9, 7], gas, limit)?;
+            }
+        }
+    }
+    // A backward call from a nonzero PC overwrites the incoming link.
+    o.observe(
+        &[word(0x4a, 0, 0, 2), HALT, 0x4bff_ffff],
+        [91, 9, 7],
+        100,
+        8,
+    )?;
     // Cycle exhaustion, missing HALT, unsigned register targets and arithmetic trap precedence.
     for gas in [0, 1, 2, 3, 5, 9, 32] {
         for limit in [1, 2, 3] {

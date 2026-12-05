@@ -406,7 +406,7 @@ fn execute(
             }
         };
         let arithmetic = op >= 1 && op <= 42;
-        let control = op >= 64 && op <= 74;
+        let control = op >= 64 && op <= 75;
         let syscall = op == 96 || op == 98;
         if syscall {
             if machine.gas < price {
@@ -687,9 +687,10 @@ fn execute(
                 if op == 73 {
                     machine.halted = true;
                 }
-                if op == 74 {
+                if op == 74 || op == 75 {
                     let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
                     target = pc +% (offset *% 4);
+                    if op == 75 { store(&mut machine, 1, next); }
                 }
                 if op == 97 {
                     let gas = machine.gas;
@@ -702,6 +703,25 @@ fn execute(
         left -= 1;
     }
     if machine.halted { Stop::Halted } else { Stop::SliceComplete }
+}
+
+#[test]
+fn standalone_jals_publishes_the_link_only_after_the_instruction_is_funded() {
+    // JALS +2, HALT, JALR r0,r1,0.
+    let code = [2u8, 0, 0, 75, 0, 0, 0, 73, 0, 1, 0, 72];
+    let mut machine = start(1);
+    machine.registers[1] = 91;
+    let refused = run(&code, code.len(), &mut machine, 0, 1);
+    assert refused == Stop::OutOfGas && machine.pc == 0 && machine.cycles == 0
+        && machine.gas == 1 && machine.registers[1] == 91;
+    machine.gas = 6;
+    let called = run(&code, code.len(), &mut machine, 0, 1);
+    assert called == Stop::SliceComplete && machine.pc == 8 && machine.registers[1] == 4
+        && machine.gas == 4 && machine.cycles == 1;
+    let returned = run(&code, code.len(), &mut machine, 0, 1);
+    assert returned == Stop::SliceComplete && machine.pc == 4 && machine.registers[1] == 4;
+    let finished = run(&code, code.len(), &mut machine, 0, 1);
+    assert finished == Stop::Halted && machine.cycles == 3;
 }
 
 #[test]

@@ -77,6 +77,14 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize) -> Stage {
     Stage::Execution
 }
 
+#[test]
+fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
+    let image = [1u8, 0, 0, 75, 0, 1, 0, 72];
+    let region = Segment { header: 0, first: 0, cycles: 0 };
+    let stage = body(&image, image.len(), region, 0);
+    assert stage == Stage::Bytecode;
+}
+
 fn debit(machine: &mut Machine, cost: u64) -> bool {
     if cost > machine.gas {
         return false;
