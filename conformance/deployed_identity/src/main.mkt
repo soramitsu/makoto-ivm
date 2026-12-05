@@ -1,0 +1,119 @@
+use bech32_checksum::Variant;
+use pointer_abi::Kind;
+use baseline_run::Stop;
+use baseline_host::Failure;
+use contract_binding::Binding;
+use contract_run::Stage;
+
+fn number() -> u64
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return u64::MAX;
+            }
+        };
+        n |= (b as u64) << ((8 * i) as u32);
+        i += 1;
+    }
+    n
+}
+
+fn fill(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn check(image: &[u8], size: usize, frame: &[u8], len: usize, signer: [u8; 32], sig: [u8; 64], hash: [u8; 32], address: [u8; 60], gas: u64, expected: u64, low_spent: u64, low_pc: u64) -> bool {
+    let mut layout = baseline_memory::windowed_layout(gas, 256, false);
+    let heap = baseline_memory::add_window(&mut layout, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut layout, 0x200000, 320);
+    if !heap || !input { return false; }
+    let mut host = baseline_host::start(256);
+    if expected != 3 {
+        let bound = baseline_host::set_contract_address(&mut host, &address);
+        if !bound { return false; }
+    }
+    let mut vm = baseline_run::start_with_memory(gas, &layout);
+    let mut ram = [0u8; 336];
+    let mut out = [0u8; 1];
+    let selector = b"run";
+    let invocation = contract_run::run(&image, size, &frame, len, &signer, &sig, &hash, &selector, 3, &mut vm, &mut layout, &mut ram, &mut host, &mut out);
+    if expected == 3 { return invocation.stage == Stage::RequiresHost; }
+    if expected == 1 {
+        return invocation.stage == Stage::Execution && invocation.stop == Stop::OutOfGas
+            && !vm.halted && gas - vm.gas == low_spent && vm.pc == low_pc;
+    }
+    if expected == 2 { return invocation.stage == Stage::InvalidResult; }
+    if invocation.stage != Stage::Returned || !vm.halted || vm.gas != 0 || vm.registers[5] != 0x200000 || vm.registers[6] != 0x200068 { return false; }
+    let mut first = [0u8; 99];
+    let mut second = [0u8; 42];
+    let width1 = pointer_abi::encode(Kind::Blob, &address, 60, &mut first);
+    let width2 = pointer_abi::encode(Kind::Blob, &selector, 3, &mut second);
+    if width1 != Some(99) || width2 != Some(42) { return false; }
+    let mut i: usize = 0;
+    while i < 99 decreases 99 - i { if ram[16 + i] != first[i] { return false; } i += 1; }
+    i = 0;
+    while i < 42 decreases 42 - i { if ram[120 + i] != second[i] { return false; } i += 1; }
+    true
+}
+fn main() -> u8 uses io {
+    let size = number() as usize;
+    let len = number() as usize;
+    let gas = number();
+    let low_spent = number();
+    let low_pc = number();
+    let mut image = [0u8; 2048];
+    let mut frame = [0u8; 1024];
+    let mut signer = [0u8; 32];
+    let mut sig = [0u8; 64];
+    let mut hash = [0u8; 32];
+    let mut address = [0u8; 60];
+    if gas == 0 { return 1; }
+    let im = fill(&mut image, size);
+    let fr = fill(&mut frame, len);
+    let sk = fill(&mut signer, 32);
+    let sg = fill(&mut sig, 64);
+    let id = fill(&mut hash, 32);
+    let who = fill(&mut address, 60);
+    let extra = read_byte();
+    if !im || !fr || !sk || !sg || !id || !who || extra != None { return 1; }
+    let positive = check(&image,size,&frame,len,signer,sig,hash,address,gas,0,low_spent,low_pc);
+    let short = check(&image,size,&frame,len,signer,sig,hash,address,gas-1,1,low_spent,low_pc);
+    let mut raw = [0u8; 29];
+    raw[0] = 1;
+    let hrp = b"irohac";
+    let mut other = [0u8; 60];
+    let encoded = bech32_checksum::encode(Variant::Bech32m, &hrp, 6, &raw, 29, &mut other);
+    if encoded != Some(60) || other == address { return 1; }
+    let foreign = check(&image,size,&frame,len,signer,sig,hash,other,gas,2,low_spent,low_pc);
+    let missing = check(&image,size,&frame,len,signer,sig,hash,address,gas,3,low_spent,low_pc);
+    if !missing { return 5; }
+    if !positive { return 2; }
+    if !short { return 3; }
+    if !foreign { return 4; }
+    print_str("Both registered identity Blobs, exact gas, underfunding, foreign and absent bindings agree."); println();
+    0
+}

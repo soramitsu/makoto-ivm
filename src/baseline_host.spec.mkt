@@ -13,6 +13,10 @@ pub struct State {
     block_time_ms: u64,
     chain_id: [u8; 128],
     chain_id_len: usize,
+    contract_address: [u8; 60],
+    address_bound: bool,
+    selector: [u8; 64],
+    selector_len: usize,
     heap_ceiling: usize,
     heap_used: usize,
     input_used: usize,
@@ -68,6 +72,17 @@ pub const SYSVAR_CHAIN_ID: u32 = 0x010020;
 pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool;
 /// True when a deployed invocation can authenticate its display chain label.
 pub fn has_chain_id(host: &State) -> bool;
+
+/// Identity sysvars allowed in a deployed contract, under the original Rust v1 policy.
+pub const SYSVAR_CONTRACT_ADDRESS: u32 = 0x010024;
+pub const SYSVAR_ENTRYPOINT: u32 = 0x010025;
+
+/// Supply the canonical contract address already bound to this code by the invoking ledger.
+pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool;
+pub fn has_contract_address(host: &State) -> bool;
+/// Record the exact selector authenticated by the contract entry dispatcher.
+pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool;
+pub fn identity_sysvar(number: u32) -> bool;
 
 /// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);

@@ -150,6 +150,7 @@ pub fn run(
         &mut host,
         &mut published,
         false,
+        false,
     )
 }
 
@@ -186,6 +187,7 @@ pub fn run_with_memory(
         true,
         &mut host,
         &mut published,
+        false,
         false,
     )
 }
@@ -253,6 +255,7 @@ pub fn run_with_host(
         &mut host,
         &mut published,
         true,
+        false,
     )
 }
 
@@ -315,6 +318,7 @@ pub fn run_image(
         &mut host,
         &mut published,
         true,
+        false,
     );
     ImageRun { loaded: true, literal: literal, stop: stopped }
 }
@@ -346,6 +350,7 @@ pub fn admitted_step(
         &mut host,
         &mut published,
         true,
+        true,
     )
 }
 
@@ -362,6 +367,7 @@ fn execute(
     host: &mut State,
     published: &mut [u8],
     host_enabled: bool,
+    deployed_entry: bool,
 ) -> Stop {
     let region = baseline_image::segment(&view);
     if region.header > code.len() || used > code.len() - region.header {
@@ -413,7 +419,9 @@ fn execute(
                 return Stop::OutOfGas;
             }
             let number = if op == 96 { word & 255 } else { word & 0xffffff };
-            if !baseline_surface::allows(number, false) {
+            let deployed_identity = deployed_entry && baseline_host::has_contract_address(&host)
+                && baseline_host::identity_sysvar(number) && baseline_surface::allows(number, true);
+            if !baseline_surface::allows(number, false) && !deployed_identity {
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
                     return Stop::GenericSyscallNotAllowed;
@@ -422,6 +430,7 @@ fn execute(
             }
             if !host_enabled
                 || (number != signature_syscall::NUMBER
+                    && !deployed_identity
                     && number != baseline_host::SYSVAR_CHAIN_ID
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::handles_sm4_aead(number)
@@ -870,4 +879,20 @@ fn static_generic_authority_precedes_even_an_unreachable_host_call() {
         && m.pc == 0
         && visible == 0
         && p[0] == 0x7f;
+}
+
+#[test]
+fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
+    let address = b"irohac1qyqqqqqqqqqqqq96jalxmuk0hywkvcs4t7ukf67lgsnhyjgs8njdq";
+    let selector = b"run";
+    let code = [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 0, 0, 73];
+    let mut host = baseline_host::start(0);
+    let valid = baseline_host::set_contract_address(&mut host, &address);
+    let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, 3);
+    let mut space = baseline_memory::windowed_layout(200, 0, false);
+    let mut machine = start_with_memory(200, &space);
+    let mut backing = [0u8; 1];
+    let mut published = [0u8; 1];
+    let stopped = run_with_host(&code, code.len(), &mut machine, &mut space, &mut backing, &mut host, &mut published, 0, 8);
+    assert valid && bound && stopped == Stop::GenericSyscallNotAllowed && machine.gas == 200 && machine.pc == 0;
 }

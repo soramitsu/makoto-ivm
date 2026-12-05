@@ -1,3 +1,4 @@
+use bech32_checksum::Variant;
 pub fn start(heap_ceiling: usize) -> State {
     State {
         authority: [0u8; 32],
@@ -6,6 +7,10 @@ pub fn start(heap_ceiling: usize) -> State {
         block_time_ms: 0,
         chain_id: [0u8; 128],
         chain_id_len: 0,
+        contract_address: [0u8; 60],
+        address_bound: false,
+        selector: [0u8; 64],
+        selector_len: 0,
         heap_ceiling: heap_ceiling,
         heap_used: 0,
         input_used: 0,
@@ -63,6 +68,41 @@ pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
     }
     host.chain_id_len = used;
     true
+}
+
+pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
+    host.address_bound = false;
+    host.selector_len = 0;
+    let hrp = b"irohac";
+    let mut bytes = [0u8; 29];
+    let decoded = bech32_checksum::decode(Variant::Bech32m, &hrp, hrp.len(), &address, 60, &mut bytes);
+    if decoded != Some(29) || bytes[0] != 1 { return false; }
+    let mut canonical = [0u8; 60];
+    let encoded = bech32_checksum::encode(Variant::Bech32m, &hrp, hrp.len(), &bytes, 29, &mut canonical);
+    if encoded != Some(60) || canonical != address { return false; }
+    host.contract_address = canonical;
+    host.address_bound = true;
+    true
+}
+
+pub fn has_contract_address(host: &State) -> bool {
+    host.address_bound
+}
+
+pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool {
+    host.selector_len = 0;
+    if !host.address_bound || used == 0 || used > 64 || used > selector.len() { return false; }
+    let mut i: usize = 0;
+    while i < used decreases used - i {
+        host.selector[i] = selector[i];
+        i += 1;
+    }
+    host.selector_len = used;
+    true
+}
+
+pub fn identity_sysvar(number: u32) -> bool {
+    number == SYSVAR_CONTRACT_ADDRESS || number == SYSVAR_ENTRYPOINT
 }
 
 pub fn has_chain_id(host: &State) -> bool {
@@ -661,6 +701,15 @@ pub fn invoke_image(
     if number == SYSVAR_CHAIN_ID {
         return chain_id_result(budget, &mut host, &space, &mut backing);
     }
+    if identity_sysvar(number) && host.address_bound && host.selector_len != 0 {
+        if number == SYSVAR_CONTRACT_ADDRESS {
+            let address = host.contract_address;
+            return sysvar_blob(&address, 60, budget, &mut host, &space, &mut backing);
+        }
+        let selector = host.selector;
+        let used = host.selector_len;
+        return sysvar_blob(&selector, used, budget, &mut host, &space, &mut backing);
+    }
     if digest_syscall::handles(number) {
         return hash_blob(number, argument, budget, &mut host, &space, &mut backing, &image, &view);
     }
@@ -690,13 +739,18 @@ pub fn invoke_image(
 }
 
 fn chain_id_result(budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
+    let label = host.chain_id;
+    let used = host.chain_id_len;
+    sysvar_blob(&label, used, budget, &mut host, &space, &mut backing)
+}
+
+fn sysvar_blob(payload: &[u8], n: usize, budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
     host.fault = Failure::Clear;
-    let n = host.chain_id_len;
     let charge = 16 + n as u64;
     if budget < charge { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
     if n == 0 { return effect(charge, true, 0); }
     let mut envelope = [0u8; 167];
-    let encoded = pointer_abi::encode(Kind::Blob, &host.chain_id, n, &mut envelope);
+    let encoded = pointer_abi::encode(Kind::Blob, &payload, n, &mut envelope);
     let used = match encoded {
         Some(v) => v,
         None => { return pointer_failure(&mut host, Failure::Workspace, 0); }
@@ -1608,4 +1662,19 @@ fn staged_int_constructor_funds_each_phase_before_publication() {
     let workspace = int_from_word(INT_FROM_I64, 0, 1000, &mut host, &space, &mut bytes);
     assert host.fault == Failure::Workspace && !workspace.write_register && workspace.charge == 0;
     assert host.staged.number == INT_FROM_U64 && host.input_used == 92 && bytes == original;
+}
+
+#[test]
+fn deployed_context_requires_a_canonical_address_and_a_selected_name() {
+    let mut address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let mut host = start(32);
+    let name = b"run";
+    let unbound = set_selected_entrypoint(&mut host, &name, 3);
+    let valid = set_contract_address(&mut host, &address);
+    let selected = set_selected_entrypoint(&mut host, &name, 3);
+    let oversized = set_selected_entrypoint(&mut host, &name, 4);
+    address[2] = 65;
+    let invalid = set_contract_address(&mut host, &address);
+    let bound = has_contract_address(&host);
+    assert !unbound && valid && selected && !oversized && !invalid && !bound && host.selector_len == 0;
 }

@@ -5,7 +5,7 @@ fn outcome(stage: Stage, stop: Stop) -> Outcome {
 // Restrict this owner to one straight-line region with one protected return. No instruction
 // can replace the host-owned result allocation, link, or stack pointer. Other contracts are
 // deferred without touching state until their own call frames or ledger host are supplied.
-fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool, chain_bound: bool) -> Stage {
+fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool, chain_bound: bool, deployed: bool) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
     if at == used {
@@ -52,6 +52,7 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: boo
                 return Stage::Bytecode;
             }
             if n != signature_syscall::NUMBER
+                && !(deployed && baseline_host::identity_sysvar(n))
                 && !(n == baseline_host::SYSVAR_CHAIN_ID && chain_bound)
                 && !baseline_host::int_constructor(n)
                 && !baseline_host::handles_sm4_aead(n)
@@ -84,7 +85,7 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: boo
 fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
     let image = [1u8, 0, 0, 75, 0, 1, 0, 72];
     let region = Segment { header: 0, first: 0, cycles: 0 };
-    let stage = body(&image, image.len(), region, 0, false, false);
+    let stage = body(&image, image.len(), region, 0, false, false, false);
     assert stage == Stage::Bytecode;
 }
 
@@ -219,7 +220,8 @@ fn execute(
         return outcome(Stage::Bytecode, Stop::FetchFault);
     }
     let region = baseline_image::segment(&view);
-    let admitted = body(&image, used, region, args.words, baseline_host::has_authority(&host), baseline_host::has_chain_id(&host));
+    let deployed = baseline_host::has_contract_address(&host);
+    let admitted = body(&image, used, region, args.words, baseline_host::has_authority(&host), baseline_host::has_chain_id(&host), deployed);
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
     }
@@ -344,6 +346,10 @@ fn execute(
             return outcome(Stage::Execution, Stop::OutOfGas);
         }
         i += 1;
+    }
+    if deployed {
+        let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, selector_size);
+        if !bound { return outcome(Stage::RequiresHost, Stop::HostFault); }
     }
     let mut initialized = false;
     let mut left = (sentinel - machine.pc) / 4 - 1;
@@ -471,10 +477,10 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
     let beyond = [16u8, 10, 5, 0x30, 0, 1, 0, 0x48];
     let replaced = [0u8, 10, 12, 0x20, 0, 0, 12, 0x31, 0, 1, 0, 0x48];
     let late = [0u8, 0, 5, 0x20, 0, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let a = body(&accepted, accepted.len(), region, 2, false, false);
-    let b = body(&beyond, beyond.len(), region, 2, false, false);
-    let c = body(&replaced, replaced.len(), region, 2, false, false);
-    let d = body(&late, late.len(), region, 2, false, false);
+    let a = body(&accepted, accepted.len(), region, 2, false, false, false);
+    let b = body(&beyond, beyond.len(), region, 2, false, false, false);
+    let c = body(&replaced, replaced.len(), region, 2, false, false, false);
+    let d = body(&late, late.len(), region, 2, false, false, false);
     assert a == Stage::Execution
         && b == Stage::Bytecode
         && c == Stage::Bytecode
@@ -485,7 +491,18 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
 fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
     let image = [0x20u8, 0, 1, 0x62, 0, 1, 0, 0x48];
     let region = Segment { header: 0, first: 0, cycles: 0 };
-    let missing = body(&image, image.len(), region, 0, false, false);
-    let supplied = body(&image, image.len(), region, 0, false, true);
+    let missing = body(&image, image.len(), region, 0, false, false, false);
+    let supplied = body(&image, image.len(), region, 0, false, true, false);
     assert missing == Stage::RequiresHost && supplied == Stage::Execution;
+}
+
+#[test]
+fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
+    let region = Segment { header: 0, first: 0, cycles: 10 };
+    let code = [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 1, 0, 72];
+    let generic = body(&code, code.len(), region, 0, false, false, false);
+    let deployed = body(&code, code.len(), region, 0, false, false, true);
+    let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
+    let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);
+    assert !separate && !also_separate && generic == Stage::RequiresHost && deployed == Stage::Execution;
 }

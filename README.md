@@ -110,3 +110,10 @@ Run `python3 conformance/chain_id/compare.py --ivm-rlib /path/to/libivm.rlib --k
 `INT_FROM_I64` and `INT_FROM_U64` accept the complete signed and unsigned 64-bit domains at `r10`. Success publishes an authenticated `IntValueV1` pointer in `r10` and clears `r11`. A staged gas refusal preserves the registers and exposes the failed phase through `host.staged.exhausted_phase`. Completed entry, arithmetic and output-serialization charges remain observable in `host.staged`. Both ordinary baseline programs and registered signed contracts use these calls.
 
 Run `conformance/int_words/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu /path/to/kamotsu` for byte, register, staged-gas and allocator comparisons with Rust. `conformance/compare_contracts.py --int-words` exercises registered signed entries with the same operations.
+
+
+### Deployed address and entrypoint
+
+A ledger can supply its authenticated contract address with `baseline_host::set_contract_address`. The signed-entry dispatcher binds the selector from the selected manifest. Contracts can then use `SYSVAR_CONTRACT_ADDRESS` and `SYSVAR_ENTRYPOINT`. Each call publishes a fresh pointer-ABI Blob containing the exact text and charges 16 gas plus the byte length. Standalone generic programs retain the Rust generic syscall policy.
+
+Run `conformance/deployed_identity/compare.py` with the four-validator registered-identity corpus to exercise the full returned TLVs, gas boundary and binding checks through both Makoto backends.
