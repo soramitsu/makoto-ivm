@@ -1,0 +1,419 @@
+fn ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+fn ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+fn initial(b: u8) -> bool {
+    ascii_alpha(b) || b == 95
+}
+pub fn equal(data: &[u8], a: Span, b: Span) -> bool {
+    if a.end - a.start != b.end - b.start {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.end - a.start
+        decreases a.end - a.start - i
+    {
+        if data[a.start + i] != data[b.start + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn matches(data: &[u8], a: Span, words: &[u8], from: usize, end: usize) -> bool {
+    if a.end - a.start != end - from {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < end - from
+        decreases end - from - i
+    {
+        if data[a.start + i] != words[from + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn word_index(data: &[u8], a: Span, words: &[u8]) -> u8 {
+    let mut at: usize = 0;
+    let mut id: u8 = 1;
+    while at < words.len()
+        decreases words.len() - at
+    {
+        let from = at;
+        while at < words.len() && words[at] != 32
+            decreases words.len() - at
+        {
+            at += 1;
+        }
+        if matches(&data, a, &words, from, at) {
+            return id;
+        }
+        if at < words.len() {
+            at += 1;
+        }
+        id += 1;
+    }
+    0
+}
+fn linked(data: &[u8], a: Span) -> bool {
+    let marker = b"__kotodama_link_";
+    let mut i = a.start;
+    while i <= a.end && marker.len() <= a.end - i
+        decreases a.end - i
+    {
+        let part = Span { start: i, end: i + marker.len() };
+        if matches(&data, part, &marker, 0, marker.len()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+fn identifier(data: &[u8], a: Span, declaration: bool) -> bool {
+    if a.start >= a.end || !initial(data[a.start]) {
+        return false;
+    }
+    let mut i = a.start + 1;
+    while i < a.end
+        decreases a.end - i
+    {
+        if !initial(data[i]) && !ascii_digit(data[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let keywords = b"Amount as authorize break const continue decimal else enum emit event error export false fn for hajimari if import include in int kaizen kotoage let match module permission quantity return seiyaku state struct trigger true var view";
+    if word_index(&data, a, &keywords) != 0 {
+        return false;
+    }
+    if declaration {
+        let reserved = b"int decimal quantity bool string bytes Json AccountId AssetDefinitionId AssetId DomainId Name NftId DataSpaceId Option Result List ListError NumericError StateMap StateCursor StatePage Secret AccountView AssetView AssetDefinitionView DomainView NftView QueryPage AssetUidHoldingQuote PendingAction AxtDescriptor AxtAnchoredSpendV1 ProofBlob SoracloudRequest SoracloudResponse state_map_get __kotodama_state_page __kotodama_state_take __kotodama_list_len __kotodama_list_get __kotodama_list_set __kotodama_list_push __kotodama_list_try_set __kotodama_list_try_push __kotodama_list_pop __kotodama_list_contains __kotodama_list_take __kotodama_list_enumerate __kotodama_decimal_div_round __kotodama_decimal_mul_div_round __kotodama_quantity_mul_div_round __kotodama_quantity_div_round __kotodama_quantity_ratio_round __kotodama_decimal_to_int_trunc __kotodama_decimal_to_int_round __kotodama_option_ok_or __kotodama_result_or_err i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize num Int Integer float f32 f64 Decimal Fixed FixedPoint Amount amount money Quantity number";
+        return word_index(&data, a, &reserved) == 0;
+    }
+    true
+}
+fn package(data: &[u8], a: Span) -> bool {
+    let mut component = true;
+    let mut revision = false;
+    let mut i = a.start;
+    while i < a.end
+        decreases a.end - i
+    {
+        let b = data[i];
+        if initial(b) || ascii_digit(b) {
+            component = false;
+        } else if !component && (b == 46 || b == 45) {
+            component = false;
+        } else if !component && !revision && (b == 47 || b == 64) {
+            revision = b == 64;
+            component = true;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    !component
+}
+// Zero is an ordinary qualified name, 1..8 designate the fixed compiler-owned shapes.
+fn struct_name(data: &[u8], a: Span) -> Option<u8> {
+    if a.end - a.start > 1024 || linked(&data, a) {
+        return None;
+    }
+    let specials = b"kotodama::AccountView kotodama::AssetView kotodama::AssetDefinitionView kotodama::DomainView kotodama::NftView kotodama::AssetUidHoldingQuote kotodama::QueryPage kotodama::StatePage";
+    let reserved = word_index(&data, a, &specials);
+    if reserved != 0 {
+        return Some(reserved);
+    }
+    let mut starts = [0usize; 4];
+    let mut ends = [0usize; 4];
+    let mut count: usize = 0;
+    let mut begin = a.start;
+    let mut at = a.start;
+    while at < a.end
+        decreases a.end - at
+    {
+        if at + 1 < a.end && data[at] == 58 && data[at + 1] == 58 {
+            if count >= 3 {
+                return None;
+            }
+            starts[count] = begin;
+            ends[count] = at;
+            count += 1;
+            at += 2;
+            begin = at;
+        } else {
+            at += 1;
+        }
+    }
+    starts[count] = begin;
+    ends[count] = a.end;
+    count += 1;
+    if count < 2
+        || !identifier(&data, Span { start: starts[count - 1], end: ends[count - 1] }, true)
+        || !identifier(&data, Span { start: starts[count - 2], end: ends[count - 2] }, true) {
+        return None;
+    }
+    let base = Span { start: starts[0], end: ends[0] };
+    if count == 2 {
+        let own = b"kotodama";
+        return if matches(&data, base, &own, 0, own.len()) { None } else { Some(0u8) };
+    }
+    if count == 3 {
+        return if package(&data, base) { Some(0u8) } else { None };
+    }
+    let local = b"local";
+    let digest = Span { start: starts[1], end: ends[1] };
+    if !matches(&data, base, &local, 0, local.len()) || digest.end - digest.start != 64 {
+        return None;
+    }
+    at = digest.start;
+    while at < digest.end
+        decreases digest.end - at
+    {
+        let b = data[at];
+        if !ascii_digit(b) && (b < 97 || b > 102) {
+            return None;
+        }
+        at += 1;
+    }
+    Some(0u8)
+}
+
+fn string(data: &[u8], a: Span) -> Option<Span> {
+    let s = match payload::read_field(&data, a.start, a.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if s.end != a.end || !simdutf8::valid_utf8(&data, s.start, s.end) {
+        return None;
+    }
+    Some(s)
+}
+fn nominal_text(data: &[u8], a: Span, identity: bool) -> bool {
+    if a.start == a.end || (identity && (a.end - a.start > 1024 || linked(&data, a))) {
+        return false;
+    }
+    let mut at = a.start;
+    let mut nonascii = false;
+    while at < a.end
+        decreases a.end - at
+    {
+        let first = at == a.start;
+        let b = data[at];
+        at += 1;
+        if b < 128 {
+            let regular = initial(b) || ((!first || identity) && ascii_digit(b));
+            if !regular && (!identity || (b != 58 && b != 47 && b != 64 && b != 46 && b != 45)) {
+                return false;
+            }
+        } else {
+            nonascii = true;
+            let bytes = if b < 224 { 2usize } else if b < 240 { 3usize } else { 4usize };
+            let mut cp = (b
+                & if bytes == 2 { 31u8 } else if bytes == 3 { 15u8 } else { 7u8 }) as u32;
+            let end = at + bytes - 1;
+            if end > a.end {
+                return false;
+            }
+            while at < end
+                decreases end - at
+            {
+                cp = (cp << 6) | (data[at] & 63) as u32;
+                at += 1;
+            }
+            let cls = descriptor_unicode::class(cp);
+            if cls == 0 || (first && !identity && cls != 2) {
+                return false;
+            }
+        }
+    }
+    identity || nonascii || identifier(&data, a, false)
+}
+fn unique(data: &[u8], a: Span, starts: &mut [usize], ends: &mut [usize]) -> bool {
+    let mut hash = 2166136261u32;
+    let mut i = a.start;
+    while i < a.end
+        decreases a.end - i
+    {
+        hash = (hash ^ data[i] as u32) *% 16777619;
+        i += 1;
+    }
+    let mut slot = (hash & 511) as usize;
+    let mut tries: usize = 0;
+    while tries < 512
+        decreases 512 - tries
+    {
+        let previous = Span { start: starts[slot], end: ends[slot] };
+        if previous.end == 0 {
+            starts[slot] = a.start;
+            ends[slot] = a.end;
+            return true;
+        }
+        if equal(&data, a, previous) {
+            return false;
+        }
+        slot = (slot + 1) & 511;
+        tries += 1;
+    }
+    false
+}
+
+fn field_names(id: u8, data: &[u8], a: Span, index: usize) -> bool {
+    if id == 0 {
+        return true;
+    }
+    // Each list is in source declaration order.
+    let words = b"id metadata id amount id name description owned_by total_quantity numeric_scale metadata id owned_by metadata id owned_by content asset_definition_id account_id policy_revision beneficial_holdings holding_limit required_overflow items next_offset items next";
+    let starts = [0usize, 0, 2, 4, 11, 14, 17, 23, 25];
+    let target = starts[id as usize] + index;
+    let mut cursor: usize = 0;
+    let mut word: usize = 0;
+    while cursor < words.len()
+        decreases words.len() - cursor
+    {
+        let from = cursor;
+        while cursor < words.len() && words[cursor] != 32
+            decreases words.len() - cursor
+        {
+            cursor += 1;
+        }
+        if word == target {
+            return matches(&data, a, &words, from, cursor);
+        }
+        if cursor < words.len() {
+            cursor += 1;
+        }
+        word += 1;
+    }
+    false
+}
+
+fn record(data: &[u8], value: Span, is_product: bool, out: &mut Product) -> bool {
+    let name_field = match payload::read_field(&data, value.start, value.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let name = match string(&data, name_field) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let vec = match payload::read_field(&data, name_field.end, value.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if vec.end != value.end {
+        return false;
+    }
+    let count = match byteorder::read_uint(&data, vec.start, vec.end, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if count > 256 {
+        return false;
+    }
+    let mut shape = 0u8;
+    if is_product {
+        shape = match struct_name(&data, name) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let expected = [0u64, 2, 2, 7, 3, 3, 6, 2, 2];
+        if shape > 0 && expected[shape as usize] != count {
+            return false;
+        }
+    } else if count == 0 || !nominal_text(&data, name, true) {
+        return false;
+    }
+    let mut starts = [0usize; 512];
+    let mut ends = [0usize; 512];
+    let mut at = vec.start + 8;
+    let mut last = 0u64;
+    let mut i: usize = 0;
+    while i < count as usize
+        decreases count as usize - i
+    {
+        let item = match payload::read_field(&data, at, vec.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let mut name_part = item;
+        if !is_product {
+            name_part = match payload::read_field(&data, item.start, item.end, Layout::Compact) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            let code = match payload::read_field(&data, name_part.end, item.end, Layout::Compact) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if code.end != item.end || code.end - code.start != 4 {
+                return false;
+            }
+            let num = match byteorder::read_uint(&data, code.start, code.end, 4, Endian::Little) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if num <= last {
+                return false;
+            }
+            last = num;
+        }
+        let label = match string(&data, name_part) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let valid = if is_product {
+            identifier(&data, label, false) && field_names(shape, &data, label, i)
+        } else {
+            nominal_text(&data, label, false)
+        };
+        if !valid {
+            return false;
+        }
+        let new = unique(&data, label, &mut starts, &mut ends);
+        if !new {
+            return false;
+        }
+        at = item.end;
+        i += 1;
+    }
+    if at != vec.end {
+        return false;
+    }
+    out.arity = if is_product { count as usize } else { 0usize };
+    out.reserved = shape;
+    true
+}
+pub fn product(data: &[u8], value: Span, product_info: &mut Product) -> bool {
+    record(&data, value, true, &mut product_info)
+}
+pub fn nominal(data: &[u8], value: Span) -> bool {
+    let mut dummy = Product { arity: 0, reserved: 0 };
+    record(&data, value, false, &mut dummy)
+}

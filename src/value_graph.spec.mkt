@@ -1,0 +1,8 @@
+use payload::Span;
+use payload::Layout;
+use byteorder::Endian;
+use descriptor_names::Product;
+/// Validate the already opened compact EntrypointValueTypeV1 node sequence.
+/// Includes nested cursor key schemas, compiler-owned products and the Unicode
+/// grammar for nominal type declarations.
+pub fn valid(data: &[u8], tape: Span) -> bool;

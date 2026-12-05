@@ -1,0 +1,12 @@
+use payload::Span;
+use payload::Layout;
+use byteorder::Endian;
+/// The struct's exact field count and reserved layout number (zero for ordinary declarations).
+#[derive(Copy)]
+pub struct Product {
+    pub arity: usize,
+    pub reserved: u8,
+}
+pub fn product(data: &[u8], value: Span, product_info: &mut Product) -> bool;
+pub fn nominal(data: &[u8], value: Span) -> bool;
+pub fn equal(data: &[u8], a: Span, b: Span) -> bool;

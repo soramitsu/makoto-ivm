@@ -1,0 +1,2 @@
+/// Rust Unicode scalar class used for non-ASCII nominal variant and type identities.
+pub fn class(code: u32) -> u32;

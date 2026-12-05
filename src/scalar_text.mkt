@@ -1,0 +1,467 @@
+const INVALID: u8 = 255;
+const AGGREGATE: u8 = 253;
+
+fn descriptor(data: &[u8], start: usize, length: usize) -> u8 {
+    if length < 53 || start > data.len() || length > data.len() - start {
+        return INVALID;
+    }
+    let end = start + length;
+    let mut header = [0u8; 40];
+    let mut i: usize = 0;
+    while i < 40
+        decreases 40 - i
+    {
+        header[i] = data[start + i];
+        i += 1;
+    }
+    let schema = [
+        0xe2u8,
+        0xdd,
+        0x09,
+        0xd8,
+        0x75,
+        0x65,
+        0xab,
+        0x3c,
+        0xe3,
+        0xfd,
+        0xea,
+        0x19,
+        0x68,
+        0x81,
+        0x2e,
+        0xd3,
+    ];
+    let frame = match frame::inspect_header(&header, &schema) {
+        Some(v) => v,
+        None => {
+            return INVALID;
+        }
+    };
+    if frame.layout != Layout::Compact
+        || frame.size != length - 40
+        || frame::extend_crc_range(0, &data, start + 40, end) != Some(frame.checksum) {
+        return INVALID;
+    }
+    let tape = match payload::read_field(&data, start + 40, end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return INVALID;
+        }
+    };
+    if tape.end != end {
+        return INVALID;
+    }
+    let count = match byteorder::read_uint(&data, tape.start, end, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return INVALID;
+        }
+    };
+    if count == 0 || count > 256 {
+        return INVALID;
+    }
+    // A single Leaf is the entire renderable schema surface. Handle its fixed
+    // canonical shape without allocating the complete graph's node workspace.
+    let at = tape.start + 8;
+    if count == 1
+        && end - at == 10
+        && data[at] == 9
+        && byteorder::read_uint(&data, at + 1, end, 4, Endian::Little) == Some(5u64)
+        && data[at + 5] == 4 {
+        let kind = match byteorder::read_uint(&data, at + 6, end, 4, Endian::Little) {
+            Some(v) => v,
+            None => {
+                return INVALID;
+            }
+        };
+        return if kind <= 13 { kind as u8 } else { INVALID };
+    }
+    if value_graph::valid(&data, tape) { AGGREGATE } else { INVALID }
+}
+
+// Convert nine decimal digits per division of the little-endian magnitude.
+fn decimal(value: &SignedInt, scale: u32, out: &mut [u8]) -> usize {
+    let mut digits = [0u8; 155];
+    let mut work = value.magnitude;
+    let mut used = 64usize;
+    let mut n: usize = 0;
+    while used > 0 && work[used - 1] == 0
+        decreases used
+    {
+        used -= 1;
+    }
+    while used > 0 && n < 155
+        decreases 155 - n
+    {
+        let mut part = 0u64;
+        let mut i = used;
+        while i > 0
+            decreases i
+        {
+            i -= 1;
+            let joined = (part << 8) | work[i] as u64;
+            work[i] = (joined / 1000000000) as u8;
+            part = joined % 1000000000;
+        }
+        while used > 0 && work[used - 1] == 0
+            decreases used
+        {
+            used -= 1;
+        }
+        i = 0;
+        while i < 9 && n < 155
+            decreases 9 - i
+        {
+            digits[n] = 48 + (part % 10) as u8;
+            n += 1;
+            i += 1;
+            part /= 10;
+            if used == 0 && part == 0 {
+                i = 9;
+            }
+        }
+    }
+    if n == 0 {
+        digits[0] = 48;
+        n = 1;
+    }
+    let mut at: usize = 0;
+    if value.negative {
+        out[at] = 45;
+        at += 1;
+    }
+    let places = scale as usize;
+    if n <= places {
+        out[at] = 48;
+        out[at + 1] = 46;
+        at += 2;
+        let mut zeroes = places - n;
+        while zeroes > 0
+            decreases zeroes
+        {
+            out[at] = 48;
+            at += 1;
+            zeroes -= 1;
+        }
+    }
+    let integral = n > places;
+    while n > 0
+        decreases n
+    {
+        if integral && n == places {
+            out[at] = 46;
+            at += 1;
+        }
+        n -= 1;
+        out[at] = digits[n];
+        at += 1;
+    }
+    at
+}
+
+fn parse_number(
+    kind: u16,
+    input: &[u8],
+    begin: usize,
+    length: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut value = int_operand::zero_int();
+    let mut scale = 0u32;
+    let mut meter = OperandGas {
+        used: 0,
+        charges: [0u64; 5],
+        pointer_fault: 0,
+        exhausted_phase: 0,
+    };
+    let valid = numeric_reader::decode_frame(
+        kind,
+        &input,
+        begin,
+        length,
+        u64::MAX,
+        &mut meter,
+        &mut value,
+        &mut scale,
+    );
+    if !valid {
+        return None;
+    }
+    let n = decimal(&value, scale, &mut out);
+    Some(n)
+}
+
+fn capture_error(host: &mut State, reason: Failure, fee: u64) -> Effect {
+    baseline_host::pointer_failure(
+        &mut host,
+        reason,
+        if reason == Failure::Workspace { 0u64 } else { fee },
+    )
+}
+
+fn field_size(n: usize) -> usize {
+    n + payload::length_size(Layout::Compact, n as u64)
+}
+
+// Norito return record with a 32-byte schema hash and one Pointer(Vec<u8>) atom.
+fn captured_size(n: usize) -> usize {
+    let vec = 8 + n;
+    let atom = 4 + field_size(vec);
+    40 + 33 + field_size(8 + field_size(atom))
+}
+
+pub fn call(
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if budget == 0 {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let raw = baseline_host::quoted_value(args[0], &mut host, &space, &backing, &image, &view);
+    let mut desc = match raw {
+        Some(v) => v,
+        None => Value { type_id: 0, first: 0, length: 0, literal: false },
+    };
+    if host.fault == Failure::Workspace {
+        return baseline_host::effect(0, false, 0);
+    }
+    if desc.type_id != 9 || desc.length > 65536 {
+        if budget < 32 {
+            host.quoted = budget;
+            host.actual = 32;
+            return baseline_host::pointer_failure(&mut host, Failure::QuoteExceeded, budget);
+        }
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 32);
+    }
+    let mut fee = 32 + desc.length as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let checked = baseline_host::authenticate_value(&mut desc, args[0], &space, &backing);
+    if checked != Failure::Clear {
+        return capture_error(&mut host, checked, fee);
+    }
+    let kind = if desc.literal {
+        descriptor(&image, desc.first + 7, desc.length)
+    } else {
+        descriptor(&backing, desc.first + 7, desc.length)
+    };
+    if kind == INVALID {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, fee);
+    }
+    if kind > 6 || kind == 5 {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+    }
+    fee += 32;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let base = args[1];
+    if args[2] != 1
+        || (base & 7) != 0
+        || base < 0x100000
+        || base >= 0x200000
+        || !baseline_host::owned(&host, base, 8) {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+    }
+    fee += 32 + desc.length as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let pos = match baseline_memory::offset(&space, base, 8) {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let word = match byteorder::read_uint(&backing, pos, backing.len(), 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let mut small = [0u8; 162];
+    let mut length: usize = 0;
+    let mut source = 0usize;
+    let mut literal = false;
+    let mut copy = false;
+    if kind == 3 {
+        if word > 1 {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+        }
+        if word == 1 {
+            small[0] = 116;
+            small[1] = 114;
+            small[2] = 117;
+            small[3] = 101;
+            length = 4;
+        } else {
+            small[0] = 102;
+            small[1] = 97;
+            small[2] = 108;
+            small[3] = 115;
+            small[4] = 101;
+            length = 5;
+        }
+    } else {
+        let expected = match kind {
+            0 => 17u16,
+            1 => 18u16,
+            2 => 16u16,
+            4 => 6u16,
+            _ => 3u16,
+        };
+        let raw_value = baseline_host::quoted_value(
+            word,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        let mut operand = match raw_value {
+            Some(v) => v,
+            None => {
+                let reason = host.fault;
+                return capture_error(&mut host, reason, fee);
+            }
+        };
+        if operand.type_id != expected {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, fee);
+        }
+        let envelope = operand.length + 39;
+        fee += envelope as u64;
+        if 73 + envelope > value_syscall::MAX_PAYLOAD {
+            let paid = if budget < fee { budget } else { fee };
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, paid);
+        }
+        if budget < fee {
+            return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+        }
+        let auth = baseline_host::authenticate_value(&mut operand, word, &space, &backing);
+        if auth == Failure::Workspace {
+            return capture_error(&mut host, auth, fee);
+        }
+        if auth != Failure::Clear {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+        }
+        source = operand.first + 7;
+        literal = operand.literal;
+        if kind == 4 {
+            if !value_syscall::valid_utf8(operand, &image, &backing) {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+            }
+            length = operand.length;
+            copy = true;
+        } else if kind == 6 {
+            let name = if literal {
+                name_frame::decode(&image, source, operand.length)
+            } else {
+                name_frame::decode(&backing, source, operand.length)
+            };
+            match name {
+                Some(v) => {
+                    source = v.start;
+                    length = v.end - v.start;
+                },
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+                }
+            }
+            copy = true;
+        } else {
+            let num = if literal {
+                parse_number(expected, &image, source, operand.length, &mut small)
+            } else {
+                parse_number(expected, &backing, source, operand.length, &mut small)
+            };
+            length = match num {
+                Some(v) => v,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+                }
+            };
+        }
+        if captured_size(envelope) > value_syscall::MAX_PAYLOAD {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+        }
+    }
+    fee += length as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let place = baseline_host::slot(length + 39, &mut host, &space, &backing);
+    let out = match place {
+        Some(v) => v,
+        None => {
+            let reason = host.fault;
+            return capture_error(&mut host, reason, fee);
+        }
+    };
+    if copy {
+        typed_data::move_bytes(literal, source, out.dest + 7, length, &image, &mut backing);
+    } else {
+        let mut i: usize = 0;
+        while i < length
+            decreases length - i
+        {
+            backing[out.dest + 7 + i] = small[i];
+            i += 1;
+        }
+    }
+    let finished = value_syscall::finish_envelope(Kind::Blob, &mut backing, out.dest, length);
+    assert finished;
+    baseline_host::commit_slot(out, fee, &mut host)
+}
+
+#[test]
+fn renders_negative_fraction_and_decimal_chunks() {
+    let mut n = int_operand::zero_int();
+    n.magnitude[0] = 125;
+    n.negative = true;
+    let mut text = [0u8; 162];
+    let a = decimal(&n, 4, &mut text);
+    let expected = b"-0.0125";
+    assert a == expected.len();
+    let mut i: usize = 0;
+    while i < a
+        decreases a - i
+    {
+        assert text[i] == expected[i];
+        i += 1;
+    }
+    n.negative = false;
+    n.magnitude[0] = 1;
+    n.magnitude[8] = 1;
+    let b = decimal(&n, 0, &mut text);
+    let large = b"18446744073709551617";
+    assert b == large.len();
+    i = 0;
+    while i < b
+        decreases b - i
+    {
+        assert text[i] == large[i];
+        i += 1;
+    }
+    // Increasing an envelope across these thresholds changes its compact prefixes.
+    let zero = captured_size(0);
+    let cross = captured_size(120);
+    let limit = captured_size(1048536);
+    assert zero == 96 && cross == 219 && limit == 1048638;
+}
+
+#[test]
+fn extended_scalar_call_and_legacy_low_byte_have_distinct_admission() {
+    let narrow = instruction_fetch::syscall_number(0x60010053);
+    let wide = instruction_fetch::syscall_number(0x62010053);
+    let legacy_allowed = baseline_surface::allows(narrow, false);
+    let wide_allowed = baseline_surface::allows(wide, false);
+    assert narrow == 0x53 && !legacy_allowed && wide == 0x10053 && wide_allowed;
+}

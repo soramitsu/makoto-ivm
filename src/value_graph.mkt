@@ -1,0 +1,369 @@
+struct Graph {
+    kind: [u8; 256],
+    value: [usize; 256],
+    arity: [usize; 256],
+    reserved: [u8; 256],
+    start: [usize; 256],
+    end: [usize; 256],
+    key_start: [usize; 256],
+    key_end: [usize; 256],
+    after: [usize; 256],
+}
+#[derive(Copy)]
+struct Node {
+    kind: u8,
+    value: usize,
+    arity: usize,
+    reserved: u8,
+    key: Span,
+}
+fn empty() -> Node {
+    Node { kind: 0, value: 0, arity: 0, reserved: 0, key: Span { start: 0, end: 0 } }
+}
+// Only canonical scalars, tuples of at least two children, and their nesting are valid keys.
+fn cursor(data: &[u8], record: Span, depth: usize, total: &mut usize, out: &mut Node) -> bool {
+    let vec = match payload::read_field(&data, record.start, record.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if vec.end != record.end {
+        return false;
+    }
+    let n = match byteorder::read_uint(&data, vec.start, vec.end, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if n == 0 || n > (256 - total) as u64 {
+        return false;
+    }
+    let mut levels = [0usize; 256];
+    let mut level: usize = 0;
+    let mut at = vec.start + 8;
+    let first = at;
+    let mut i: usize = 0;
+    while i < n as usize
+        decreases n as usize - i
+    {
+        while level > 0 && levels[level - 1] == 0
+            decreases level
+        {
+            level -= 1;
+        }
+        if depth + level + 1 > 256 {
+            return false;
+        }
+        if i != 0 {
+            if level == 0 {
+                return false;
+            }
+            levels[level - 1] -= 1;
+        }
+        let part = match payload::read_field(&data, at, vec.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let tag = match byteorder::read_uint(&data, part.start, part.end, 4, Endian::Little) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let width = part.end - part.start;
+        if tag == 1 && width == 7 && data[part.start + 4] == 2 {
+            let arity = (data[part.start + 5] as usize) | ((data[part.start + 6] as usize) << 8);
+            if arity < 2 || arity > 255 {
+                return false;
+            }
+            levels[level] = arity;
+            level += 1;
+        } else if tag == 5 && width == 9 && data[part.start + 4] == 4 {
+            let leaf = match byteorder::read_uint(
+                &data,
+                part.start + 5,
+                part.end,
+                4,
+                Endian::Little,
+            ) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if leaf == 5 || leaf > 13 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        at = part.end;
+        i += 1;
+    }
+    while level > 0 && levels[level - 1] == 0
+        decreases level
+    {
+        level -= 1;
+    }
+    if level != 0 || at != vec.end {
+        return false;
+    }
+    total += n as usize;
+    out.key = Span { start: first, end: at };
+    true
+}
+
+fn node(data: &[u8], part: Span, depth: usize, total: &mut usize, out: &mut Node) -> bool {
+    let tag = match byteorder::read_uint(&data, part.start, part.end, 4, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if tag > 9 {
+        return false;
+    }
+    out.kind = tag as u8;
+    if tag == 2 || tag == 3 || tag == 6 {
+        out.arity = if tag == 2 { 1usize } else if tag == 3 { 2usize } else { 0usize };
+        return part.end == part.start + 4;
+    }
+    let v = match payload::read_field(&data, part.start + 4, part.end, Layout::Compact) {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    if v.end != part.end {
+        return false;
+    }
+    let size = v.end - v.start;
+    if tag == 0 {
+        let mut product = Product { arity: 0, reserved: 0 };
+        let ok = descriptor_names::product(&data, v, &mut product);
+        out.arity = product.arity;
+        out.reserved = product.reserved;
+        return ok;
+    }
+    if tag == 8 {
+        return cursor(&data, v, depth, &mut total, &mut out);
+    }
+    if tag == 7 || tag == 9 {
+        return descriptor_names::nominal(&data, v);
+    }
+    if tag == 4 {
+        if size != 2 || data[v.start] != 1 {
+            return false;
+        }
+        out.value = data[v.start + 1] as usize;
+        out.arity = 1;
+        return out.value > 0 && out.value <= 64;
+    }
+    let value = match byteorder::read_uint(
+        &data,
+        v.start,
+        v.end,
+        if tag == 5 { 4usize } else { 2usize },
+        Endian::Little,
+    ) {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    out.value = value as usize;
+    if tag == 5 {
+        return size == 4 && value <= 13;
+    }
+    out.arity = out.value;
+    size == 2 && value >= 2 && value <= 255
+}
+
+// Each fixed product uses only leaf and Option nodes. Leaf codes are 16 + kind.
+fn fixed(nodes: &Graph, start: usize, plan: &[u8], begin: usize, end: usize) -> bool {
+    if nodes.after[start] != start + 1 + end - begin {
+        return false;
+    }
+    let mut i = begin;
+    while i < end
+        decreases end - i
+    {
+        let at = start + 1 + i - begin;
+        let code = if nodes.kind[at] == 5 { 16 + nodes.value[at] } else { nodes.kind[at] as usize };
+        if code != plan[i] as usize {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn shapes(data: &[u8], nodes: &Graph, i: usize) -> bool {
+    let id = nodes.reserved[i] as usize;
+    if id == 0 {
+        return true;
+    }
+    let end = nodes.after[i];
+    if id <= 6 {
+        let plan = [
+            23u8,
+            21,
+            25,
+            18,
+            24,
+            20,
+            2,
+            20,
+            23,
+            18,
+            2,
+            16,
+            21,
+            26,
+            23,
+            21,
+            27,
+            23,
+            21,
+            24,
+            23,
+            16,
+            18,
+            2,
+            18,
+            18,
+        ];
+        let bounds = [0usize, 2, 4, 13, 16, 19, 26];
+        return fixed(&nodes, i, &plan, bounds[id - 1], bounds[id]);
+    }
+    if i + 3 >= end || nodes.kind[i + 1] != 4 {
+        return false;
+    }
+    let element = i + 2;
+    let next = nodes.after[element];
+    if next + 2 != end || nodes.kind[next] != 2 {
+        return false;
+    }
+    if id == 7 {
+        return nodes.value[i + 1] == 64
+            && nodes.reserved[element] >= 1
+            && nodes.reserved[element] <= 5
+            && nodes.kind[next + 1] == 5
+            && nodes.value[next + 1] == 0;
+    }
+    if nodes.kind[element] != 1 || nodes.arity[element] != 2 || nodes.kind[next + 1] != 8 {
+        return false;
+    }
+    let key_start = element + 1;
+    let key_end = nodes.after[key_start];
+    let outer = Span { start: nodes.start[key_start], end: nodes.end[key_end - 1] };
+    descriptor_names::equal(
+        &data,
+        outer,
+        Span { start: nodes.key_start[next + 1], end: nodes.key_end[next + 1] },
+    )
+}
+
+pub fn valid(data: &[u8], tape: Span) -> bool {
+    let count = match byteorder::read_uint(&data, tape.start, tape.end, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if count == 0 || count > 256 || tape.end > data.len() {
+        return false;
+    }
+    let n = count as usize;
+    let mut total = n;
+    let blank = empty();
+    let mut nodes = Graph {
+        kind: [0u8; 256],
+        value: [0usize; 256],
+        arity: [0usize; 256],
+        reserved: [0u8; 256],
+        start: [0usize; 256],
+        end: [0usize; 256],
+        key_start: [0usize; 256],
+        key_end: [0usize; 256],
+        after: [0usize; 256],
+    };
+    let mut levels = [0usize; 256];
+    let mut level: usize = 0;
+    let mut at = tape.start + 8;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        while level > 0 && levels[level - 1] == 0
+            decreases level
+        {
+            level -= 1;
+        }
+        if i != 0 {
+            if level == 0 {
+                return false;
+            }
+            levels[level - 1] -= 1;
+        }
+        let item = match payload::read_field(&data, at, tape.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let mut current = blank;
+        let ok = node(&data, item, level + 1, &mut total, &mut current);
+        if !ok {
+            return false;
+        }
+        if current.arity > 0 {
+            levels[level] = current.arity;
+            level += 1;
+        }
+        nodes.start[i] = at;
+        nodes.end[i] = item.end;
+        nodes.key_start[i] = current.key.start;
+        nodes.key_end[i] = current.key.end;
+        nodes.kind[i] = current.kind;
+        nodes.value[i] = current.value;
+        nodes.arity[i] = current.arity;
+        nodes.reserved[i] = current.reserved;
+        at = item.end;
+        i += 1;
+    }
+    while level > 0 && levels[level - 1] == 0
+        decreases level
+    {
+        level -= 1;
+    }
+    if at != tape.end || level != 0 {
+        return false;
+    }
+    i = n;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let mut end = i + 1;
+        let mut children = nodes.arity[i];
+        while children > 0
+            decreases children
+        {
+            if end >= n {
+                return false;
+            }
+            end = nodes.after[end];
+            children -= 1;
+        }
+        nodes.after[i] = end;
+        if !shapes(&data, &nodes, i) {
+            return false;
+        }
+    }
+    nodes.after[0] == n
+}

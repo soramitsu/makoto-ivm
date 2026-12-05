@@ -1,0 +1,24 @@
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_host::State;
+use baseline_image::View;
+use payload::Layout;
+use int_operand::SignedInt;
+use numeric_reader::OperandGas;
+use pointer_abi::Kind;
+use value_syscall::Value;
+use byteorder::Endian;
+
+/// Inspect a canonical entrypoint schema, then capture its one public heap word.
+/// Pointer quotes pay for the entire envelope before checking its digest or value.
+/// Validate nominal, named product and cursor graphs before selecting a scalar.
+/// A malformed schema traps in the decoder. A valid non-scalar fails selection.
+pub fn call(
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
