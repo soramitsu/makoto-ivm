@@ -41,7 +41,10 @@ fn body(image: &[u8], used: usize, region: Segment) -> Stage {
                 && !baseline_host::handles(n) {
                 return Stage::RequiresHost;
             }
-        } else if (op >= 1 && op <= 42) || op == 0x34 || op == 0x35 {
+        } else if (op >= 1 && op <= 42)
+            || op == 0x34
+            || op == 0x35
+            || signature_syscall::instruction_scheme(op as u8) != 0 {
             if rd == 1 || rd == 31 {
                 return Stage::Bytecode;
             }

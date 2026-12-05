@@ -130,8 +130,12 @@ fn main() -> io::Result<()> {
         out: io::stdout().lock(),
         cases: 0,
     };
-    if std::env::args().nth(1).as_deref() == Some("--signatures") {
-        signature_cases::run(&mut o)?;
+    let selection = std::env::args().nth(1);
+    if matches!(
+        selection.as_deref(),
+        Some("--signatures" | "--signature-opcodes")
+    ) {
+        signature_cases::run(&mut o, selection.as_deref() == Some("--signature-opcodes"))?;
         eprintln!("{}", o.cases);
         return Ok(());
     }

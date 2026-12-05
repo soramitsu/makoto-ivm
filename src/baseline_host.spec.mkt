@@ -95,3 +95,16 @@ pub fn signature(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+/// Execute a direct public signature instruction after its fixed opcode price. A complete v1
+/// header earns its byte charge independently of the nominal TLV type or verification result.
+pub fn signature_opcode(
+    scheme: u64,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

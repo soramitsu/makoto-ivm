@@ -13,3 +13,6 @@ pub fn verify(
     sig: &[u8; 3309],
     sig_len: usize,
 ) -> bool;
+
+/// Map a direct baseline single-signature instruction to its cryptographic scheme.
+pub fn instruction_scheme(op: u8) -> u64;

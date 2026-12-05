@@ -64,3 +64,26 @@ fn unknown_schemes_and_wrong_widths_return_false() {
     let reversed = verify(3, &message, 1, 0, &key, 1952, &sig, 3309);
     assert !unknown && !wrong_size && !reversed;
 }
+
+pub fn instruction_scheme(op: u8) -> u64 {
+    if op == 0x87 {
+        return 1;
+    }
+    if op == 0x89 {
+        return 2;
+    }
+    if op == 0x8a {
+        return 3;
+    }
+    0
+}
+
+#[test]
+fn only_single_signature_instructions_select_an_individual_scheme() {
+    let ed = instruction_scheme(0x87);
+    let batch = instruction_scheme(0x88);
+    let ecdsa = instruction_scheme(0x89);
+    let mldsa = instruction_scheme(0x8a);
+    let syscall = instruction_scheme(0xfc);
+    assert ed == 1 && batch == 0 && ecdsa == 2 && mldsa == 3 && syscall == 0;
+}

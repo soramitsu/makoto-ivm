@@ -3,7 +3,7 @@ use super::{HALT, Oracle, PUBLISH, PointerType, encode_tlv, image_with_literals,
 use iroha_crypto::{Algorithm, KeyPair, Signature};
 use std::io::Write;
 
-pub(super) fn run<W: Write>(oracle: &mut Oracle<W>) -> io::Result<()> {
+pub(super) fn run<W: Write>(oracle: &mut Oracle<W>, direct: bool) -> io::Result<()> {
     for (scheme, alg) in [
         (1u64, Algorithm::Ed25519),
         (2, Algorithm::Secp256k1),
@@ -23,8 +23,27 @@ pub(super) fn run<W: Write>(oracle: &mut Oracle<W>) -> io::Result<()> {
             // Use the full INPUT workspace of the shared literal-program comparison.
             data.push((0, encode_tlv(PointerType::Blob, &[0x42; 512]).unwrap()));
             let scalar = op(0x35, 13, 0, 3);
-            let verify = 0x600000fc;
-            let base = vec![ptr(10, 0), ptr(11, 1), ptr(12, 2), scalar, verify, HALT];
+            let direct_opcode = match scheme {
+                1 => 0x87,
+                2 => 0x89,
+                3 => 0x8a,
+                _ => unreachable!(),
+            };
+            let verify = if direct {
+                op(direct_opcode, 12, 10, 11)
+            } else {
+                0x600000fc
+            };
+            let result = if direct {
+                op(0x20, 10, 12, 0)
+            } else {
+                op(0x20, 10, 10, 0)
+            };
+            let mut base = vec![ptr(10, 0), ptr(11, 1), ptr(12, 2), scalar, verify];
+            if direct {
+                base.push(result);
+            }
+            base.push(HALT);
             let gas = 100000;
             let genuine = oracle.run(&image_with_literals(&base, &data), gas, 0, 256)?;
             assert_eq!(
@@ -54,14 +73,33 @@ pub(super) fn run<W: Write>(oracle: &mut Oracle<W>) -> io::Result<()> {
             for (used, heap) in [(0, 256), (65_536, room)] {
                 oracle.run(&image_with_literals(&mixed, &data), gas, used, heap)?;
             }
-            let cost = 64 + (msg.len() + sig.payload().len() + pk.len()) as u64;
+            let fixed = if direct {
+                match scheme {
+                    1 => 1000,
+                    2 => 1500,
+                    3 => 5000,
+                    _ => unreachable!(),
+                }
+            } else {
+                64
+            };
+            let cost = fixed + (msg.len() + sig.payload().len() + pk.len()) as u64;
             for budget in [cost - 1, cost, cost + 5, cost + 20] {
                 oracle.run(&image_with_literals(&base, &data), budget, 0, 256)?;
             }
-            for n in [0u64, 4, 257, u64::MAX] {
-                let mut foreign = data.clone();
-                foreign[3].1 = n.to_le_bytes().to_vec();
-                oracle.run(&image_with_literals(&base, &foreign), gas, 0, 256)?;
+            if direct {
+                // Aliased registers read their original pointer before writing the boolean result.
+                for (rd, rs1, rs2) in [(12, 10, 10), (12, 12, 11), (0, 10, 11), (12, 11, 12)] {
+                    let mut aliased = base.clone();
+                    aliased[4] = op(direct_opcode, rd, rs1, rs2);
+                    oracle.run(&image_with_literals(&aliased, &data), gas, 0, 256)?;
+                }
+            } else {
+                for n in [0u64, 4, 257, u64::MAX] {
+                    let mut foreign = data.clone();
+                    foreign[3].1 = n.to_le_bytes().to_vec();
+                    oracle.run(&image_with_literals(&base, &foreign), gas, 0, 256)?;
+                }
             }
             for index in 0..3 {
                 for kind in [PointerType::Blob, PointerType::NoritoBytes] {

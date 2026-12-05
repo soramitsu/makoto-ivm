@@ -217,12 +217,12 @@ pub fn invoke(
     effect(quote, true, space.heap_bytes as u64)
 }
 
-fn blob_size(data: &[u8], header: usize) -> Option<usize> {
+fn payload_size(data: &[u8], header: usize, require_blob: bool) -> Option<usize> {
     if header > data.len() || data.len() - header < 7 || data[header + 2] != 1 {
         return None;
     }
     let id = (data[header] as u16) << 8 | data[header + 1] as u16;
-    if id != pointer_abi::type_id(Kind::Blob) {
+    if require_blob && id != pointer_abi::type_id(Kind::Blob) {
         return None;
     }
     Some(((data[header + 3] as usize) << 24)
@@ -240,6 +240,7 @@ struct Blob {
 // Read only the structural header and check guest ownership before reserving gas.
 fn quoted_blob(
     pointer: u64,
+    require_blob: bool,
     host: &mut State,
     space: &Layout,
     backing: &[u8],
@@ -254,7 +255,7 @@ fn quoted_blob(
                 return None;
             }
         };
-        let length = match blob_size(&image, cell.start) {
+        let length = match payload_size(&image, cell.start, require_blob) {
             Some(v) => v,
             None => {
                 return None;
@@ -276,7 +277,7 @@ fn quoted_blob(
             return None;
         }
     };
-    let length = match blob_size(&backing, header) {
+    let length = match payload_size(&backing, header, require_blob) {
         Some(v) => v,
         None => {
             return None;
@@ -329,21 +330,21 @@ pub fn signature(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    let msg_header = quoted_blob(args[0], &mut host, &space, &backing, &image, &view);
+    let msg_header = quoted_blob(args[0], true, &mut host, &space, &backing, &image, &view);
     let mut msg = match msg_header {
         Some(value) => value,
         None => {
             return effect(0, false, 0);
         }
     };
-    let sig_header = quoted_blob(args[1], &mut host, &space, &backing, &image, &view);
+    let sig_header = quoted_blob(args[1], true, &mut host, &space, &backing, &image, &view);
     let mut sig = match sig_header {
         Some(value) => value,
         None => {
             return effect(0, false, 0);
         }
     };
-    let key_header = quoted_blob(args[2], &mut host, &space, &backing, &image, &view);
+    let key_header = quoted_blob(args[2], true, &mut host, &space, &backing, &image, &view);
     let mut key = match key_header {
         Some(value) => value,
         None => {
@@ -367,11 +368,22 @@ pub fn signature(
     if failure != Failure::Clear {
         return pointer_failure(&mut host, failure, quote);
     }
-    let scheme = args[3];
+    let ok = verify_payloads(args[3], msg, sig, key, &backing, &image);
+    effect(quote, true, if ok { 1u64 } else { 0u64 })
+}
+
+fn verify_payloads(
+    scheme: u64,
+    msg: Blob,
+    sig: Blob,
+    key: Blob,
+    backing: &[u8],
+    image: &[u8],
+) -> bool {
     if !((scheme == 1 && key.length == 32 && sig.length == 64)
         || (scheme == 2 && key.length == 33 && sig.length == 64)
         || (scheme == 3 && key.length == 1952 && sig.length == 3309)) {
-        return effect(quote, true, 0);
+        return false;
     }
     let mut signature_bytes = [0u8; 3309];
     let mut key_bytes = [0u8; 1952];
@@ -379,7 +391,7 @@ pub fn signature(
     copy_blob(&mut key_bytes, key, &backing, &image);
     let start = msg.first + 7;
     let end = start + msg.length;
-    let ok = if msg.literal {
+    if msg.literal {
         signature_syscall::verify(
             scheme,
             &image,
@@ -401,7 +413,82 @@ pub fn signature(
             &signature_bytes,
             sig.length,
         )
+    }
+}
+
+fn is_blob(operand: Blob, backing: &[u8], image: &[u8]) -> bool {
+    let id = if operand.literal {
+        (image[operand.first] as u16) << 8 | image[operand.first + 1] as u16
+    } else {
+        (backing[operand.first] as u16) << 8 | backing[operand.first + 1] as u16
     };
+    id == pointer_abi::type_id(Kind::Blob)
+}
+
+pub fn signature_opcode(
+    scheme: u64,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    // The direct instruction scans all three v1 headers, including the length of an
+    // operand with a different nominal type, before it decides the byte surcharge.
+    let message = quoted_blob(args[0], false, &mut host, &space, &backing, &image, &view);
+    if host.fault == Failure::Workspace {
+        return effect(0, false, 0);
+    }
+    let signature = quoted_blob(args[1], false, &mut host, &space, &backing, &image, &view);
+    if host.fault == Failure::Workspace {
+        return effect(0, false, 0);
+    }
+    let public_key = quoted_blob(args[2], false, &mut host, &space, &backing, &image, &view);
+    if host.fault == Failure::Workspace {
+        return effect(0, false, 0);
+    }
+    host.fault = Failure::Clear;
+    let mut msg = match message {
+        Some(v) => v,
+        None => {
+            return effect(0, true, 0);
+        }
+    };
+    let mut sig = match signature {
+        Some(v) => v,
+        None => {
+            return effect(0, true, 0);
+        }
+    };
+    let mut key = match public_key {
+        Some(v) => v,
+        None => {
+            return effect(0, true, 0);
+        }
+    };
+    let quote = msg.length as u64 + sig.length as u64 + key.length as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let msg_state = authenticate_blob(&mut msg, args[0], &space, &backing);
+    let sig_state = authenticate_blob(&mut sig, args[1], &space, &backing);
+    let key_state = authenticate_blob(&mut key, args[2], &space, &backing);
+    if msg_state == Failure::Workspace
+        || sig_state == Failure::Workspace
+        || key_state == Failure::Workspace {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if msg_state != Failure::Clear
+        || sig_state != Failure::Clear
+        || key_state != Failure::Clear
+        || !is_blob(msg, &backing, &image)
+        || !is_blob(sig, &backing, &image)
+        || !is_blob(key, &backing, &image) {
+        return effect(quote, true, 0);
+    }
+    let ok = verify_payloads(scheme, msg, sig, key, &backing, &image);
     effect(quote, true, if ok { 1u64 } else { 0u64 })
 }
 
@@ -415,7 +502,7 @@ fn hash_blob(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    let header = quoted_blob(argument, &mut host, &space, &backing, &image, &view);
+    let header = quoted_blob(argument, true, &mut host, &space, &backing, &image, &view);
     let mut blob = match header {
         Some(v) => v,
         None => {

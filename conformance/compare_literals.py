@@ -16,7 +16,9 @@ def main():
     parser.add_argument("--compiler-deps", required=True, type=Path)
     parser.add_argument("--iroha-rustc", default="rustc")
     parser.add_argument("--makoto-rustc", default="rustc")
-    parser.add_argument("--signatures", action="store_true", help="exercise the three VERIFY_SIGNATURE schemes")
+    selected = parser.add_mutually_exclusive_group()
+    selected.add_argument("--signature-opcodes", action="store_true", help="exercise the direct signature instructions")
+    selected.add_argument("--signatures", action="store_true", help="exercise the three VERIFY_SIGNATURE schemes")
     args = parser.parse_args()
     rust_ivm = args.ivm_rlib.resolve(strict=True)
     compiler = args.kamotsu.resolve(strict=True)
@@ -35,7 +37,8 @@ def main():
                 raise ValueError(f"expected one {crate} rlib from this compiler build, found {libs}")
             build.extend(["--extern", f"{crate}={libs[0]}"])
         subprocess.run([*build, HERE / "literal_interpreter.rs", "-o", interpreted], check=True, cwd=deps)
-        stock = subprocess.run([oracle, *(["--signatures"] if args.signatures else [])], check=True, capture_output=True)
+        selection = ["--signature-opcodes"] if args.signature_opcodes else ["--signatures"] if args.signatures else []
+        stock = subprocess.run([oracle, *selection], check=True, capture_output=True)
         count = int(stock.stderr.splitlines()[-1])
         for name, run in [
             ("checked native", [package / "target/debug/literal_cases"]),

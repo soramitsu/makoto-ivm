@@ -299,23 +299,37 @@ fn main() -> io::Result<()> {
                         .unwrap()
                 })
                 .collect();
-                let words = [
-                    vec![
-                        0x20080c00,
-                        0x340a0000,
-                        0x340b0001,
-                        0x340c0002,
-                        0x200d0000 | scheme,
-                        0x620000fc,
-                        0x20050a00,
-                        0x200c0800,
-                    ],
-                    end.to_vec(),
-                ]
-                .concat();
-                let image = literal_workload(&original, &words, &literals);
-                run(&image, 10000, if authentic { 10 } else { 11 })?;
-                run(&image, 30, 0)?;
+                for direct in [false, true] {
+                    let opcode = match scheme {
+                        1 => 0x87,
+                        2 => 0x89,
+                        3 => 0x8a,
+                        _ => unreachable!(),
+                    };
+                    let verify = if direct {
+                        opcode << 24 | 12 << 16 | 10 << 8 | 11
+                    } else {
+                        0x620000fc
+                    };
+                    let capture = if direct { 0x20050c00 } else { 0x20050a00 };
+                    let words = [
+                        vec![
+                            0x20080c00,
+                            0x340a0000,
+                            0x340b0001,
+                            0x340c0002,
+                            0x200d0000 | scheme,
+                            verify,
+                            capture,
+                            0x200c0800,
+                        ],
+                        end.to_vec(),
+                    ]
+                    .concat();
+                    let image = literal_workload(&original, &words, &literals);
+                    run(&image, 25000, if authentic { 10 } else { 11 })?;
+                    run(&image, 30, 0)?;
+                }
             }
         }
         let wrong_count = [0x310c0000, 0x200a0c00, 0x200b0002, 0x48000100];

@@ -472,6 +472,7 @@ fn execute(
         let literal = region.header != 0 && (op == 52 || op == 53);
         let vector = vector_instructions::handles(op);
         let hashing = memory_enabled && crypto_instructions::handles(op);
+        let signing = if memory_enabled { signature_syscall::instruction_scheme(op) } else { 0 };
         if !arithmetic
             && !control
             && !memory
@@ -479,6 +480,7 @@ fn execute(
             && !literal
             && !vector
             && !hashing
+            && signing == 0
             && op != 97 {
             return Stop::ExternalInstruction;
         }
@@ -496,7 +498,28 @@ fn execute(
         let next = pc +% 4;
         let mut target = next;
         let mut cycles: u64 = 1;
-        if vector {
+        if signing != 0 {
+            let args = [reg(&machine, rs), reg(&machine, rt), reg(&machine, rd)];
+            let change = baseline_host::signature_opcode(
+                signing,
+                args,
+                machine.gas,
+                &mut host,
+                &space,
+                &backing,
+                &code,
+                &view,
+            );
+            if host.fault == Failure::Workspace {
+                machine.gas += price;
+                return Stop::HostFault;
+            }
+            if host.fault == Failure::OutOfGas {
+                return Stop::OutOfGas;
+            }
+            machine.gas -= change.charge;
+            store(&mut machine, rd, change.value);
+        } else if vector {
             let mut length = machine.vector_length;
             let status = vector_instructions::apply(
                 word,
