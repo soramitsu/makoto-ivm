@@ -5,6 +5,8 @@ pub fn start(heap_ceiling: usize) -> State {
         input_used: 0,
         output_used: 0,
         fault: Failure::Clear,
+        quoted: 0,
+        actual: 0,
     }
 }
 
@@ -217,36 +219,27 @@ pub fn invoke(
     effect(quote, true, space.heap_bytes as u64)
 }
 
-fn payload_size(data: &[u8], header: usize, require_blob: bool) -> Option<usize> {
-    if header > data.len() || data.len() - header < 7 || data[header + 2] != 1 {
+fn value_header(data: &[u8], first: usize, literal: bool) -> Option<Value> {
+    if first > data.len() || data.len() - first < 7 || data[first + 2] != 1 {
         return None;
     }
-    let id = (data[header] as u16) << 8 | data[header + 1] as u16;
-    if require_blob && id != pointer_abi::type_id(Kind::Blob) {
-        return None;
-    }
-    Some(((data[header + 3] as usize) << 24)
-        | ((data[header + 4] as usize) << 16)
-        | ((data[header + 5] as usize) << 8)
-        | data[header + 6] as usize)
+    let id = (data[first] as u16) << 8 | data[first + 1] as u16;
+    let length = ((data[first + 3] as usize) << 24)
+        | ((data[first + 4] as usize) << 16)
+        | ((data[first + 5] as usize) << 8)
+        | data[first + 6] as usize;
+    Some(Value { literal: literal, first: first, type_id: id, length: length })
 }
 
-#[derive(Copy)]
-struct Blob {
-    literal: bool,
-    first: usize,
-    length: usize,
-}
 // Read only the structural header and check guest ownership before reserving gas.
-fn quoted_blob(
+fn raw_value(
     pointer: u64,
-    require_blob: bool,
     host: &mut State,
     space: &Layout,
     backing: &[u8],
     image: &[u8],
     view: &View,
-) -> Option<Blob> {
+) -> Option<Value> {
     host.fault = Failure::NoritoInvalid;
     if pointer < 0x100000 {
         let cell = match baseline_image::pointer(&image, &view, pointer) {
@@ -255,17 +248,17 @@ fn quoted_blob(
                 return None;
             }
         };
-        let length = match payload_size(&image, cell.start, require_blob) {
+        let value = match value_header(&image, cell.start, true) {
             Some(v) => v,
             None => {
                 return None;
             }
         };
-        if cell.end - cell.start != length + 39 {
+        if cell.end - cell.start != value.length + 39 {
             return None;
         }
         host.fault = Failure::Clear;
-        return Some(Blob { literal: true, first: cell.start, length: length });
+        return Some(value);
     }
     if !owned(&host, pointer, 7) {
         return None;
@@ -277,22 +270,65 @@ fn quoted_blob(
             return None;
         }
     };
-    let length = match payload_size(&backing, header, require_blob) {
+    let value = match value_header(&backing, header, false) {
         Some(v) => v,
         None => {
             return None;
         }
     };
-    if !owned(&host, pointer, length + 39) {
+    if !owned(&host, pointer, value.length + 39) {
         return None;
     }
     host.fault = Failure::Clear;
-    Some(Blob { literal: false, first: header, length: length })
+    Some(value)
+}
+
+fn quoted_value(
+    pointer: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value> {
+    let raw = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    match raw {
+        Some(v) => {
+            if pointer_abi::from_id(v.type_id) != None {
+                return Some(v);
+            }
+            host.fault = Failure::NoritoInvalid;
+            None
+        }
+        None => None,
+    }
+}
+
+fn quoted_blob(
+    pointer: u64,
+    require_blob: bool,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value> {
+    let raw = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    match raw {
+        Some(v) => {
+            if !require_blob || v.type_id == pointer_abi::type_id(Kind::Blob) {
+                return Some(v);
+            }
+            host.fault = Failure::NoritoInvalid;
+            None
+        }
+        None => None,
+    }
 }
 
 // The immutable image was authenticated at admission. Read writable guest bytes after the
 // reservation so a digest mismatch consumes the host fee and a missing window remains resumable.
-fn authenticate_blob(blob: &mut Blob, pointer: u64, space: &Layout, backing: &[u8]) -> Failure {
+fn authenticate_value(blob: &mut Value, pointer: u64, space: &Layout, backing: &[u8]) -> Failure {
     if blob.literal {
         return Failure::Clear;
     }
@@ -311,7 +347,7 @@ fn authenticate_blob(blob: &mut Blob, pointer: u64, space: &Layout, backing: &[u
     blob.first = first;
     Failure::Clear
 }
-fn copy_blob(out: &mut [u8], blob: Blob, backing: &[u8], image: &[u8]) {
+fn copy_blob(out: &mut [u8], blob: Value, backing: &[u8], image: &[u8]) {
     let mut i: usize = 0;
     while i < blob.length && i < out.len()
         decreases out.len() - i
@@ -355,12 +391,12 @@ pub fn signature(
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
-    let mut failure = authenticate_blob(&mut msg, args[0], &space, &backing);
+    let mut failure = authenticate_value(&mut msg, args[0], &space, &backing);
     if failure == Failure::Clear {
-        failure = authenticate_blob(&mut sig, args[1], &space, &backing);
+        failure = authenticate_value(&mut sig, args[1], &space, &backing);
     }
     if failure == Failure::Clear {
-        failure = authenticate_blob(&mut key, args[2], &space, &backing);
+        failure = authenticate_value(&mut key, args[2], &space, &backing);
     }
     if failure == Failure::Workspace {
         return pointer_failure(&mut host, failure, 0);
@@ -374,9 +410,9 @@ pub fn signature(
 
 fn verify_payloads(
     scheme: u64,
-    msg: Blob,
-    sig: Blob,
-    key: Blob,
+    msg: Value,
+    sig: Value,
+    key: Value,
     backing: &[u8],
     image: &[u8],
 ) -> bool {
@@ -414,15 +450,6 @@ fn verify_payloads(
             sig.length,
         )
     }
-}
-
-fn is_blob(operand: Blob, backing: &[u8], image: &[u8]) -> bool {
-    let id = if operand.literal {
-        (image[operand.first] as u16) << 8 | image[operand.first + 1] as u16
-    } else {
-        (backing[operand.first] as u16) << 8 | backing[operand.first + 1] as u16
-    };
-    id == pointer_abi::type_id(Kind::Blob)
 }
 
 pub fn signature_opcode(
@@ -472,9 +499,9 @@ pub fn signature_opcode(
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
-    let msg_state = authenticate_blob(&mut msg, args[0], &space, &backing);
-    let sig_state = authenticate_blob(&mut sig, args[1], &space, &backing);
-    let key_state = authenticate_blob(&mut key, args[2], &space, &backing);
+    let msg_state = authenticate_value(&mut msg, args[0], &space, &backing);
+    let sig_state = authenticate_value(&mut sig, args[1], &space, &backing);
+    let key_state = authenticate_value(&mut key, args[2], &space, &backing);
     if msg_state == Failure::Workspace
         || sig_state == Failure::Workspace
         || key_state == Failure::Workspace {
@@ -483,9 +510,9 @@ pub fn signature_opcode(
     if msg_state != Failure::Clear
         || sig_state != Failure::Clear
         || key_state != Failure::Clear
-        || !is_blob(msg, &backing, &image)
-        || !is_blob(sig, &backing, &image)
-        || !is_blob(key, &backing, &image) {
+        || msg.type_id != pointer_abi::type_id(Kind::Blob)
+        || sig.type_id != pointer_abi::type_id(Kind::Blob)
+        || key.type_id != pointer_abi::type_id(Kind::Blob) {
         return effect(quote, true, 0);
     }
     let ok = verify_payloads(scheme, msg, sig, key, &backing, &image);
@@ -514,7 +541,7 @@ fn hash_blob(
     if quote > budget {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
-    let failure = authenticate_blob(&mut blob, argument, &space, &backing);
+    let failure = authenticate_value(&mut blob, argument, &space, &backing);
     if failure == Failure::Workspace {
         return pointer_failure(&mut host, failure, 0);
     }
@@ -580,6 +607,51 @@ pub fn invoke_image(
     publish_bytes(&image, cell.start, length, quote, &mut host, &space, &mut backing)
 }
 
+#[derive(Copy)]
+struct Slot {
+    address: u64,
+    dest: usize,
+    spill: bool,
+    next: usize,
+}
+
+fn slot(length: usize, host: &mut State, space: &Layout, backing: &[u8]) -> Option<Slot> {
+    let aligned = (host.input_used + 7) & !7usize;
+    let spill = length > 65536 - aligned;
+    let reserve = (length + 7) & !7usize;
+    let address = if spill {
+        if host.heap_used > space.heap_bytes || reserve > space.heap_bytes - host.heap_used {
+            host.fault = Failure::OutOfMemory;
+            return None;
+        }
+        0x100000 + host.heap_used as u64
+    } else {
+        0x200000 + aligned as u64
+    };
+    let dest = match baseline_memory::offset(&space, address, length) {
+        Some(n) => n,
+        None => {
+            host.fault = Failure::Workspace;
+            return None;
+        }
+    };
+    if dest > backing.len() || length > backing.len() - dest {
+        host.fault = Failure::Workspace;
+        return None;
+    }
+    let next = if spill { host.heap_used + reserve } else { aligned + length };
+    Some(Slot { address: address, dest: dest, spill: spill, next: next })
+}
+
+fn commit_slot(place: Slot, quote: u64, host: &mut State) -> Effect {
+    if place.spill {
+        host.heap_used = place.next;
+    } else {
+        host.input_used = place.next;
+    }
+    effect(quote, true, place.address)
+}
+
 fn publish_bytes(
     source: &[u8],
     first: usize,
@@ -589,26 +661,14 @@ fn publish_bytes(
     space: &Layout,
     backing: &mut [u8],
 ) -> Effect {
-    let aligned = (host.input_used + 7) & !7usize;
-    let spill = length > 65536 - aligned;
-    let reserve = (length + 7) & !7usize;
-    let address = if spill {
-        if host.heap_used > space.heap_bytes || reserve > space.heap_bytes - host.heap_used {
-            return pointer_failure(&mut host, Failure::OutOfMemory, quote);
-        }
-        0x100000 + host.heap_used as u64
-    } else {
-        0x200000 + aligned as u64
-    };
-    let dest = match baseline_memory::offset(&space, address, length) {
-        Some(n) => n,
+    let inspected = slot(length, &mut host, &space, &backing);
+    let place = match inspected {
+        Some(v) => v,
         None => {
-            return pointer_failure(&mut host, Failure::Workspace, 0);
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { quote }, false, 0);
         }
     };
-    if dest > backing.len() || length > backing.len() - dest {
-        return pointer_failure(&mut host, Failure::Workspace, 0);
-    }
+    let dest = place.dest;
     let mut i: usize = 0;
     while i < length
         decreases length - i
@@ -616,12 +676,7 @@ fn publish_bytes(
         backing[dest + i] = source[first + i];
         i += 1;
     }
-    if spill {
-        host.heap_used += reserve;
-    } else {
-        host.input_used = aligned + length;
-    }
-    effect(quote, true, address)
+    commit_slot(place, quote, &mut host)
 }
 
 #[test]
@@ -764,4 +819,202 @@ fn signature_quote_separates_missing_bytes_from_a_corrupt_guest_blob() {
     backing[39] ^= 1;
     let corrupt = signature(args, 67, &mut host, &space, &backing, &image, &view);
     assert corrupt.charge == 67 && !corrupt.write_register && host.fault == Failure::NoritoInvalid;
+}
+
+fn header_failure(host: &mut State, dynamic: bool, budget: u64) -> Effect {
+    if host.fault == Failure::Workspace {
+        return effect(0, false, 0);
+    }
+    if dynamic && budget < 32 {
+        host.quoted = budget;
+        host.actual = 32;
+        return pointer_failure(&mut host, Failure::QuoteExceeded, budget);
+    }
+    pointer_failure(&mut host, Failure::NoritoInvalid, if dynamic { 32u64 } else { 0u64 })
+}
+
+pub fn value_call(
+    number: u32,
+    left: u64,
+    right: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if !value_syscall::handles(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let dynamic = number == value_syscall::CONCAT || number == value_syscall::UTF8;
+    if dynamic && budget == 0 {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let base = if dynamic { 32u64 } else { 16u64 };
+    // The utilities reserve the remaining gas before reading either header.
+    let empty = Value {
+        literal: true,
+        first: 0,
+        length: 0,
+        type_id: pointer_abi::type_id(Kind::Blob),
+    };
+    let both = number == value_syscall::EQUAL || number == value_syscall::CONCAT;
+    let mut a = empty;
+    let mut b = empty;
+    if left != 0 || number != value_syscall::EQUAL {
+        let inspected = quoted_value(left, &mut host, &space, &backing, &image, &view);
+        a = match inspected {
+            Some(v) => v,
+            None => {
+                return header_failure(&mut host, dynamic, budget);
+            }
+        };
+        if (dynamic
+            && (a.type_id != pointer_abi::type_id(Kind::Blob)
+                || a.length > value_syscall::MAX_PAYLOAD))
+            || (number == value_syscall::NORMALIZE
+                && a.type_id != pointer_abi::type_id(Kind::Blob)
+                && a.type_id != pointer_abi::type_id(Kind::NoritoBytes)) {
+            return header_failure(&mut host, dynamic, budget);
+        }
+    }
+    let same = number == value_syscall::EQUAL && left == right;
+    if both && !same && (right != 0 || number == value_syscall::CONCAT) {
+        let inspected = quoted_value(right, &mut host, &space, &backing, &image, &view);
+        b = match inspected {
+            Some(v) => v,
+            None => {
+                return header_failure(&mut host, dynamic, budget);
+            }
+        };
+        if number == value_syscall::CONCAT
+            && (b.type_id != pointer_abi::type_id(Kind::Blob)
+                || b.length > value_syscall::MAX_PAYLOAD - a.length) {
+            return header_failure(&mut host, dynamic, budget);
+        }
+    }
+    let length = a.length + b.length;
+    let quote = base
+        + (if number == value_syscall::CONCAT { 2u64 } else { 1u64 }) * (length as u64);
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, if dynamic { budget } else { 0u64 });
+    }
+    let mut failure = Failure::Clear;
+    if left != 0 {
+        failure = authenticate_value(&mut a, left, &space, &backing);
+    }
+    if failure == Failure::Clear && both && !same && right != 0 {
+        failure = authenticate_value(&mut b, right, &space, &backing);
+    }
+    if failure != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            failure,
+            if failure == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    if number == value_syscall::EQUAL {
+        let equal = same
+            || (left != 0 && right != 0 && value_syscall::equal(a, b, &image, &backing));
+        return effect(quote, true, if equal { 1u64 } else { 0u64 });
+    }
+    if number == value_syscall::UTF8 {
+        let valid = value_syscall::valid_utf8(a, &image, &backing);
+        return effect(quote, true, if valid { left } else { 0u64 });
+    }
+    let inspected = slot(length + 39, &mut host, &space, &backing);
+    let place = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { quote }, false, 0);
+        }
+    };
+    let kind = if number == value_syscall::CONCAT { Kind::Blob } else { Kind::NoritoBytes };
+    let written = value_syscall::write_join(kind, a, b, &image, &mut backing, place.dest);
+    if !written {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    commit_slot(place, quote, &mut host)
+}
+
+#[test]
+fn value_quotes_preserve_corrupt_envelopes_and_distinguish_fixed_and_reserved_gas() {
+    let mut space = baseline_memory::windowed_layout(500, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 64);
+    let mut backing = [0u8; 64];
+    let bytes = b"abc";
+    let encoded = pointer_abi::encode(Kind::Blob, &bytes, 3, &mut backing);
+    assert mapped && encoded == Some(42);
+    backing[41] ^= 1;
+    let original = backing;
+    let image = b"";
+    let view = baseline_image::raw(0);
+    let mut host = start(0);
+    let same = value_call(
+        value_syscall::EQUAL,
+        0x200000,
+        0x200000,
+        19,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::NoritoInvalid && same.charge == 19 && !same.write_register;
+    let fixed = value_call(
+        value_syscall::NORMALIZE,
+        0x200000,
+        0,
+        18,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::OutOfGas && fixed.charge == 0;
+    let variable = value_call(
+        value_syscall::UTF8,
+        0x200000,
+        0,
+        18,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::OutOfGas && variable.charge == 18;
+    let corrupt = value_call(
+        value_syscall::UTF8,
+        0x200000,
+        0,
+        35,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::NoritoInvalid && corrupt.charge == 35;
+    let deferred = value_call(
+        value_syscall::CONCAT,
+        0,
+        0,
+        7,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    assert host.fault == Failure::QuoteExceeded
+        && host.quoted == 7
+        && host.actual == 32
+        && deferred.charge == 7
+        && backing == original
+        && host.input_used == 0;
 }

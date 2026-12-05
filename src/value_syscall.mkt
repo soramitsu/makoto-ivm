@@ -1,0 +1,197 @@
+pub fn handles(number: u32) -> bool {
+    number == EQUAL || number == NORMALIZE || number == CONCAT || number == UTF8
+}
+
+fn fits(v: Value, image: &[u8], backing: &[u8]) -> bool {
+    let size = if v.literal { image.len() } else { backing.len() };
+    v.length == 0 || (v.first <= size && size - v.first >= 7 && v.length <= size - v.first - 7)
+}
+
+fn byte_at(value: Value, index: usize, image: &[u8], backing: &[u8]) -> u8 {
+    let at = value.first + 7 + index;
+    if value.literal { image[at] } else { backing[at] }
+}
+
+pub fn equal(a: Value, b: Value, image: &[u8], backing: &[u8]) -> bool {
+    if a.type_id != b.type_id
+        || a.length != b.length
+        || !fits(a, &image, &backing)
+        || !fits(b, &image, &backing) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.length
+        decreases a.length - i
+    {
+        if byte_at(a, i, &image, &backing) != byte_at(b, i, &image, &backing) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn valid_utf8(a: Value, image: &[u8], backing: &[u8]) -> bool {
+    let size = if a.literal { image.len() } else { backing.len() };
+    if a.first > size || size - a.first < 7 || a.length > size - a.first - 7 {
+        return false;
+    }
+    let at = a.first + 7;
+    if a.literal {
+        simdutf8::valid_utf8(&image, at, at + a.length)
+    } else {
+        simdutf8::valid_utf8(&backing, at, at + a.length)
+    }
+}
+
+fn overlaps(v: Value, out: usize, end: usize) -> bool {
+    !v.literal && v.length != 0 && v.first + 7 < end && out < v.first + 7 + v.length
+}
+
+fn joined(a: Value, b: Value, i: usize, image: &[u8], backing: &[u8]) -> u8 {
+    if i < a.length {
+        byte_at(a, i, &image, &backing)
+    } else {
+        byte_at(b, i - a.length, &image, &backing)
+    }
+}
+
+// Heap outputs always start beyond the allocated heap. Only the 64 KiB INPUT region
+// can contain caller-provided envelopes which overlap a prospective publication.
+fn copy_overlapping(a: Value, b: Value, image: &[u8], backing: &mut [u8], start: usize) {
+    let length = a.length + b.length;
+    assert length <= 65497;
+    let mut snapshot = [0u8; 65497];
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        snapshot[i] = joined(a, b, i, &image, &backing);
+        i += 1;
+    }
+    i = 0;
+    while i < length
+        decreases length - i
+    {
+        backing[start + i] = snapshot[i];
+        i += 1;
+    }
+}
+
+pub fn write_join(
+    kind: Kind,
+    a: Value,
+    b: Value,
+    image: &[u8],
+    backing: &mut [u8],
+    dest: usize,
+) -> bool {
+    if !fits(a, &image, &backing)
+        || !fits(b, &image, &backing)
+        || a.length > MAX_PAYLOAD
+        || b.length > MAX_PAYLOAD - a.length
+        || dest > backing.len()
+        || backing.len() - dest < 39
+        || a.length + b.length > backing.len() - dest - 39 {
+        return false;
+    }
+    let length = a.length + b.length;
+    let start = dest + 7;
+    if overlaps(a, start, start + length) || overlaps(b, start, start + length) {
+        if length > 65497 {
+            return false;
+        }
+        copy_overlapping(a, b, &image, &mut backing, start);
+    } else {
+        let mut i: usize = 0;
+        while i < length
+            decreases length - i
+        {
+            let byte = joined(a, b, i, &image, &backing);
+            backing[start + i] = byte;
+            i += 1;
+        }
+    }
+    let id = pointer_abi::type_id(kind);
+    backing[dest] = (id >> 8) as u8;
+    backing[dest + 1] = id as% u8;
+    backing[dest + 2] = 1;
+    let encoded = byteorder::write_uint(
+        &mut backing,
+        dest + 3,
+        start,
+        4,
+        Endian::Big,
+        length as u64,
+    );
+    assert encoded;
+    let digest = match iroha_hash::hash_range(&backing, start, length) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return false;
+        }
+    };
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        backing[start + length + i] = digest[i];
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn joins_snapshot_overlapping_guest_payloads_before_publishing() {
+    let mut bytes = [0xa5u8; 96];
+    let image = b"";
+    let a = Value {
+        type_id: pointer_abi::type_id(Kind::Blob),
+        literal: false,
+        first: 10,
+        length: 4,
+    };
+    let b = Value {
+        type_id: pointer_abi::type_id(Kind::Blob),
+        literal: false,
+        first: 6,
+        length: 4,
+    };
+    let sample = b"abcdefgh";
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        bytes[13 + i] = sample[i];
+        i += 1;
+    }
+    let ok = write_join(Kind::Blob, a, b, &image, &mut bytes, 6);
+    let expected = b"efghabcd";
+    let valid = pointer_abi::open_range(&bytes, 6, 53);
+    assert ok && valid != None && bytes[5] == 0xa5 && bytes[53] == 0xa5;
+    i = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        assert bytes[13 + i] == expected[i];
+        i += 1;
+    }
+}
+
+#[test]
+fn unrepresentable_ranges_preserve_the_workspace() {
+    let p = Value {
+        type_id: pointer_abi::type_id(Kind::Blob),
+        literal: true,
+        first: usize::MAX,
+        length: 1,
+    };
+    let image = b"";
+    let mut bytes = [9u8; 48];
+    let failed = write_join(Kind::NoritoBytes, p, p, &image, &mut bytes, 0);
+    assert !failed && bytes == [9u8; 48];
+    let invalid = valid_utf8(p, &image, &bytes);
+    let same = equal(p, p, &image, &bytes);
+    assert !invalid && !same;
+}

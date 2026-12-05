@@ -422,12 +422,26 @@ fn execute(
             }
             if !host_enabled
                 || (number != signature_syscall::NUMBER
+                    && !value_syscall::handles(number)
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if number == signature_syscall::NUMBER {
+            let change = if value_syscall::handles(number) {
+                let value = baseline_host::value_call(
+                    number,
+                    argument,
+                    reg(&machine, 11),
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                );
+                value
+            } else if number == signature_syscall::NUMBER {
                 let args = [argument, reg(&machine, 11), reg(&machine, 12), reg(&machine, 13)];
                 let verified = baseline_host::signature(
                     args,

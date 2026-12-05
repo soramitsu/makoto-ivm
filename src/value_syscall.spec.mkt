@@ -1,0 +1,32 @@
+use pointer_abi::Kind;
+use byteorder::Endian;
+
+pub const EQUAL: u32 = 0x5f;
+pub const NORMALIZE: u32 = 0x10028;
+pub const CONCAT: u32 = 0x10051;
+pub const UTF8: u32 = 0x10052;
+/// One MiB less the 39-byte boundary envelope.
+pub const MAX_PAYLOAD: usize = 1048537;
+
+/// An authenticated or structurally quoted public envelope in the image or writable VM backing.
+#[derive(Copy)]
+pub struct Value {
+    pub type_id: u16,
+    pub literal: bool,
+    pub first: usize,
+    pub length: usize,
+}
+
+pub fn handles(number: u32) -> bool;
+/// Compare public type and payload bytes, including values in different memory regions.
+pub fn equal(a: Value, b: Value, image: &[u8], backing: &[u8]) -> bool;
+pub fn valid_utf8(a: Value, image: &[u8], backing: &[u8]) -> bool;
+/// Publish an envelope at a preflighted physical offset, preserving aliased input bytes.
+pub fn write_join(
+    kind: Kind,
+    a: Value,
+    b: Value,
+    image: &[u8],
+    backing: &mut [u8],
+    dest: usize,
+) -> bool;

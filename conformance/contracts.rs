@@ -126,6 +126,14 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                 Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
                 Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
                 Err(VMError::Trap(VmTrap::DecodeError)) => 10,
+                Err(VMError::Trap(VmTrap::NoritoInvalid)) => 11,
+                Err(VMError::Deferred(ivm::error::VmDeferral::SyscallGasQuoteExceeded {
+                    quoted,
+                    actual,
+                })) => {
+                    assert_eq!(actual, 32);
+                    12 + quoted
+                }
                 other => panic!("case {ordinal}, unexpected result {other:?}"),
             }
         }
@@ -330,6 +338,55 @@ fn main() -> io::Result<()> {
                     run(&image, 25000, if authentic { 10 } else { 11 })?;
                     run(&image, 30, 0)?;
                 }
+            }
+        }
+        // Exercise the public value utilities with the complete signed original, including
+        // nulls, raw literals, separately allocated but equal envelopes and malformed types.
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        let text = encode_tlv(PointerType::Blob, "Iroha 葉".as_bytes()).unwrap();
+        let bytes = encode_tlv(PointerType::Blob, &[0xf0, 0x80, 0x80, 0x80]).unwrap();
+        let carrier = encode_tlv(PointerType::NoritoBytes, "Iroha 葉".as_bytes()).unwrap();
+        let empty = encode_tlv(PointerType::Blob, b"").unwrap();
+        let values = [text.clone(), bytes, carrier, empty, text];
+        for (operation, setup) in [
+            (0x5f, vec![]),                                   // two nulls
+            (0x5f, vec![0x340a0000]),                         // non-null and null
+            (0x5f, vec![0x340b0000]),                         // null and non-null
+            (0x5f, vec![0x340a0000, 0x200b0a00]),             // charge the same pointer once
+            (0x5f, vec![0x340a0000, 0x340b0004]),             // distinct equal literals
+            (0x5f, vec![0x340a0000, 0x340b0001]),             // different payloads
+            (0x5f, vec![0x340a0000, 0x340b0002]),             // different types, same payload
+            (0x5f, vec![0x340a0000, 0x600000e0, 0x340b0004]), // INPUT and code
+            (
+                0x5f,
+                vec![0x340a0000, 0x600000e0, 0x200b0a00, 0x340a0004, 0x600000e0],
+            ),
+            (0x5f, vec![0x200a0001]),                // non-envelope address
+            (0x10052, vec![0x340a0000]),             // valid UTF-8 returns its original pointer
+            (0x10052, vec![0x340a0001]),             // overlong UTF-8 returns zero
+            (0x10052, vec![0x340a0003]),             // empty Blob
+            (0x10052, vec![0x340a0000, 0x600000e0]), // INPUT
+            (0x10052, vec![0x340a0002]),             // typed carrier cannot stand for a Blob
+            (0x10052, vec![]),
+            (0x10028, vec![0x340a0000]),
+            (0x10028, vec![0x340a0002]), // a fresh NoritoBytes, even for a NoritoBytes input
+            (0x10028, vec![0x340a0002, 0x600000e0]),
+            (0x10028, vec![]),
+            (0x10051, vec![0x340a0000, 0x340b0001]), // Blob + Blob
+            (0x10051, vec![0x340a0003, 0x340b0003]), // two empty Blobs
+            (0x10051, vec![0x340a0000, 0x600000e0, 0x200b0a00]), // aliased INPUT args
+            (0x10051, vec![0x340a0000, 0x340b0002]), // invalid right-hand type
+            (0x10051, vec![]),
+        ] {
+            let words = [
+                setup,
+                vec![0x62000000 | operation, 0x20050a00],
+                end.to_vec(),
+            ]
+            .concat();
+            let image = literal_workload(&original, &words, &values);
+            for gas in [13, 22, 49, 10000] {
+                run(&image, gas, 0)?;
             }
         }
         let wrong_count = [0x310c0000, 0x200a0c00, 0x200b0002, 0x48000100];

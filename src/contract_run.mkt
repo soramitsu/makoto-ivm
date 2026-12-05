@@ -37,6 +37,7 @@ fn body(image: &[u8], used: usize, region: Segment) -> Stage {
                 return Stage::Bytecode;
             }
             if n != signature_syscall::NUMBER
+                && !value_syscall::handles(n)
                 && !digest_syscall::handles(n)
                 && !baseline_host::handles(n) {
                 return Stage::RequiresHost;

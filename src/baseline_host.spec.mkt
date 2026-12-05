@@ -1,4 +1,5 @@
 use baseline_image::View;
+use value_syscall::Value;
 use baseline_memory::Layout;
 use program_header::Profile;
 use pointer_abi::Kind;
@@ -11,6 +12,9 @@ pub struct State {
     input_used: usize,
     output_used: usize,
     pub fault: Failure,
+    /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
+    pub quoted: u64,
+    pub actual: u64,
 }
 
 pub enum Failure {
@@ -21,6 +25,7 @@ pub enum Failure {
     AbiTypeNotAllowed,
     OutOfGas,
     Workspace,
+    QuoteExceeded,
 }
 
 pub struct Effect {
@@ -92,6 +97,19 @@ pub fn signature(
     host: &mut State,
     space: &Layout,
     backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Execute the four public byte-value calls after pricing the instruction.
+pub fn value_call(
+    number: u32,
+    left: u64,
+    right: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
     image: &[u8],
     view: &View,
 ) -> Effect;
