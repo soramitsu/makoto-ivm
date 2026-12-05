@@ -1,0 +1,76 @@
+fn byte() -> u8
+    uses io
+{
+    match read_byte() {
+        Some(v) => v,
+        None => 255u8,
+    }
+}
+fn main() -> u8
+    uses io
+{
+    let mut count = 0u64;
+    while count < 10000
+        decreases 10000 - count
+    {
+        let lo = byte();
+        let hi = byte();
+        let size = (lo as usize) | (hi as usize) << 8;
+        if size == 65535 {
+            print_uint(count);
+            println();
+            return 0;
+        }
+        if size > 129 {
+            return 1;
+        }
+        let mut data = [0u8; 131];
+        let mut i = 0usize;
+        while i < size
+            decreases size - i
+        {
+            data[2 + i] = byte();
+            i += 1;
+        }
+        let expected = byte();
+        let value = protected_call::target(&data, 2, size);
+        match value {
+            None => {
+                if expected != 0 {
+                    print_uint(count);
+                    println();
+                    return 2;
+                }
+            }
+            Some(v) => {
+                if expected != 1 {
+                    print_uint(count);
+                    println();
+                    return 3;
+                }
+                i = 0;
+                while i < 32
+                    decreases 32 - i
+                {
+                    if v.code_hash[i] != byte() {
+                        return 4;
+                    }
+                    i += 1;
+                }
+                let mut ordinal = 0u32;
+                i = 0;
+                while i < 4
+                    decreases 4 - i
+                {
+                    ordinal |= (byte() as u32) << ((8 * i) as u32);
+                    i += 1;
+                }
+                if ordinal != v.entrypoint {
+                    return 5;
+                }
+            }
+        }
+        count += 1;
+    }
+    6
+}

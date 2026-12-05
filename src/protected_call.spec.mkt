@@ -1,0 +1,28 @@
+/// A canonical ContractCallBindingV1 names the whole artifact and its exact signed public ordinal.
+#[derive(Copy)]
+pub struct Target {
+    pub code_hash: [u8; 32],
+    pub entrypoint: u32,
+}
+
+/// Decode only the stock canonical V1 Norito frame at the supplied guest payload bounds.
+pub fn target(data: &[u8], start: usize, length: usize) -> Option<Target>;
+
+/// The admitted unit callee interface currently contains one signed public entry.
+/// Authenticate both ledger identities, then let the artifact admission library bind
+/// the supplied selector, provenance signature, complete artifact and unit schema.
+pub fn bind_unit(
+    target: &Target,
+    requested_address: &[u8; 60],
+    live_address: &[u8; 60],
+    live_hash: &[u8; 32],
+    code: &[u8],
+    code_size: usize,
+    manifest: &[u8],
+    manifest_size: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    selector: &[u8],
+    selector_size: usize,
+    selected: &mut contract_binding::Selected,
+) -> contract_binding::Binding;

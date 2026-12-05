@@ -1,0 +1,34 @@
+fn main() -> u8
+    uses io
+{
+    let mut left = 100000usize;
+    while left > 0
+        decreases left
+    {
+        let mut word = 0u32;
+        let mut i = 0u32;
+        while i < 4
+            decreases 4 - i
+        {
+            let b = match read_byte() {
+                Some(v) => v,
+                None => {
+                    if i == 0 {
+                        return 0;
+                    }
+                    return 1;
+                }
+            };
+            word |= (b as u32) << (8 * i);
+            i += 1;
+        }
+        if baseline_surface::public_empty_entry_allows(instruction_fetch::syscall_number(word)) {
+            print_uint(1);
+        } else {
+            print_uint(0);
+        }
+        println();
+        left -= 1;
+    }
+    2
+}

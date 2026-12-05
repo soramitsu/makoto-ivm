@@ -1,0 +1,113 @@
+use byteorder::Endian;
+use contract_binding::Binding;
+
+pub fn target(data: &[u8], start: usize, length: usize) -> Option<Target> {
+    if start > data.len() || length != 78 || length > data.len() - start {
+        return None;
+    }
+    // Fixed compact schema fields: 32 marked hash bytes, then a u32 ordinal.
+    let header = [
+        78u8,
+        82,
+        84,
+        48,
+        0,
+        0,
+        250,
+        183,
+        23,
+        136,
+        24,
+        64,
+        77,
+        72,
+        116,
+        0,
+        28,
+        53,
+        237,
+        45,
+        153,
+        191,
+        0,
+        38,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut i = 0usize;
+    while i < header.len()
+        decreases header.len() - i
+    {
+        if data[start + i] != header[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if data[start + 39] != 2
+        || data[start + 40] != 32
+        || (data[start + 72] & 1) == 0
+        || data[start + 73] != 4 {
+        return None;
+    }
+    let stored = byteorder::read_uint(&data, start + 31, start + 39, 8, Endian::Little);
+    if frame::extend_crc_range(0, &data, start + 40, start + length) != stored {
+        return None;
+    }
+    let ordinal = match byteorder::read_uint(&data, start + 74, start + length, 4, Endian::Little) {
+        Some(v) => v as u32,
+        None => {
+            return None;
+        }
+    };
+    let mut hash = [0u8; 32];
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        hash[i] = data[start + 41 + i];
+        i += 1;
+    }
+    Some(Target { code_hash: hash, entrypoint: ordinal })
+}
+
+pub fn bind_unit(
+    target: &Target,
+    requested_address: &[u8; 60],
+    live_address: &[u8; 60],
+    live_hash: &[u8; 32],
+    code: &[u8],
+    code_size: usize,
+    manifest: &[u8],
+    manifest_size: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    selector: &[u8],
+    selector_size: usize,
+    selected: &mut contract_binding::Selected,
+) -> Binding {
+    if target.entrypoint != 0 {
+        return Binding::UnknownSelector;
+    }
+    if !baseline_host::valid_contract_address(&requested_address)
+        || requested_address != live_address
+        || target.code_hash != live_hash {
+        return Binding::BadHash;
+    }
+    contract_binding::select(
+        &code,
+        code_size,
+        &manifest,
+        manifest_size,
+        &signer,
+        &signature,
+        &live_hash,
+        &selector,
+        selector_size,
+        &mut selected,
+    )
+}
