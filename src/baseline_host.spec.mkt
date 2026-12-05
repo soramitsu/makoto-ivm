@@ -7,6 +7,8 @@ use pointer_abi::Kind;
 /// Invocation-owned state for the standalone default host. The caller supplies the published
 /// byte buffer; only the prefix ending at output_used is visible as committed host output.
 pub struct State {
+    block_height: u64,
+    block_time_ms: u64,
     heap_ceiling: usize,
     heap_used: usize,
     input_used: usize,
@@ -36,6 +38,9 @@ pub struct Effect {
 
 /// Create the host with the stock per-instance allocation ceiling selected by the caller.
 pub fn start(heap_ceiling: usize) -> State;
+
+/// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
+pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);
 
 /// Guest heap bytes owned by completed allocations.
 pub fn heap_used(host: &State) -> usize;

@@ -60,7 +60,11 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         7 => name = b"absent".to_vec(),
         _ => {}
     }
+    let mut host = ivm::host::DefaultHost::new();
+    host.set_current_block_height(u64::MAX);
+    host.set_current_time_ms(1_876_543_210_123);
     let mut vm = ivm::IVM::new(100);
+    vm.set_host(host);
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
     vm.set_gas_limit(gas);
@@ -120,6 +124,12 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
                     if mutation == 10 || mutation == 11 {
                         assert_eq!(vm.register(5), u64::from(mutation == 10));
+                    }
+                    if mutation == 12 {
+                        assert_eq!(vm.register(5), u64::MAX);
+                    }
+                    if mutation == 13 {
+                        assert_eq!(vm.register(5), 1_876_543_210_123);
                     }
                     0
                 }
@@ -257,6 +267,18 @@ fn main() -> io::Result<()> {
                 let control = if call == 0xfe { 9 } else { 0 };
                 run(&image, 10_000, control)?;
                 run(&image, 12, control)?;
+            }
+        }
+        for (word, expected) in [
+            (0x600000a8, 13),
+            (0x620000a8, 13),
+            (0x62010021, 12),
+            (0x62010022, 13),
+        ] {
+            let words = [vec![0x200a0009, word, 0x20050a00], end.to_vec()].concat();
+            let image = workload(&original, &words, None);
+            for budget in [0, 1, 8, 9, 16, 23, 24, 25, 26, 27, 28, 29, 30, 32, 10_000] {
+                run(&image, budget, expected)?;
             }
         }
         let publish_then_measure = [

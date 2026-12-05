@@ -116,6 +116,13 @@ fn main() -> io::Result<()> {
         total: 0,
     };
     let out = Memory::OUTPUT_START;
+    // A standalone VM starts with zero-valued block sysvars. Preserve a
+    // nonzero input in r10 so charging and failure can be distinguished.
+    for call in [0x6000_00a8, 0x6200_00a8, 0x6201_0021, 0x6201_0022] {
+        for gas in [0, 1, 5, 6, 20, 21, 22, 23, 24, 64] {
+            c.run(&[call, HALT], u64::MAX, out, gas, 0, 64, 0)?;
+        }
+    }
     for op in [0x60, 0x62] {
         let alloc = w(op, 0, 0, 0xf0);
         let grow = w(op, 0, 0, 0xf5);

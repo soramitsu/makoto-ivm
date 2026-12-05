@@ -1,5 +1,7 @@
 pub fn start(heap_ceiling: usize) -> State {
     State {
+        block_height: 0,
+        block_time_ms: 0,
         heap_ceiling: heap_ceiling,
         heap_used: 0,
         input_used: 0,
@@ -8,6 +10,11 @@ pub fn start(heap_ceiling: usize) -> State {
         quoted: 0,
         actual: 0,
     }
+}
+
+pub fn set_block_context(host: &mut State, height: u64, time_ms: u64) {
+    host.block_height = height;
+    host.block_time_ms = time_ms;
 }
 
 pub fn input_used(host: &State) -> usize {
@@ -46,8 +53,17 @@ pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool {
         && host.output_used <= published.len()
 }
 
+fn block_sysvar(number: u32) -> bool {
+    number == 0xa8 || number == 0x010021 || number == 0x010022
+}
+
 pub fn handles(number: u32) -> bool {
-    number == 0x77 || number == 0xe0 || number == 0xf0 || number == 0xf5 || number == 0xfe
+    block_sysvar(number)
+        || number == 0x77
+        || number == 0xe0
+        || number == 0xf0
+        || number == 0xf5
+        || number == 0xfe
 }
 
 fn ceil_units(bytes: u64, width: u64) -> u64 {
@@ -171,6 +187,13 @@ pub fn invoke(
         return effect(0, false, 0);
     }
     host.fault = Failure::Clear;
+    if block_sysvar(number) {
+        if budget < 16 {
+            return pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        let value = if number == 0x010021 { host.block_height } else { host.block_time_ms };
+        return effect(16, true, value);
+    }
     if number == 0x77 || number == 0xe0 {
         return inspect_pointer(number, argument, budget, &mut host, &space, &backing);
     }
@@ -1017,4 +1040,23 @@ fn value_quotes_preserve_corrupt_envelopes_and_distinguish_fixed_and_reserved_ga
         && deferred.charge == 7
         && backing == original
         && host.input_used == 0;
+}
+
+#[test]
+fn block_sysvars_use_the_supplied_context_and_charge_the_original_quote() {
+    let mut h = start(64);
+    let mut space = memory(100, 0, 64, false);
+    let bytes = [0u8; 0];
+    let mut out = [0u8; 0];
+    let blank = invoke(0x010021, 9, 16, &mut h, &mut space, &bytes, &mut out);
+    assert blank.value == 0 && blank.write_register && blank.charge == 16;
+    set_block_context(&mut h, u64::MAX, 12345678901);
+    let denied = invoke(0xa8, 99, 15, &mut h, &mut space, &bytes, &mut out);
+    assert !denied.write_register && denied.charge == 0 && h.fault == Failure::OutOfGas;
+    let height = invoke(0x010021, 0, 16, &mut h, &mut space, &bytes, &mut out);
+    let time = invoke(0x010022, 7, 16, &mut h, &mut space, &bytes, &mut out);
+    let current = invoke(0xa8, 3, 16, &mut h, &mut space, &bytes, &mut out);
+    assert height.value == u64::MAX && height.charge == 16 && time.value == 12345678901;
+    assert current.value == time.value && time.charge == 16 && current.charge == 16;
+    assert h.fault == Failure::Clear && h.heap_used == 0 && h.input_used == 0;
 }

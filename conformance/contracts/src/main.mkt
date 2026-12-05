@@ -63,6 +63,7 @@ fn check_machine(
         return false;
     }
     let mut host = baseline_host::start(256);
+    baseline_host::set_block_context(&mut host, u64::MAX, 1876543210123);
     let mut output = [0u8; 1];
     let mut vm = baseline_run::start_with_memory(fields[3], &space);
     let invocation = contract_run::run(
