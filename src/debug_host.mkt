@@ -1,0 +1,63 @@
+pub fn handles(number: u32) -> bool {
+    number == 0 || number == 3
+}
+
+pub fn call(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if number == 0 || pointer == 0 {
+        if budget < 16 {
+            return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        return baseline_host::effect(16, false, 0);
+    }
+    let quoted = baseline_host::quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut value = match quoted {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    if value.type_id != pointer_abi::type_id(Kind::Blob)
+        && value.type_id != pointer_abi::type_id(Kind::NoritoBytes)
+        && value.type_id != pointer_abi::type_id(Kind::Json) {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let fee = 16 + value.length as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let fault = baseline_host::authenticate_value(&mut value, pointer, &space, &backing);
+    if fault != Failure::Clear {
+        let spent = if fault == Failure::Workspace { 0u64 } else { fee };
+        return baseline_host::pointer_failure(&mut host, fault, spent);
+    }
+    baseline_host::effect(fee, false, 0)
+}
+
+#[test]
+fn opaque_log_payload_pays_for_raw_bytes_and_authenticates_after_reservation() {
+    let mut host = baseline_host::start(0);
+    let mut layout = baseline_memory::windowed_layout(100, 0, false);
+    let mapped = baseline_memory::add_window(&mut layout, 0x200000, 48);
+    let mut bytes = [0u8; 48];
+    let payload = [0xffu8, 0, 42];
+    let encoded = pointer_abi::encode(Kind::Blob, &payload, 3, &mut bytes);
+    let no_image = [0u8; 0];
+    let view = baseline_image::raw(0);
+    let exact = call(3, 0x200000, 19, &mut host, &layout, &bytes, &no_image, &view);
+    assert mapped && encoded == Some(42) && !exact.write_register && exact.charge == 19;
+    bytes[41] ^= 1;
+    let short = call(3, 0x200000, 18, &mut host, &layout, &bytes, &no_image, &view);
+    assert host.fault == Failure::OutOfGas && short.charge == 0;
+    let damaged = call(3, 0x200000, 19, &mut host, &layout, &bytes, &no_image, &view);
+    assert host.fault == Failure::NoritoInvalid && damaged.charge == 19;
+}

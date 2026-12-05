@@ -1,0 +1,23 @@
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_host::State;
+use baseline_image::View;
+use baseline_memory::Layout;
+use numeric_wide::Wide;
+use pointer_abi::Kind;
+use value_syscall::Value;
+
+/// SM2_VERIFY reserves 64 plus the lengths of r10..r13 Blobs. A null r13 selects
+/// the protocol identity 1234567812345678 and contributes no payload fee. After
+/// authenticating every operand, invalid UTF-8 traps. Invalid signature scalars,
+/// unusable identities, malformed curve points and verification failures return false.
+/// The key accepts SEC1 uncompressed, parity-compressed and compact (smaller y) points.
+pub fn call(
+    args: [u64; 4],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

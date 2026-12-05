@@ -1,0 +1,27 @@
+pub fn standalone(
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let quoted = baseline_host::quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let value = match quoted {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    if value.length > 1048576 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let bytes = value.length as u64;
+    let quote = 250000 + 5 * bytes + 2000 * ((bytes + 31) / 32);
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    host.fault_syscall = 0xf6;
+    baseline_host::pointer_failure(&mut host, Failure::NotImplemented, 64)
+}

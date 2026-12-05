@@ -1,0 +1,16 @@
+use baseline_memory::Fault;
+use baseline_memory::Layout;
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+
+/// GET_REGISTER_MERKLE_COMPACT commits the first 32 public registers, including hardwired r0.
+/// The depth cap selects the low index bits and their subtree root. A zero cap requests depth 5.
+/// A guest write fault retains prior proof chunks. A missing local window suspends before any write.
+pub fn call(
+    regs: &[u64; 256],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+) -> Effect;

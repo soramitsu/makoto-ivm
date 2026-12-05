@@ -1,0 +1,2 @@
+/// Configure the same resolved parameter records and firing event as the Rust CoreHost fixture.
+pub fn install(mode: u64, host: &mut baseline_host::State, published: &mut [u8]) -> bool;

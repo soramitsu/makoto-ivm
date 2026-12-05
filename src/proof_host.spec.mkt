@@ -1,0 +1,18 @@
+use baseline_memory::Layout;
+use baseline_image::View;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_host::Effect;
+
+/// The pinned standalone DefaultHost quotes the complete public TLV extent. A funded call
+/// returns NotImplemented(VERIFY_PROOF), consuming 64 gas. It has no verifier-key registry.
+/// Deployed verification belongs to the node host with its resolved namespace and key record.
+pub fn standalone(
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

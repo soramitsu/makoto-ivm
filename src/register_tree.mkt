@@ -1,0 +1,333 @@
+// SHA256(tag=0 || 0u64_le), then marked SHA256(child || child) per level.
+const ZERO: [u8; 192] = [
+    62,
+    112,
+    119,
+    253,
+    47,
+    102,
+    214,
+    137,
+    224,
+    206,
+    230,
+    167,
+    207,
+    91,
+    55,
+    191,
+    45,
+    202,
+    124,
+    151,
+    154,
+    243,
+    86,
+    208,
+    163,
+    28,
+    188,
+    92,
+    133,
+    96,
+    92,
+    125,
+    218,
+    104,
+    139,
+    181,
+    62,
+    48,
+    56,
+    250,
+    150,
+    234,
+    111,
+    169,
+    217,
+    30,
+    235,
+    62,
+    20,
+    184,
+    181,
+    32,
+    208,
+    82,
+    83,
+    233,
+    100,
+    239,
+    250,
+    155,
+    255,
+    13,
+    23,
+    127,
+    244,
+    191,
+    225,
+    138,
+    244,
+    10,
+    252,
+    71,
+    194,
+    131,
+    91,
+    126,
+    229,
+    122,
+    136,
+    201,
+    229,
+    193,
+    236,
+    156,
+    215,
+    16,
+    42,
+    108,
+    183,
+    60,
+    92,
+    159,
+    65,
+    215,
+    48,
+    203,
+    33,
+    222,
+    181,
+    24,
+    20,
+    9,
+    31,
+    88,
+    203,
+    147,
+    227,
+    208,
+    71,
+    142,
+    188,
+    176,
+    228,
+    250,
+    250,
+    171,
+    225,
+    113,
+    155,
+    34,
+    177,
+    128,
+    215,
+    205,
+    50,
+    28,
+    193,
+    91,
+    164,
+    253,
+    175,
+    200,
+    28,
+    220,
+    18,
+    125,
+    151,
+    225,
+    144,
+    100,
+    59,
+    144,
+    195,
+    83,
+    77,
+    255,
+    203,
+    148,
+    244,
+    50,
+    91,
+    165,
+    130,
+    20,
+    16,
+    170,
+    206,
+    197,
+    65,
+    179,
+    6,
+    225,
+    183,
+    149,
+    130,
+    206,
+    145,
+    30,
+    189,
+    214,
+    16,
+    159,
+    89,
+    158,
+    64,
+    147,
+    66,
+    217,
+    45,
+    16,
+    97,
+    74,
+    114,
+    123,
+    185,
+    89,
+    70,
+    79,
+    65,
+    106,
+    159,
+    19,
+];
+fn marked(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = sha2::digest(&bytes);
+    hash[31] |= 1;
+    hash
+}
+
+fn leaf(reg: u64) -> [u8; 32] {
+    let mut bytes = [0u8; 9];
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        bytes[i as usize + 1] = (reg >> (8 * i)) as% u8;
+        i += 1;
+    }
+    marked(&bytes)
+}
+fn write_hash(dst: &mut [u8], at: usize, h: &[u8; 32]) {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        dst[at + i] = h[i];
+        i += 1;
+    }
+}
+fn read_hash(src: &[u8], at: usize) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        h[i] = src[at + i];
+        i += 1;
+    }
+    h
+}
+
+pub fn empty() -> Cache {
+    Cache { values: [0u64; 32], nodes: [0u8; 2016], occupied: 0 }
+}
+fn value(cache: &Cache, n: usize, level: usize) -> [u8; 32] {
+    if (cache.occupied & (1u64 << (n as u32))) != 0 {
+        return read_hash(&cache.nodes, 32 * n);
+    }
+    let zeros = ZERO;
+    read_hash(&zeros, 32 * level)
+}
+pub fn path(regs: &[u64; 256], index: usize, depth: u32, cache: &mut Cache) -> Path {
+    let mut changed: u32 = 0;
+    let mut i: usize = 1;
+    while i < 32
+        decreases 32 - i
+    {
+        let word = regs[i];
+        if word != cache.values[i] {
+            cache.values[i] = word;
+            let n = 31 + i;
+            let flag = 1u64 << (n as u32);
+            if word == 0 {
+                cache.occupied &= !flag;
+            } else {
+                let h = leaf(word);
+                write_hash(&mut cache.nodes, n * 32, &h);
+                cache.occupied |= flag;
+            }
+            changed |= 1u32 << (i as u32);
+        }
+        i += 1;
+    }
+    let mut width: usize = 32;
+    let mut level: usize = 0;
+    while changed != 0 && width > 1
+        decreases width
+    {
+        width /= 2;
+        let mut parents: u32 = 0;
+        let mut j: usize = 0;
+        while j < width
+            decreases width - j
+        {
+            if ((changed >> ((j * 2) as u32)) & 3) != 0 {
+                let n = width - 1 + j;
+                let left = 2 * n + 1;
+                let flag = 1u64 << (n as u32);
+                if ((cache.occupied >> (left as u32)) & 3) == 0 {
+                    cache.occupied &= !flag;
+                } else {
+                    let l = value(&cache, left, level);
+                    let r = value(&cache, left + 1, level);
+                    let mut bytes = [0u8; 64];
+                    write_hash(&mut bytes, 0, &l);
+                    write_hash(&mut bytes, 32, &r);
+                    let h = marked(&bytes);
+                    write_hash(&mut cache.nodes, n * 32, &h);
+                    cache.occupied |= flag;
+                }
+                parents |= 1u32 << (j as u32);
+            }
+            j += 1;
+        }
+        level += 1;
+        changed = parents;
+    }
+    let mut n = 31 + index;
+    let mut answer = Path { siblings: [0u8; 160], root: [0u8; 32] };
+    i = 0;
+    while i < depth as usize
+        decreases depth as usize - i
+    {
+        let adjacent = if n % 2 != 0 { n + 1 } else { n - 1 };
+        let h = value(&cache, adjacent, i);
+        write_hash(&mut answer.siblings, 32 * i, &h);
+        n = (n - 1) / 2;
+        i += 1;
+    }
+    answer.root = value(&cache, n, i);
+    answer
+}
+pub fn sibling(path: &Path, level: usize) -> [u8; 32] {
+    read_hash(&path.siblings, 32 * level)
+}
+
+#[test]
+fn cached_tree_tracks_changes_outside_the_selected_branch_and_restores_zero() {
+    let mut regs = [0u64; 256];
+    let mut cache = empty();
+    let initial = path(&regs, 1, 5, &mut cache);
+    regs[31] = 7;
+    let local = path(&regs, 1, 1, &mut cache);
+    let changed = path(&regs, 1, 5, &mut cache);
+    assert changed.root != initial.root && local.root != changed.root;
+    regs[31] = 0;
+    regs[0] = 77;
+    regs[255] = 99;
+    let reset = path(&regs, 1, 5, &mut cache);
+    assert reset.root == initial.root && reset.siblings == initial.siblings;
+}

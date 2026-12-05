@@ -1,0 +1,24 @@
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+use pointer_abi::Kind;
+
+/// DEBUG_PRINT accepts any public word. DEBUG_LOG accepts null, or a Blob, NoritoBytes
+/// or Json envelope in a guest-owned region or the admitted literal directory.
+pub fn handles(number: u32) -> bool;
+
+/// Production execution preserves every guest register and all memory. A null log
+/// or DEBUG_PRINT costs 16 gas. For a nonnull log the seven-byte quote checks type
+/// and extent first, then reserves 16 plus payload length before digest validation.
+pub fn call(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

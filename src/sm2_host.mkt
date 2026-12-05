@@ -1,0 +1,259 @@
+fn four(words: [u64; 4]) -> Wide {
+    let mut value = numeric_wide::word(0);
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        value.words[i] = words[i];
+        if words[i] != 0 {
+            value.used = i + 1;
+        }
+        i += 1;
+    }
+    value
+}
+
+fn multiply_mod(x: &Wide, y: &Wide, p: &Wide) -> Wide {
+    let product = numeric_wide::product(&x, &y);
+    let mut residue = numeric_wide::word(0);
+    let quotient = numeric_wide::divide(&product, &p, &mut residue);
+    residue
+}
+
+// SM2's field prime is 3 mod 4. The two roots of x^3 - 3x + b are
+// ±(x^3 - 3x + b)^((p+1)/4) when the right hand side is a square.
+fn expand(key: &mut [u8], at: usize) -> bool {
+    let tag = key[at];
+    if tag != 2 && tag != 3 && tag != 5 {
+        return false;
+    }
+    let p = four(
+        [0xffffffffffffffffu64, 0xffffffff00000000, 0xffffffffffffffff, 0xfffffffeffffffff],
+    );
+    let b = four(
+        [0xddbcbd414d940e93u64, 0xf39789f515ab8f92, 0x4d5a9e4bcf6509a7, 0x28e9fa9e9d9f5e34],
+    );
+    let mut words = [0u64; 4];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        let w = (31 - i) / 8;
+        words[w] = (words[w] <<% 8) | key[at + 1 + i] as u64;
+        i += 1;
+    }
+    let x = four(words);
+    if numeric_wide::order(&x, &p) >= 0 {
+        return false;
+    }
+    let squared = multiply_mod(&x, &x, &p);
+    let cube = multiply_mod(&squared, &x, &p);
+    let three = numeric_wide::word(3);
+    let triple = multiply_mod(&x, &three, &p);
+    let minus_three_x = numeric_wide::negative(&triple);
+    let positive = numeric_wide::plus(&p, &b);
+    let adjustment = numeric_wide::plus(&positive, &minus_three_x);
+    let unscaled = numeric_wide::plus(&cube, &adjustment);
+    let mut rhs = numeric_wide::word(0);
+    let quotient = numeric_wide::divide(&unscaled, &p, &mut rhs);
+    let exponent = [
+        0x4000000000000000u64,
+        0xffffffffc0000000,
+        0xffffffffffffffff,
+        0x3fffffffbfffffff,
+    ];
+    // Four-bit windows avoid a multiply for every one bit in this public exponent.
+    // Makoto fixed arrays contain scalars. Each precomputed residue occupies four words.
+    let mut powers = [0u64; 64];
+    let mut current = rhs;
+    i = 1;
+    while i < 16
+        decreases 16 - i
+    {
+        let mut j: usize = 0;
+        while j < 4
+            decreases 4 - j
+        {
+            powers[i * 4 + j] = current.words[j];
+            j += 1;
+        }
+        if i < 15 {
+            current = multiply_mod(&current, &rhs, &p);
+        }
+        i += 1;
+    }
+    let mut y = four([powers[12], powers[13], powers[14], powers[15]]);
+    i = 63;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let mut j: usize = 0;
+        while j < 4
+            decreases 4 - j
+        {
+            y = multiply_mod(&y, &y, &p);
+            j += 1;
+        }
+        let digit = ((exponent[i / 16] >> ((i % 16 * 4) as u32)) & 15) as usize;
+        if digit != 0 {
+            let index = digit * 4;
+            let factor = four(
+                [powers[index], powers[index + 1], powers[index + 2], powers[index + 3]],
+            );
+            y = multiply_mod(&y, &factor, &p);
+        }
+    }
+    let check = multiply_mod(&y, &y, &p);
+    if numeric_wide::order(&check, &rhs) != 0 {
+        return false;
+    }
+    let negative = numeric_wide::negative(&y);
+    let other = numeric_wide::plus(&p, &negative);
+    if (tag == 5 && numeric_wide::order(&other, &y) < 0)
+        || (tag != 5 && y.words[0] & 1 != (tag & 1) as u64) {
+        y = other;
+    }
+    key[at] = 4;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        key[at + 64 - i] = (y.words[i / 8] >> ((i % 8 * 8) as u32)) as% u8;
+        i += 1;
+    }
+    true
+}
+
+fn copy_value(v: Value, image: &[u8], backing: &[u8], out: &mut [u8], at: usize) {
+    let mut i: usize = 0;
+    while i < v.length
+        decreases v.length - i
+    {
+        out[at + i] = if v.literal { image[v.first + 7 + i] } else { backing[v.first + 7 + i] };
+        i += 1;
+    }
+}
+
+pub fn call(
+    args: [u64; 4],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let empty = Value { first: 0, length: 0, type_id: 0, literal: false };
+    let mut message = empty;
+    let mut sig = empty;
+    let mut public = empty;
+    let mut id = empty;
+    let count = if args[3] == 0 { 3usize } else { 4usize };
+    let mut i: usize = 0;
+    let mut fee = 64u64;
+    while i < count
+        decreases count - i
+    {
+        let quoted = baseline_host::quoted_value(
+            args[i],
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        let value = match quoted {
+            Some(v) => v,
+            None => {
+                return baseline_host::effect(0, false, 0);
+            }
+        };
+        if value.type_id != pointer_abi::type_id(Kind::Blob) {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        fee += value.length as u64;
+        if i == 0 {
+            message = value;
+        } else if i == 1 {
+            sig = value;
+        } else if i == 2 {
+            public = value;
+        } else {
+            id = value;
+        }
+        i += 1;
+    }
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut value = if i == 0 {
+            message
+        } else if i == 1 {
+            sig
+        } else if i == 2 {
+            public
+        } else {
+            id
+        };
+        let fault = baseline_host::authenticate_value(&mut value, args[i], &space, &backing);
+        if fault != Failure::Clear {
+            let cost = if fault == Failure::Workspace { 0u64 } else { fee };
+            return baseline_host::pointer_failure(&mut host, fault, cost);
+        }
+        if i == 0 {
+            message = value;
+        } else if i == 1 {
+            sig = value;
+        } else if i == 2 {
+            public = value;
+        } else {
+            id = value;
+        }
+        i += 1;
+    }
+    if count == 4 && !value_syscall::valid_utf8(id, &image, &backing) {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, fee);
+    }
+    if sig.length != 64 || (public.length != 33 && public.length != 65) || id.length > 8191 {
+        return baseline_host::effect(fee, true, 0);
+    }
+    let id_len = if count == 3 { 16usize } else { id.length };
+    let mut key = [0u8; 8258];
+    key[0] = (id_len >> 8) as u8;
+    key[1] = id_len as% u8;
+    if count == 3 {
+        let default_id = b"1234567812345678";
+        i = 0;
+        while i < 16
+            decreases 16 - i
+        {
+            key[2 + i] = default_id[i];
+            i += 1;
+        }
+    } else {
+        copy_value(id, &image, &backing, &mut key, 2);
+    }
+    let at = id_len + 2;
+    copy_value(public, &image, &backing, &mut key, at);
+    if public.length == 33 {
+        let expanded = expand(&mut key, at);
+        if !expanded {
+            return baseline_host::effect(fee, true, 0);
+        }
+    }
+    let mut signature = [0u8; 64];
+    copy_value(sig, &image, &backing, &mut signature, 0);
+    let first = message.first + 7;
+    let last = first + message.length;
+    let ok = if message.literal {
+        sm2_verify::verify(&key, at + 65, &image, first, last, &signature, 64)
+    } else {
+        sm2_verify::verify(&key, at + 65, &backing, first, last, &signature, 64)
+    };
+    baseline_host::effect(fee, true, if ok { 1u64 } else { 0u64 })
+}

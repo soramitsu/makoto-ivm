@@ -1,0 +1,88 @@
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_host::State;
+use baseline_image::View;
+use baseline_memory::Layout;
+use name_frame::Text;
+use pointer_abi::Kind;
+use byteorder::Endian;
+
+/// The registry follows the maximum 32 KiB COMMIT_OUTPUT prefix in the caller's
+/// publication buffer. Guest memory and heap growth cannot address it. The caller
+/// preserves this suffix for the complete invocation and each resume.
+#[derive(Copy)]
+pub struct Builder {
+    count: usize,
+    next: usize,
+    cursor: usize,
+    previous: usize,
+    core: bool,
+}
+
+/// Construct a directory for count named inputs. Entry bytes stay opaque until the
+/// selected syscall authenticates the envelope. Rebuild a live registry in a fresh
+/// publication buffer before installing it in a new or paused invocation.
+pub fn begin(count: usize, published: &mut [u8]) -> Option<Builder>;
+
+/// Begin an invocation snapshot for the ledger CoreHost, with independently priced
+/// registry entries. The caller supplies records resolved from authenticated parameters.
+pub fn begin_core(count: usize, published: &mut [u8]) -> Option<Builder>;
+
+/// Append a previously resolved registry key. Each accepted TLV is authenticated here.
+/// The CoreHost skips malformed records while building its source map. A refused
+/// append preserves the builder, so the caller can exclude that entry from its count.
+pub fn append_priced(
+    builder: &mut Builder,
+    published: &mut [u8],
+    name: &[u8],
+    name_size: usize,
+    encoded: &[u8],
+    value_size: usize,
+    gas_base: u64,
+    gas_per_byte: u64,
+) -> bool;
+
+/// Install one complete ledger snapshot. The invocation owner supplies the canonical
+/// Json TLV from the actual trigger event after resolving its authority. A zero
+/// length means there is no event. Even a configured map entry with the reserved
+/// name cannot stand in for this separate context.
+pub fn install_core(
+    builder: &Builder,
+    host: &mut State,
+    published: &mut [u8],
+    event_tlv: &[u8],
+    event_size: usize,
+) -> bool;
+
+/// Add one validated raw UTF-8 Name in strictly increasing byte order and the exact
+/// encoded host value. A refusal leaves the builder and prior records unchanged.
+pub fn append(
+    builder: &mut Builder,
+    published: &mut [u8],
+    name: &[u8],
+    name_size: usize,
+    encoded: &[u8],
+    value_size: usize,
+) -> bool;
+
+/// Install only a complete registry. A fresh State starts with an empty registry.
+pub fn install(builder: &Builder, host: &mut State) -> bool;
+
+/// GET_PUBLIC_INPUT authenticates r10 as a canonical Name then publishes the selected
+/// envelope. Standalone calls reserve all remaining gas with a 16-unit minimum
+/// and cost 16 plus encoded bytes. CoreHost requires one available unit and charges
+/// the configured saturating base plus byte rate. Missing names trap with
+/// PermissionDenied. The reserved trigger name always selects the invocation event.
+/// Deployed execution requires an installed CoreHost snapshot. Unmetered guest
+/// faults consume the remaining budget. Missing caller workspace is resumable.
+pub fn call(
+    pointer: u64,
+    budget: u64,
+    deployed: bool,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    published: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

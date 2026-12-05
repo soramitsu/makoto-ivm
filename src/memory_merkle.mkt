@@ -1,0 +1,445 @@
+// H(32 zero bytes), followed by H(child || child) for each complete zero subtree.
+// Four little-endian words encode each level. The recurrence is checked below.
+const EMPTY_NODES: [u64; 76] = [
+    0x77bd62f8ad7a6866,
+    0x208e9f8e8bc18f6c,
+    0xb333e26e85149708,
+    0x25295f0d1d592a90,
+    0x8d587f17a674eb2e,
+    0x905695b952c7c080,
+    0xf506b9d08296df2d,
+    0xe9a46684afdb2aaa,
+    0x10eed2409a342312,
+    0x01f89e88b5eb1bbd,
+    0xb394ed5933c18b8c,
+    0x69426e6cf90a8187,
+    0x5a42e85fa2923cf1,
+    0x9ae87cbd651742af,
+    0x7718548b79f78f56,
+    0xedd1002d7b4e5f1e,
+    0x5a3d6fbacf95d0c9,
+    0x9961fbb9f993cd20,
+    0xba057f3c45b26b30,
+    0x9fe663c47f4701c9,
+    0x689ea760a77b0a20,
+    0x555c07251c58badd,
+    0xe998083153934ac0,
+    0x83bc864da6a9be0d,
+    0x49e9cf199ff01569,
+    0x0dae698ba5ee6073,
+    0x4f8eab205d0009a1,
+    0xaf2412653d6c3516,
+    0x9eabf7ccb1038a8f,
+    0x2ab5e2f089e1abef,
+    0x19767e5b732d2046,
+    0xa91b32d444b14710,
+    0xac02aafd7d3e40ed,
+    0x4d2afc7094a97169,
+    0x3c927db8cbb57976,
+    0x418220222b8b8a90,
+    0xcb69348b564cdc0f,
+    0x3ee3aaa5a06867eb,
+    0x5151bec46377fa14,
+    0x8ff24b3bec331deb,
+    0x4bfbe113c00c32e6,
+    0x5e4706e3947a60e4,
+    0x863518529c6bf4cd,
+    0xc5a157b1f30c9277,
+    0xffca7ee19811e1dd,
+    0xd1e4940f51920151,
+    0x95808e44368f5e61,
+    0xb3357a61be602839,
+    0x124715c07d9417af,
+    0xd878344ae842959e,
+    0x5ef326cd0e4b2cf7,
+    0x59f7f7213cd5e57e,
+    0xc0129d6940872d9f,
+    0x3db674acdc163ab7,
+    0xefe804bb53453a25,
+    0xfb4abc5fb874abca,
+    0xec5b460c6ddc6b45,
+    0x00770354ea8c9041,
+    0x38b96b2586988c4d,
+    0xd31ce56fa9e0454d,
+    0xc6126a072c04c993,
+    0x46fb2722775cf92d,
+    0x5466e87a3854bc31,
+    0xeb1b096a18d81b1d,
+    0xc7ea887e105a587f,
+    0xfee0bbcce3f8b024,
+    0x00c3243163c813de,
+    0xa70de84511681103,
+    0x69fb9fbefce18847,
+    0x983feb57ff00ba8b,
+    0xc70ca07cd800c91a,
+    0x9be6b6c0dfd810b5,
+    0x1935cf0c9abc921c,
+    0xaddff8d5396a96f3,
+    0x38a091a2e7c999d8,
+    0x6980be918d4f12c2,
+];
+
+fn marked(data: &[u8]) -> [u8; 32] {
+    let mut h = sha2::digest(&data);
+    h[31] |= 1;
+    h
+}
+
+fn empty_hash(level: usize) -> [u8; 32] {
+    let words = EMPTY_NODES;
+    let mut value = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32
+        decreases 32 - i
+    {
+        value[i] = (words[level * 4 + i / 8] >> ((i % 8 * 8) as u32)) as% u8;
+        i += 1;
+    }
+    value
+}
+
+fn hash_at(data: &[u8], level: usize) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32
+        decreases 32 - i
+    {
+        h[i] = data[level * 32 + i];
+        i += 1;
+    }
+    h
+}
+
+fn put_hash(data: &mut [u8], level: usize, h: &[u8; 32]) {
+    let mut i = 0usize;
+    while i < 32
+        decreases 32 - i
+    {
+        data[level * 32 + i] = h[i];
+        i += 1;
+    }
+}
+
+fn parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let missing = [0u8; 32];
+    if right == missing {
+        let mut copy = [0u8; 32];
+        put_hash(&mut copy, 0, &left);
+        return copy;
+    }
+    let mut data = [0u8; 64];
+    put_hash(&mut data, 0, &left);
+    put_hash(&mut data, 1, &right);
+    marked(&data)
+}
+
+// Process runs by bounded groups. A branch for every zero byte prevents the
+// native backend from reducing a full zero region in vector-width chunks.
+fn zeros(data: &[u8], start: usize, count: usize) -> bool {
+    if start > data.len() || count > data.len() - start {
+        return false;
+    }
+    let end = start + count;
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        let stop = if end - i < 256 { end } else { i + 256 };
+        let mut joined = 0u8;
+        while i < stop
+            invariant i <= stop && stop <= end && end <= data.len()
+            decreases stop - i
+        {
+            joined |= data[i];
+            i += 1;
+        }
+        if joined != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Return the end of this contiguous physical region and its source:
+// immutable code, mutable backing, or a permanently zero address gap.
+fn region(address: usize, code: usize, space: &Layout) -> [usize; 2] {
+    if address < code {
+        return [code, 1usize];
+    }
+    if address < 0x100000 {
+        return [0x100000usize, 0usize];
+    }
+    if address < 0x100000 + space.heap_bytes {
+        return [0x100000 + space.heap_bytes, 2usize];
+    }
+    if address < 0x200000 {
+        return [0x200000usize, 0usize];
+    }
+    if address < 0x210000 {
+        return [0x210000usize, 2usize];
+    }
+    if address < 0x218000 {
+        return [0x218000usize, 2usize];
+    }
+    if address < 0x300000 {
+        return [0x300000usize, 0usize];
+    }
+    return [0x300000 + space.stack_bytes, 2usize];
+}
+
+fn subtree(
+    address: usize,
+    level: usize,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    header: usize,
+    code: usize,
+) -> Option<[u8; 32]>
+    decreases level
+{
+    let total = 0x300000 + space.stack_bytes;
+    let span = 32usize << (level as u32);
+    if address >= total {
+        return Some([0u8; 32]);
+    }
+    let source = region(address, code, &space);
+    if source[0] - address >= span {
+        let vacant = if source[1] == 0 {
+            true
+        } else if source[1] == 1 {
+            zeros(&image, header + address, span)
+        } else {
+            let pos = baseline_memory::offset(&space, address as u64, span);
+            match pos {
+                Some(at) => {
+                    at <= backing.len() && span <= backing.len() - at && zeros(&backing, at, span)
+                },
+                None => false,
+            }
+        };
+        if vacant {
+            return Some(empty_hash(level));
+        }
+    }
+    if level == 0 {
+        let mut leaf = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 && address + i < total
+            decreases 32 - i
+        {
+            let point = address + i;
+            let r = region(point, code, &space);
+            if r[1] == 1 {
+                leaf[i] = image[header + point];
+            }
+            if r[1] == 2 {
+                let at = match baseline_memory::offset(&space, point as u64, 1) {
+                    Some(v) => v,
+                    None => {
+                        return None;
+                    }
+                };
+                if at >= backing.len() {
+                    return None;
+                }
+                leaf[i] = backing[at];
+            }
+            i += 1;
+        }
+        return Some(marked(&leaf));
+    }
+    let left = match subtree(address, level - 1, &space, &backing, &image, header, code) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let right = match subtree(
+        address + span / 2,
+        level - 1,
+        &space,
+        &backing,
+        &image,
+        header,
+        code,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(parent(&left, &right))
+}
+
+fn store_size(step: usize, compact: bool) -> usize {
+    if compact && step == 0 { 1 } else if compact && step < 3 { 4 } else { 32 }
+}
+
+pub fn call(
+    number: u32,
+    regs: &[u64; 256],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    let address = regs[10];
+    let total = 0x300000 + space.stack_bytes;
+    if address >= total as u64 {
+        return baseline_host::pointer_failure(&mut host, Failure::MemoryOutOfBounds, 0);
+    }
+    let mut leaves = (total + 31) / 32;
+    let mut depth = 0usize;
+    while leaves > 1
+        decreases leaves
+    {
+        leaves = (leaves + 1) / 2;
+        depth += 1;
+    }
+    let compact = number == 0xfa;
+    if compact && regs[12] > 0 && regs[12] < depth as u64 {
+        depth = regs[12] as usize;
+    }
+    let fee = 16 + depth as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if depth > 18 {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let header = baseline_image::segment(&view).header;
+    let code = baseline_image::memory_bytes(&view);
+    if header > image.len() || code > image.len() - header || code > 1048576 {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut i = 0usize;
+    let leaf = (address as usize) / 32;
+    let mut root = match subtree(leaf * 32, 0, &space, &backing, &image, header, code) {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let mut siblings = [0u8; 576];
+    i = 0;
+    while i < depth
+        decreases depth - i
+    {
+        let span = 1usize << (i as u32);
+        let index = leaf / span;
+        let adjacent = (index ^ 1) * span * 32;
+        let sibling = match subtree(adjacent, i, &space, &backing, &image, header, code) {
+            Some(v) => v,
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+        put_hash(&mut siblings, i, &sibling);
+        root = if index % 2 == 0 { parent(&root, &sibling) } else { parent(&sibling, &root) };
+        i += 1;
+    }
+    let prefix = if compact { 3usize } else { 0usize };
+    let root_dest = if compact { regs[13] } else { regs[12] };
+    let steps = prefix + depth + if root_dest == 0 { 0usize } else { 1usize };
+    let previous = space.output_used;
+    let mut cursor = regs[11];
+    let mut valid = 0usize;
+    let mut limit = steps;
+    while valid < limit
+        decreases limit - valid
+    {
+        let dest = if valid == prefix + depth { root_dest } else { cursor };
+        let width = store_size(valid, compact);
+        let ok = baseline_memory::check_store(&mut space, dest, width, backing.len());
+        if ok {
+            if dest >= 0x210000 && dest < 0x218000 {
+                space.output_used = (dest - 0x210000) as usize + width;
+            }
+            cursor = dest + width as u64;
+            valid += 1;
+        } else {
+            limit = valid;
+        }
+    }
+    space.output_used = previous;
+    let fault = space.fault;
+    let failed_addr = if fault == Fault::PrivacyViolation {
+        if valid == prefix + depth { root_dest as% u32 } else { cursor as% u32 }
+    } else {
+        space.fault_address
+    };
+    if valid < steps && fault == Fault::BackingUnavailable {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    cursor = regs[11];
+    i = 0;
+    while i < valid
+        decreases valid - i
+    {
+        let dest = if i == prefix + depth { root_dest } else { cursor };
+        let ok = if i < prefix && i == 0 {
+            let bytes = [depth as u8];
+            baseline_memory::store_bytes(&mut space, &mut backing, dest, &bytes)
+        } else if i < prefix {
+            let value = if i == 1 { leaf & ((1usize << (depth as u32)) - 1) } else { depth };
+            let bytes = [
+                value as% u8,
+                (value >> 8) as% u8,
+                (value >> 16) as% u8,
+                (value >> 24) as% u8,
+            ];
+            baseline_memory::store_bytes(&mut space, &mut backing, dest, &bytes)
+        } else {
+            let bytes = if i == prefix + depth { root } else { hash_at(&siblings, i - prefix) };
+            baseline_memory::store_bytes(&mut space, &mut backing, dest, &bytes)
+        };
+        assert ok;
+        cursor = dest + store_size(i, compact) as u64;
+        i += 1;
+    }
+    if valid < steps {
+        space.fault = if fault == Fault::PrivacyViolation { Fault::WriteViolation } else { fault };
+        space.fault_address = failed_addr;
+        return baseline_host::pointer_failure(&mut host, Failure::MemoryAccess, fee);
+    }
+    baseline_host::effect(fee, true, depth as u64)
+}
+
+#[test]
+fn missing_memory_defers_without_writing_partial_header() {
+    let mut space = baseline_memory::windowed_layout(0, 128, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x100000, 64);
+    let mut regs = [0u64; 256];
+    regs[10] = 0x10003f;
+    regs[11] = 0x100000;
+    regs[12] = 2;
+    let mut host = baseline_host::start(128);
+    let mut bytes = [0u8; 64];
+    let view = baseline_image::raw(0);
+    let image = [0u8; 0];
+    let outcome = call(0xfa, &regs, 100, &mut host, &mut space, &mut bytes, &image, &view);
+    assert mapped
+        && host.fault == Failure::Workspace
+        && !outcome.write_register
+        && outcome.charge == 0
+        && bytes == [0u8; 64];
+}
+
+#[test]
+fn complete_zero_hashes_follow_the_memory_tree_rule() {
+    let leaf = [0u8; 32];
+    let mut h = marked(&leaf);
+    let mut i = 0usize;
+    while i < 19
+        decreases 19 - i
+    {
+        let expected = empty_hash(i);
+        assert h == expected;
+        h = parent(&h, &h);
+        i += 1;
+    }
+}

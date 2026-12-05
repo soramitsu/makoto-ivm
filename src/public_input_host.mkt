@@ -1,0 +1,566 @@
+const START: usize = 32768;
+
+fn write_word(published: &mut [u8], at: usize, value: u64) {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        published[at + i] = (value >> ((i * 8) as u32)) as% u8;
+        i += 1;
+    }
+}
+
+pub fn begin(count: usize, published: &mut [u8]) -> Option<Builder> {
+    if published.len() < START + 16 || count > (published.len() - START - 16) / 8 {
+        return None;
+    }
+    let cursor = START + 16 + count * 8;
+    write_word(&mut published, START, count as u64);
+    write_word(&mut published, START + 8, cursor as u64);
+    Some(Builder { count: count, next: 0, cursor: cursor, previous: 0, core: false })
+}
+
+pub fn begin_core(count: usize, published: &mut [u8]) -> Option<Builder> {
+    let value = begin(count, &mut published);
+    let mut builder = match value {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    builder.core = true;
+    Some(builder)
+}
+
+fn compare(left: &[u8], begin: usize, end: usize, right: &[u8], first: usize, last: usize) -> i8 {
+    let n = end - begin;
+    let m = last - first;
+    let width = if n < m { n } else { m };
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        if left[begin + i] < right[first + i] {
+            return -1;
+        }
+        if left[begin + i] > right[first + i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if n < m { -1 } else if n > m { 1 } else { 0 }
+}
+
+fn append_entry(
+    builder: &mut Builder,
+    published: &mut [u8],
+    name: &[u8],
+    name_size: usize,
+    encoded: &[u8],
+    value_size: usize,
+    gas_base: u64,
+    gas_per_byte: u64,
+) -> bool {
+    let overhead = if builder.core { 16usize } else { 0usize };
+    let at = builder.cursor;
+    if builder.next >= builder.count
+        || name_size == 0
+        || name_size > 255
+        || name_size > name.len()
+        || value_size > encoded.len()
+        || at >= published.len()
+        || name_size >= published.len() - at
+        || value_size > published.len() - at - name_size - 1
+        || overhead > published.len() - at - name_size - 1 - value_size
+        || !name_frame::valid(&name, 0, name_size) {
+        return false;
+    }
+    if builder.core && pointer_abi::open(&encoded, value_size) == None {
+        return false;
+    }
+    if builder.next > 0 {
+        let prev = builder.previous;
+        let size = published[prev] as usize;
+        if size >= at - prev
+            || compare(&published, prev + 1, prev + 1 + size, &name, 0, name_size) >= 0 {
+            return false;
+        }
+    }
+    published[at] = name_size as u8;
+    let mut i: usize = 0;
+    while i < name_size
+        decreases name_size - i
+    {
+        published[at + 1 + i] = name[i];
+        i += 1;
+    }
+    let metadata = at + 1 + name_size;
+    if builder.core {
+        write_word(&mut published, metadata, gas_base);
+        write_word(&mut published, metadata + 8, gas_per_byte);
+    }
+    let value = metadata + overhead;
+    i = 0;
+    while i < value_size
+        decreases value_size - i
+    {
+        published[value + i] = encoded[i];
+        i += 1;
+    }
+    builder.previous = at;
+    builder.cursor = value + value_size;
+    builder.next += 1;
+    let offset = START + 8 + 8 * builder.next;
+    write_word(&mut published, offset, builder.cursor as u64);
+    true
+}
+
+pub fn append(
+    builder: &mut Builder,
+    published: &mut [u8],
+    name: &[u8],
+    name_size: usize,
+    encoded: &[u8],
+    value_size: usize,
+) -> bool {
+    append_entry(&mut builder, &mut published, &name, name_size, &encoded, value_size, 16, 1)
+}
+
+pub fn append_priced(
+    builder: &mut Builder,
+    published: &mut [u8],
+    name: &[u8],
+    name_size: usize,
+    encoded: &[u8],
+    value_size: usize,
+    gas_base: u64,
+    gas_per_byte: u64,
+) -> bool {
+    if !builder.core {
+        return false;
+    }
+    append_entry(
+        &mut builder,
+        &mut published,
+        &name,
+        name_size,
+        &encoded,
+        value_size,
+        gas_base,
+        gas_per_byte,
+    )
+}
+
+pub fn install_core(
+    builder: &Builder,
+    host: &mut State,
+    published: &mut [u8],
+    event_tlv: &[u8],
+    event_size: usize,
+) -> bool {
+    let end = builder.cursor;
+    if !builder.core
+        || builder.next != builder.count
+        || end > published.len()
+        || event_size > published.len() - end
+        || event_size > event_tlv.len() {
+        return false;
+    }
+    if event_size != 0 {
+        let event = match pointer_abi::open(&event_tlv, event_size) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if event.kind != Kind::Json
+            || !canonical_json::frame_valid(&event_tlv, event.start, event.length) {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < event_size
+            decreases event_size - i
+        {
+            published[end + i] = event_tlv[i];
+            i += 1;
+        }
+    }
+    host.public_input_start = START;
+    host.public_input_end = end;
+    host.trigger_value_end = end + event_size;
+    host.core_input_context = true;
+    true
+}
+
+pub fn install(builder: &Builder, host: &mut State) -> bool {
+    if builder.core || builder.next != builder.count {
+        return false;
+    }
+    host.core_input_context = false;
+    host.trigger_value_end = 0;
+    host.public_input_start = START;
+    host.public_input_end = builder.cursor;
+    true
+}
+
+fn lookup(data: &[u8], name: Text, registry: &[u8], end: usize) -> Option<Text> {
+    if end < START + 16 || end > registry.len() {
+        return None;
+    }
+    let count = match byteorder::read_uint(&registry, START, end, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if count > ((end - START - 16) / 8) as u64 {
+        return None;
+    }
+    let mut low: usize = 0;
+    let mut high = count as usize;
+    while low < high
+        decreases high - low
+    {
+        let mid = low + (high - low) / 2;
+        let pos = START + 8 + 8 * mid;
+        let first = match byteorder::read_uint(&registry, pos, end, 8, Endian::Little) {
+            Some(v) => v as usize,
+            None => {
+                return None;
+            }
+        };
+        let last = match byteorder::read_uint(&registry, pos + 8, end, 8, Endian::Little) {
+            Some(v) => v as usize,
+            None => {
+                return None;
+            }
+        };
+        if first < START + 16 + 8 * (count as usize) || first >= last || last > end {
+            return None;
+        }
+        let size = registry[first] as usize;
+        if size >= last - first {
+            return None;
+        }
+        let value = first + 1 + size;
+        let order = compare(&data, name.start, name.end, &registry, first + 1, value);
+        if order == 0 {
+            return Some(Text { start: value, end: last });
+        }
+        if order < 0 {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    Some(Text { start: 0, end: 0 })
+}
+
+// CoreHost owns this key and sources it from signed trigger context.
+fn reserved_trigger(bytes: &[u8], name: Text) -> bool {
+    let key = b"trigger_event_json";
+    name.end - name.start == key.len()
+        && compare(&bytes, name.start, name.end, &key, 0, key.len()) == 0
+}
+
+pub fn call(
+    pointer: u64,
+    budget: u64,
+    deployed: bool,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    published: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if deployed && !host.core_input_context {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if budget == 0 || (!host.core_input_context && budget < 16) {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let quoted = baseline_host::quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut input = match quoted {
+        Some(v) => v,
+        None => {
+            let fee = if host.fault == Failure::Workspace { 0u64 } else { budget };
+            return baseline_host::effect(fee, false, 0);
+        }
+    };
+    let auth = baseline_host::authenticate_value(&mut input, pointer, &space, &backing);
+    if auth != Failure::Clear {
+        let fee = if auth == Failure::Workspace { 0u64 } else { budget };
+        return baseline_host::pointer_failure(&mut host, auth, fee);
+    }
+    if input.type_id != pointer_abi::type_id(Kind::Name) {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+    }
+    let name = if input.literal {
+        name_frame::decode(&image, input.first + 7, input.length)
+    } else {
+        name_frame::decode(&backing, input.first + 7, input.length)
+    };
+    let text = match name {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+        }
+    };
+    let reserved = if input.literal {
+        reserved_trigger(&image, text)
+    } else {
+        reserved_trigger(&backing, text)
+    };
+    let mut base = 16u64;
+    let mut per_byte = 1u64;
+    let mut value = Text { start: 0, end: 0 };
+    if host.core_input_context && reserved {
+        if host.trigger_value_end < host.public_input_end
+            || host.trigger_value_end > published.len() {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        if host.trigger_value_end > host.public_input_end {
+            value = Text { start: host.public_input_end, end: host.trigger_value_end };
+        }
+    } else if host.public_input_start != 0 || host.public_input_end != 0 {
+        let record = if input.literal {
+            lookup(&image, text, &published, host.public_input_end)
+        } else {
+            lookup(&backing, text, &published, host.public_input_end)
+        };
+        value = match record {
+            Some(v) => v,
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+        if value.start != 0 && host.core_input_context {
+            if value.end - value.start < 16 {
+                return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            base = match byteorder::read_uint(
+                &published,
+                value.start,
+                value.end,
+                8,
+                Endian::Little,
+            ) {
+                Some(v) => v,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            per_byte = match byteorder::read_uint(
+                &published,
+                value.start + 8,
+                value.end,
+                8,
+                Endian::Little,
+            ) {
+                Some(v) => v,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            value.start += 16;
+        }
+    }
+    if value.start == 0 {
+        return baseline_host::pointer_failure(&mut host, Failure::PermissionDenied, budget);
+    }
+    if !host.core_input_context
+        && pointer_abi::open_range(&published, value.start, value.end) == None {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+    }
+    let size = value.end - value.start;
+    let fee = if per_byte != 0 && size as u64 > (u64::MAX - base) / per_byte {
+        u64::MAX
+    } else {
+        base + per_byte * (size as u64)
+    };
+    if fee > budget {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let published_effect = baseline_host::publish_bytes(
+        &published,
+        value.start,
+        size,
+        fee,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault == Failure::OutOfMemory {
+        return baseline_host::effect(budget, false, 0);
+    }
+    published_effect
+}
+
+#[test]
+fn registry_rejects_duplicate_and_incomplete_inputs() {
+    let mut memory = [0u8; 32840];
+    let candidate = begin(2, &mut memory);
+    let mut builder = match candidate {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut host = baseline_host::start(0);
+    let a = [97u8];
+    let b = [98u8];
+    let empty = [0u8; 0];
+    let first = append(&mut builder, &mut memory, &a, 1, &empty, 0);
+    let duplicate = append(&mut builder, &mut memory, &a, 1, &empty, 0);
+    let incomplete = install(&builder, &mut host);
+    let second = append(&mut builder, &mut memory, &b, 1, &empty, 0);
+    let installed = install(&builder, &mut host);
+    assert first && !duplicate && !incomplete && second && installed;
+    assert host.public_input_start == START && host.public_input_end == START + 36;
+}
+
+#[test]
+fn protected_triggers_never_read_ordinary_host_inputs() {
+    let frame = [
+        78u8,
+        82,
+        84,
+        48,
+        0,
+        0,
+        183,
+        58,
+        107,
+        244,
+        210,
+        158,
+        91,
+        103,
+        188,
+        115,
+        96,
+        215,
+        220,
+        94,
+        165,
+        185,
+        0,
+        19,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        29,
+        250,
+        86,
+        159,
+        246,
+        200,
+        89,
+        100,
+        2,
+        18,
+        116,
+        114,
+        105,
+        103,
+        103,
+        101,
+        114,
+        95,
+        101,
+        118,
+        101,
+        110,
+        116,
+        95,
+        106,
+        115,
+        111,
+        110,
+    ];
+    let key = b"trigger_event_json";
+    let mut ram = [0u8; 256];
+    let encoded = pointer_abi::encode(Kind::Name, &frame, frame.len(), &mut ram);
+    assert encoded == Some(98usize);
+    let mut published = [0u8; 33100];
+    let candidate = begin(1, &mut published);
+    let mut directory = match candidate {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut output = [0u8; 39];
+    let empty = [0u8; 0];
+    let wrapped = pointer_abi::encode(Kind::Blob, &empty, 0, &mut output);
+    assert wrapped == Some(39usize);
+    let inserted = append(&mut directory, &mut published, &key, key.len(), &output, 39);
+    let mut host = baseline_host::start(0);
+    let bound = install(&directory, &mut host);
+    let reserved = baseline_host::reserve_input(&mut host, 98);
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 256);
+    assert inserted && bound && reserved && mapped;
+    let view = baseline_image::raw(0);
+    let protected = call(
+        0x200000,
+        1000,
+        true,
+        &mut host,
+        &space,
+        &mut ram,
+        &published,
+        &empty,
+        &view,
+    );
+    assert protected.charge == 0 && !protected.write_register && host.fault == Failure::Workspace;
+    let unchanged = baseline_host::input_used(&host);
+    assert unchanged == 98;
+    let generic = call(
+        0x200000,
+        1000,
+        false,
+        &mut host,
+        &space,
+        &mut ram,
+        &published,
+        &empty,
+        &view,
+    );
+    assert generic.charge == 55 && generic.write_register && host.fault == Failure::Clear;
+}
+
+#[test]
+fn core_registry_rejects_invalid_records_before_installing() {
+    let mut published = [0u8; 33000];
+    let candidate = begin_core(1, &mut published);
+    let mut builder = match candidate {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let name = b"x";
+    let invalid = [1u8];
+    let mut host = baseline_host::start(0);
+    let bad = append_priced(&mut builder, &mut published, &name, 1, &invalid, 1, 0, 0);
+    let empty = [0u8; 0];
+    let incomplete = install_core(&builder, &mut host, &mut published, &empty, 0);
+    assert !bad && !incomplete && !host.core_input_context;
+    let mut blob = [0u8; 39];
+    let encoded = pointer_abi::encode(Kind::Blob, &empty, 0, &mut blob);
+    assert encoded == Some(39usize);
+    let appended = append_priced(&mut builder, &mut published, &name, 1, &blob, 39, 0, 0);
+    let wrong_event = install_core(&builder, &mut host, &mut published, &blob, 39);
+    assert appended && !wrong_event && !host.core_input_context;
+    let installed = install_core(&builder, &mut host, &mut published, &empty, 0);
+    assert installed && host.core_input_context && host.trigger_value_end == host.public_input_end;
+}

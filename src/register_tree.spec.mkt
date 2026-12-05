@@ -1,0 +1,17 @@
+/// Invocation-owned SHA-256 register tree. Only nodes with nonzero descendants need storage.
+pub struct Cache {
+    values: [u64; 32],
+    nodes: [u8; 2016],
+    occupied: u64,
+}
+pub struct Path {
+    pub siblings: [u8; 160],
+    pub root: [u8; 32],
+}
+/// An empty cache represents 32 zero, public registers.
+pub fn empty() -> Cache;
+/// Refresh from the original words. The baseline compact syscall commits to r0 through r31.
+/// Select depth 1..5, bottom up. r0 is always zero even when the caller supplies a sentinel.
+pub fn path(regs: &[u64; 256], index: usize, depth: u32, cache: &mut Cache) -> Path;
+/// One sibling from a previously computed path at the requested level.
+pub fn sibling(path: &Path, level: usize) -> [u8; 32];

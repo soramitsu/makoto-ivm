@@ -1,0 +1,13 @@
+[package]
+name = "public_input_fixture"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+ivm = { path = "../.." }
+
+[library]
+modules = ["public_input_fixture"]

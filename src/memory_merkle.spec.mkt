@@ -1,0 +1,26 @@
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_host::State;
+use baseline_image::View;
+use baseline_memory::Fault;
+use baseline_memory::Layout;
+
+/// Both memory proof calls commit the immutable code and current physical bytes in
+/// 32-byte leaves. The last leaf is zero-padded. SHA-256 leaf and parent digests
+/// have their last bit set to represent an Iroha Hash. A missing right subtree
+/// promotes the left hash and appears as 32 zero bytes in an audit path.
+/// GET_MERKLE_PATH takes (address, destination, optional root). GET_MERKLE_COMPACT
+/// takes (address, destination, depth cap, optional root). A zero cap selects the
+/// whole tree. A positive cap returns the root of the selected path fragment.
+/// Proof data is computed before any store. Guest write faults retain preceding
+/// stores. A missing caller-owned window suspends before publication.
+pub fn call(
+    number: u32,
+    regs: &[u64; 256],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

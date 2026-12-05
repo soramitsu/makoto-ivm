@@ -1,0 +1,89 @@
+pub fn call(
+    regs: &[u64; 256],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+) -> Effect {
+    host.fault = Failure::Clear;
+    let index = regs[10];
+    if index >= 32 {
+        return baseline_host::pointer_failure(&mut host, Failure::RegisterOutOfBounds, 0);
+    }
+    let cap = regs[12];
+    let depth = if cap == 0 || cap >= 5 { 5u32 } else { cap as u32 };
+    let fee = 16 + depth as u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let dest = regs[11];
+    let root = regs[13];
+    let count = 3 + depth as usize + if root != 0 { 1usize } else { 0usize };
+    let saved = space.output_used;
+    let mut prefix: usize = 0;
+    // Simulate append checks in the same order as the stock memory API. Guest faults
+    // stop the plan. Missing local backing must defer without retaining a partial proof.
+    let mut addr = dest;
+    let mut limit = count;
+    while prefix < limit
+        decreases limit - prefix
+    {
+        if prefix == 3 + depth as usize {
+            addr = root;
+        }
+        let n = if prefix == 0 { 1usize } else if prefix < 3 { 4usize } else { 32usize };
+        let ok = baseline_memory::check_store(&mut space, addr, n, backing.len());
+        if !ok {
+            if space.fault == Fault::BackingUnavailable {
+                space.output_used = saved;
+                return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            // The public host writes through raw Memory::store_bytes, which reports
+            // the starting address for an overflowing write.
+            if space.fault == Fault::PrivacyViolation {
+                space.fault = Fault::WriteViolation;
+                space.fault_address = addr as% u32;
+            }
+            limit = prefix;
+        } else {
+            if addr >= 0x210000 && addr < 0x218000 {
+                space.output_used = (addr - 0x210000) as usize + n;
+            }
+            addr += n as u64;
+            prefix += 1;
+        }
+    }
+    space.output_used = saved;
+    let fault = space.fault;
+    let fault_addr = space.fault_address;
+    let branch_path = register_tree::path(&regs, index as usize, depth, &mut host.register_cache);
+    let dirs = index & ((1u64 << depth) - 1);
+    addr = dest;
+    let mut step: usize = 0;
+    while step < prefix
+        decreases prefix - step
+    {
+        let ok = if step == 0 {
+            let bytes = [depth as u8];
+            baseline_memory::store_bytes(&mut space, &mut backing, addr, &bytes)
+        } else if step < 3 {
+            let bytes = [if step == 1 { dirs as u8 } else { depth as u8 }, 0u8, 0, 0];
+            baseline_memory::store_bytes(&mut space, &mut backing, addr, &bytes)
+        } else if step == 3 + depth as usize {
+            let bytes = branch_path.root;
+            baseline_memory::store_bytes(&mut space, &mut backing, root, &bytes)
+        } else {
+            let bytes = register_tree::sibling(&branch_path, step - 3);
+            baseline_memory::store_bytes(&mut space, &mut backing, addr, &bytes)
+        };
+        assert ok;
+        addr += if step == 0 { 1u64 } else if step < 3 { 4u64 } else { 32u64 };
+        step += 1;
+    }
+    if prefix != count {
+        space.fault = fault;
+        space.fault_address = fault_addr;
+        return baseline_host::pointer_failure(&mut host, Failure::MemoryAccess, fee);
+    }
+    baseline_host::effect(fee, true, depth as u64)
+}
