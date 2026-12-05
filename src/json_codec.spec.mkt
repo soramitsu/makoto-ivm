@@ -1,0 +1,23 @@
+use baseline_host::Effect;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_image::View;
+use baseline_memory::Layout;
+use pointer_abi::Kind;
+
+/// JSON_ENCODE and JSON_DECODE reserve 16 + input bytes + 65536 before authentication.
+/// The canonical payload is identical across nominal types. The output copies the authenticated
+/// envelope including its digest, changing only its type. Successful calls consume
+/// 16 + 2*input bytes. A null decode reserves the full maximum and returns a null word for 16.
+pub fn handles(number: u32) -> bool;
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

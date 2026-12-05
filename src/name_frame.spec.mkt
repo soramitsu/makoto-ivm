@@ -1,0 +1,22 @@
+use payload::Layout;
+
+/// Borrowed byte extent of a valid business name in its original frame.
+#[derive(Copy)]
+pub struct Text {
+    pub start: usize,
+    pub end: usize,
+}
+/// Accept only the compact, checksum-protected Name frame used by the baseline codec.
+/// The UTF-8 name occupies 1..255 bytes, is NFC under ICU4X 2.4.0 / Unicode 18.0,
+/// and contains no controls, bidi controls, whitespace or reserved @, #, $ signs.
+pub fn decode(bytes: &[u8], start: usize, length: usize) -> Option<Text>;
+/// Validate an unframed UTF-8 Name over the given extent.
+pub fn valid(data: &[u8], start: usize, end: usize) -> bool;
+/// Write the canonical StatePath frame for a previously validated Name.
+pub fn path(data: &[u8], name: Text, out: &mut [u8]) -> Option<usize>;
+
+/// StatePath admits up to 16,384 UTF-8 bytes with the same exact NFC and character policy as Name.
+pub fn valid_path(data: &[u8], start: usize, end: usize) -> bool;
+
+/// Check the exact compact Norito StatePath frame, its CRC and its bounded canonical UTF-8 spelling.
+pub fn canonical_path_frame(data: &[u8], first: usize, length: usize) -> bool;

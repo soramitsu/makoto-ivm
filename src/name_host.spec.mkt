@@ -1,0 +1,21 @@
+use pointer_abi::Kind;
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+
+pub fn handles(number: u32) -> bool;
+/// NAME_DECODE retypes a validated framed Name and accepts null. STATE_PATH_FROM_NAME
+/// changes the nominal schema and preserves the text. Each reserves its output bound
+/// before validating the digest, and refunds the difference after publication.
+pub fn call(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

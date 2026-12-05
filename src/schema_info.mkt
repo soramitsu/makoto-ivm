@@ -1,0 +1,204 @@
+use payload::Layout;
+fn equal_text(data: &[u8], text: Text, label: &[u8]) -> bool {
+    if text.end - text.start != label.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < label.len()
+        decreases label.len() - i
+    {
+        if data[text.start + i] != label[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn family(data: &[u8], text: Text) -> u8 {
+    let nOrder = b"Order";
+    let nOrderByTime = b"OrderByTime";
+    if equal_text(&data, text, &nOrder) || equal_text(&data, text, &nOrderByTime) {
+        return 1;
+    }
+    let nTrade = b"Trade";
+    let nTradeV1 = b"TradeV1";
+    let nTradeV2 = b"TradeV2";
+    if equal_text(&data, text, &nTrade)
+        || equal_text(&data, text, &nTradeV1)
+        || equal_text(&data, text, &nTradeV2) {
+        return 2;
+    }
+    let nQueryRequest = b"QueryRequest";
+    if equal_text(&data, text, &nQueryRequest) {
+        return 3;
+    }
+    let nQueryResponse = b"QueryResponse";
+    if equal_text(&data, text, &nQueryResponse) {
+        return 4;
+    }
+    0
+}
+
+fn append(out: &mut [u8], at: usize, data: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        out[at + i] = data[i];
+        i += 1;
+    }
+    at + data.len()
+}
+
+// Each registry ID is the lowercase Iroha hash of the exact name and
+// version joined by "@". The constant public records avoid rehashing
+// fixed registry metadata on every call.
+fn entry(tag: u8, out: &mut [u8], at: usize) -> usize {
+    if tag == 1 {
+        let data = b"{\"id\":\"7ac9c21a803455f35beb376a7040f356f98b9d3faae9e3e1693081e89926108d\",\"name\":\"Order\",\"version\":1}";
+        return append(&mut out, at, &data);
+    }
+    if tag == 2 {
+        let data = b"{\"id\":\"b2125cabc9127c56eb6b65965840ca9ad94a66d082f7da62344ed60ef313a4ed\",\"name\":\"OrderByTime\",\"version\":2}";
+        return append(&mut out, at, &data);
+    }
+    if tag == 3 {
+        let data = b"{\"id\":\"d3a61cf3fc6051627c980addebacfc9bd2e7662bb97439a3c3aed45f018edc95\",\"name\":\"TradeV1\",\"version\":1}";
+        return append(&mut out, at, &data);
+    }
+    if tag == 4 {
+        let data = b"{\"id\":\"da26f2ff68522b96679f779b7a819e3b0b8f8e21167136dcc9a10a9c2d3c3e47\",\"name\":\"TradeV2\",\"version\":2}";
+        return append(&mut out, at, &data);
+    }
+    if tag == 5 {
+        let data = b"{\"id\":\"583cdb76ca4580563d9319a0d13e5a36a834324d3a05802c49dfc6c3a4463841\",\"name\":\"QueryRequest\",\"version\":1}";
+        return append(&mut out, at, &data);
+    }
+    if tag == 6 {
+        let data = b"{\"id\":\"282e3f94d2c56bb06aba071f867213ef580effef2e5824a2100e7ce4f363ae9b\",\"name\":\"QueryResponse\",\"version\":1}";
+        return append(&mut out, at, &data);
+    }
+    at
+}
+
+fn descriptor(group: u8, frame_bytes: &mut [u8]) -> usize {
+    let first = if group == 1 {
+        1u8
+    } else if group == 2 {
+        3u8
+    } else if group == 3 {
+        5u8
+    } else {
+        6u8
+    };
+    let last = if group <= 2 { first + 1 } else { first };
+    let prefix = b"{\"current\":";
+    let versions = b",\"versions\":[";
+    let suffix = b"]}";
+    // All four descriptors have two-byte compact string and field lengths.
+    let mut at = append(&mut frame_bytes, 44, &prefix);
+    at = entry(last, &mut frame_bytes, at);
+    at = append(&mut frame_bytes, at, &versions);
+    at = entry(first, &mut frame_bytes, at);
+    if first != last {
+        frame_bytes[at] = 44;
+        at = entry(last, &mut frame_bytes, at + 1);
+    }
+    at = append(&mut frame_bytes, at, &suffix);
+    let len = at - 44;
+    frame_bytes[40] = ((len + 2) as% u8) | 128;
+    frame_bytes[41] = ((len + 2) >> 7) as u8;
+    frame_bytes[42] = (len as% u8) | 128;
+    frame_bytes[43] = (len >> 7) as u8;
+    let schema = [
+        0xdbu8,
+        0x40,
+        0x4a,
+        0x72,
+        0x8c,
+        0xd8,
+        0xc9,
+        0x3f,
+        0x7e,
+        0x44,
+        0xa8,
+        0x88,
+        0x13,
+        0x3f,
+        0x67,
+        0x19,
+    ];
+    let sealed = frame::seal_frame(&mut frame_bytes, &schema, Layout::Compact, 1, at);
+    assert sealed == Some(at);
+    at
+}
+
+pub fn call(
+    first: u64,
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    let found = baseline_host::quoted_value(first, &mut host, &space, &backing, &image, &view);
+    let mut name = match found {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    if name.type_id != 3 || name.length > 32768 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 32 + 65536 + name.length as u64;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let auth = baseline_host::authenticate_value(&mut name, first, &space, &backing);
+    if auth != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let decoded = if name.literal {
+        name_frame::decode(&image, name.first + 7, name.length)
+    } else {
+        name_frame::decode(&backing, name.first + 7, name.length)
+    };
+    let text = match decoded {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let group = if name.literal { family(&image, text) } else { family(&backing, text) };
+    if group == 0 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    let mut frame_bytes = [0u8; 480];
+    let size = descriptor(group, &mut frame_bytes);
+    let mut envelope = [0u8; 519];
+    let encoded = pointer_abi::encode(Kind::Json, &frame_bytes, size, &mut envelope);
+    let required = Some(size + 39);
+    assert encoded == required;
+    let actual = 32 + name.length as u64 + size as u64;
+    let change = baseline_host::publish_bytes(
+        &envelope,
+        0,
+        size + 39,
+        actual,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault == Failure::OutOfMemory {
+        return baseline_host::effect(quote, false, 0);
+    }
+    change
+}

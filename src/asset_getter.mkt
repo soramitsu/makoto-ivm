@@ -1,0 +1,21 @@
+pub fn frame(out: &mut [u8], n: usize) -> Option<usize> {
+    if out.len() < 72 {
+        return None;
+    }
+    let uuid = match asset_literal::definition(&out, Span { start: 0, end: n }) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        out[40 + 2 * i] = 1;
+        out[41 + 2 * i] = uuid[i];
+        i += 1;
+    }
+    let schema = [132u8, 79, 74, 205, 90, 125, 79, 48, 9, 170, 88, 139, 160, 138, 50, 15];
+    frame::seal_frame(&mut out, &schema, Layout::Compact, 1, 72)
+}

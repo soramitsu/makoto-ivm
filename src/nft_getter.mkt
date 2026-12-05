@@ -1,0 +1,331 @@
+use payload::Layout;
+
+fn digit(c: u8) -> u64 {
+    if c >= 97 && c <= 122 {
+        (c - 97) as u64
+    } else if c >= 48 && c <= 57 {
+        26 + (c - 48) as u64
+    } else {
+        36u64
+    }
+}
+
+fn adapt(delta: u64, points: u64, first: bool) -> u64 {
+    let mut d = delta / if first { 700u64 } else { 2u64 };
+    d += d / points;
+    let mut k = 0u64;
+    while d > 455
+        decreases d
+    {
+        d /= 35;
+        k += 36;
+    }
+    k + 36 * d / (d + 38)
+}
+
+// RFC 3492 bootstring with checked 32-bit weights and cumulative index.
+fn decode(data: &[u8], start: usize, end: usize, chars: &mut [u32; 63]) -> Option<usize> {
+    let mut after = start;
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        if data[i] == 45 {
+            after = i + 1;
+        }
+        i += 1;
+    }
+    if after == end || after == start + 1 {
+        return None;
+    }
+    let mut length = if after == start { 0usize } else { after - start - 1 };
+    i = 0;
+    while i < length
+        decreases length - i
+    {
+        chars[i] = data[start + i] as u32;
+        i += 1;
+    }
+    let mut code = 128u64;
+    let mut index = 0u64;
+    let mut bias = 72u64;
+    i = after;
+    while i < end
+        decreases end - i
+    {
+        let last = index;
+        let mut weight = 1u64;
+        let mut k = 36u64;
+        let mut done = false;
+        while i < end && !done
+            decreases end - i
+        {
+            let value = digit(data[i]);
+            i += 1;
+            if value == 36 || value * weight > 4294967295 - index {
+                return None;
+            }
+            index += value * weight;
+            let threshold = if k <= bias {
+                1u64
+            } else if k >= bias + 26 {
+                26u64
+            } else {
+                k - bias
+            };
+            done = value < threshold;
+            if !done {
+                weight *= 36 - threshold;
+                if weight > 4294967295 {
+                    return None;
+                }
+                k += 36;
+            }
+        }
+        if !done {
+            return None;
+        }
+        let points = length as u64 + 1;
+        bias = adapt(index - last, points, last == 0);
+        code += index / points;
+        if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+            return None;
+        }
+        index %= points;
+        let mut j = length;
+        while j > index as usize
+            decreases j - index as usize
+        {
+            chars[j] = chars[j - 1];
+            j -= 1;
+        }
+        chars[j] = code as u32;
+        length += 1;
+        index += 1;
+    }
+    Some(length)
+}
+
+fn append_utf8(out: &mut [u8; 252], pos: usize, c: u32) -> usize {
+    if c < 128 {
+        out[pos] = c as u8;
+        return pos + 1;
+    }
+    let size = if c < 2048 { 2usize } else if c < 65536 { 3usize } else { 4usize };
+    let mut n = c;
+    let mut i = size - 1;
+    while i > 0
+        decreases i
+    {
+        out[pos + i] = 128 | ((n & 63) as u8);
+        n = n >> 6;
+        i -= 1;
+    }
+    out[pos] = (if size == 2 { 192u8 } else if size == 3 { 224u8 } else { 240u8 }) | (n as u8);
+    pos + size
+}
+
+fn joined(flags: &[u16; 63], idx: usize, len: usize, zwj: bool) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    if flags[idx - 1] & 4 != 0 {
+        return true;
+    }
+    if zwj {
+        return false;
+    }
+    let mut left = idx;
+    while left > 0 && flags[left - 1] & 8 != 0
+        decreases left
+    {
+        left -= 1;
+    }
+    let mut right = idx + 1;
+    while right < len && flags[right] & 8 != 0
+        decreases len - right
+    {
+        right += 1;
+    }
+    left > 0 && flags[left - 1] & 16 != 0 && right < len && flags[right] & 32 != 0
+}
+
+fn puny_label(data: &[u8], start: usize, end: usize) -> bool {
+    let mut chars = [0u32; 63];
+    let decoded = decode(&data, start, end, &mut chars);
+    let n = match decoded {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if n == 0
+        || chars[0] == 45
+        || chars[n - 1] == 45
+        || (n >= 4 && chars[2] == 45 && chars[3] == 45) {
+        return false;
+    }
+    let mut utf = [0u8; 252];
+    let mut flags = [0u16; 63];
+    let mut pos: usize = 0;
+    let mut rtl = false;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        flags[i] = idna_tables::properties(chars[i]);
+        if flags[i] & 1 == 0 {
+            return false;
+        }
+        rtl = rtl || flags[i] & 64 != 0;
+        pos = append_utf8(&mut utf, pos, chars[i]);
+        i += 1;
+    }
+    if flags[0] & 2 != 0 || !name_frame::valid(&utf, 0, pos) {
+        return false;
+    }
+    let ltr = flags[0] & 256 != 0;
+    let mut previous = flags[0];
+    let mut numbers = 0u16;
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        if (chars[i] == 0x200c || chars[i] == 0x200d) && !joined(&flags, i, n, chars[i] == 0x200d) {
+            return false;
+        }
+        if rtl {
+            if (flags[i] & if ltr { 4096u16 } else { 8192u16 }) == 0 {
+                return false;
+            }
+            if flags[i] & 512 == 0 {
+                previous = flags[i];
+            }
+            numbers = numbers | (flags[i] & 49152);
+        }
+        i += 1;
+    }
+    !rtl
+        || (flags[0] & 128 != 0
+            && (previous & if ltr { 1024u16 } else { 2048u16 }) != 0
+            && (ltr || numbers != 49152))
+}
+
+fn label(data: &[u8], start: usize, end: usize) -> bool {
+    if start >= end || end - start > 63 || data[start] == 45 || data[end - 1] == 45 {
+        return false;
+    }
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        if digit(data[i]) == 36 && data[i] != 45 && data[i] != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    if end - start >= 4 && data[start + 2] == 45 && data[start + 3] == 45 {
+        return data[start] == 120 && data[start + 1] == 110 && puny_label(&data, start + 4, end);
+    }
+    true
+}
+
+fn field(out: &mut [u8], pos: usize, source: &[u8], start: usize, end: usize) -> usize {
+    let n = end - start;
+    let width = if n < 128 { 1usize } else { 2usize };
+    let prefix = payload::write_length(&mut out, pos, Layout::Compact, (n + width) as u64);
+    let a = match prefix {
+        Some(v) => v,
+        None => {
+            assert false;
+            return 0;
+        }
+    };
+    let length = payload::write_length(&mut out, a, Layout::Compact, n as u64);
+    let at = match length {
+        Some(v) => v,
+        None => {
+            assert false;
+            return 0;
+        }
+    };
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[at + i] = source[start + i];
+        i += 1;
+    }
+    at + n
+}
+
+pub fn frame(out: &mut [u8], n: usize) -> Option<usize> {
+    if n > 383 || n > out.len() {
+        return None;
+    }
+    let mut raw = [0u8; 383];
+    let mut dollar = n;
+    let mut dot = n;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        raw[i] = out[i];
+        if raw[i] == 36 {
+            if dollar < n {
+                return None;
+            }
+            dollar = i;
+        }
+        if raw[i] == 46 && dollar < n {
+            if dot < n {
+                return None;
+            }
+            dot = i;
+        }
+        i += 1;
+    }
+    if dollar == n
+        || dot == n
+        || !name_frame::valid(&raw, 0, dollar)
+        || !label(&raw, dollar + 1, dot)
+        || !label(&raw, dot + 1, n) {
+        return None;
+    }
+    let domain_len = n - dollar - 2 + 4;
+    let domain_prefix = if domain_len < 128 { 1usize } else { 2usize };
+    let raw_name = dollar + if dollar < 128 { 1usize } else { 2usize };
+    let name_prefix = if raw_name < 128 { 1usize } else { 2usize };
+    if out.len() < 40 + domain_prefix + domain_len + name_prefix + raw_name {
+        return None;
+    }
+    let length = payload::write_length(&mut out, 40, Layout::Compact, domain_len as u64);
+    let at = match length {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let d = field(&mut out, at, &raw, dollar + 1, dot);
+    let s = field(&mut out, d, &raw, dot + 1, n);
+    let last = field(&mut out, s, &raw, 0, dollar);
+    let id = [
+        0x8bu8,
+        0x12,
+        0x34,
+        0x0c,
+        0x9e,
+        0xfd,
+        0x05,
+        0x1b,
+        0xc9,
+        0xfd,
+        0x5e,
+        0x25,
+        0xc7,
+        0x98,
+        0x7f,
+        0x31,
+    ];
+    frame::seal_frame(&mut out, &id, Layout::Compact, 1, last)
+}

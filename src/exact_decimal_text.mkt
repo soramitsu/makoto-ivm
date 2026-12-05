@@ -1,0 +1,68 @@
+pub fn frame(kind: u16, data: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize> {
+    if kind < 16
+        || kind > 18
+        || start > end
+        || end > data.len()
+        || end - start < 3
+        || end - start > 159
+        || data[start] != 34
+        || data[end - 1] != 34 {
+        return None;
+    }
+    let limit = end - 1;
+    let negative = data[start + 1] == 45;
+    let first = start + 1 + if negative { 1usize } else { 0usize };
+    if first == limit || (negative && kind == 16) || data[first] < 48 || data[first] > 57 {
+        return None;
+    }
+    if data[first] == 48 && first + 1 < limit && data[first + 1] != 46 {
+        return None;
+    }
+    let mut wide = numeric_wide::word(0);
+    let mut chunk: u64 = 0;
+    let mut radix: u64 = 1;
+    let mut scale: u32 = 0;
+    let mut fractional = false;
+    let mut i = first;
+    // A 19-digit chunk permits an entire decimal numeral to be consumed with
+    // at most nine multiply-adds on full 64-bit limb arrays.
+    while i < limit
+        decreases limit - i
+    {
+        let b = data[i];
+        if b == 46 {
+            if fractional || kind == 17 || i == first || i + 1 == limit || data[limit - 1] == 48 {
+                return None;
+            }
+            fractional = true;
+        } else {
+            if b < 48 || b > 57 {
+                return None;
+            }
+            chunk = chunk * 10 + (b - 48) as u64;
+            radix *= 10;
+            if fractional {
+                scale += 1;
+            }
+            if radix == 10000000000000000000 || i + 1 == limit {
+                let factor = numeric_wide::word(radix);
+                let product = numeric_wide::product(&wide, &factor);
+                let tail = numeric_wide::word(chunk);
+                wide = numeric_wide::plus(&product, &tail);
+                chunk = 0;
+                radix = 1;
+            }
+        }
+        i += 1;
+    }
+    if scale > 28 || (negative && numeric_wide::is_zero(&wide)) {
+        return None;
+    }
+    wide.negative = negative;
+    if !numeric_wide::fits_int(&wide) {
+        return None;
+    }
+    let value = numeric_wide::to_int(&wide);
+    let size = int_operand::frame_size(kind, &value);
+    int_operand::encode_frame(kind, &value, scale, size, &mut out)
+}

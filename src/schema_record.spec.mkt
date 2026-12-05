@@ -1,0 +1,32 @@
+use payload::Span;
+use payload::Layout;
+
+/// Match one canonical registry Name. 1..4 denote Order, OrderByTime, TradeV1 and TradeV2.
+/// 5..6 identify QueryRequest and QueryResponse. The family name Trade has no payload schema.
+pub fn tag(data: &[u8], name: name_frame::Text) -> u8;
+
+#[derive(Copy)]
+pub struct Record {
+    pub tag: u8,
+    pub qty: u64,
+    pub price: u64,
+    pub tif: u64,
+    pub side: Span,
+    pub venue: Span,
+}
+
+/// Decode an exact-field JSON object. Extract strings into the caller's shared UTF-8 buffer.
+pub fn from_json(tag: u8, data: &[u8], root: Span, strings: &mut [u8]) -> Option<Record>;
+/// Decode a compact binary record. Returned string spans address the original frame.
+pub fn from_wire(tag: u8, data: &[u8], length: usize) -> Option<Record>;
+/// Measure the resulting canonical frame, including both compact JSON lengths where appropriate.
+pub fn size(json: bool, value: &Record, strings: &[u8]) -> usize;
+/// Emit the measured frame into the authenticated and reserved host result slot.
+pub fn write(
+    json: bool,
+    value: &Record,
+    strings: &[u8],
+    size: usize,
+    backing: &mut [u8],
+    start: usize,
+);

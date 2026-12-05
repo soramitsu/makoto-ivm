@@ -1,0 +1,298 @@
+const NAME: [u8; 16] = [183, 58, 107, 244, 210, 158, 91, 103, 188, 115, 96, 215, 220, 94, 165, 185];
+const PATH: [u8; 16] = [254, 110, 3, 239, 196, 73, 12, 31, 164, 109, 129, 0, 206, 239, 137, 157];
+
+fn forbidden(c: u32) -> bool {
+    c <= 32
+        || c == 35
+        || c == 36
+        || c == 64
+        || (c >= 127 && c <= 160)
+        || c == 0x61c
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x200e
+        || c == 0x200f
+        || (c >= 0x2028 && c <= 0x202f)
+        || c == 0x205f
+        || (c >= 0x2066 && c <= 0x2069)
+        || c == 0x3000
+}
+
+// Stable canonical ordering applies across adjacent original scalars.
+fn append(points: &mut [u32], length: usize, code: u32) -> usize {
+    // Store the combining class alongside its code point for stable in-place ordering.
+    let cc = nfc_tables::properties(code) & 255;
+    let mut at = length;
+    if cc != 0 {
+        while at != 0 && points[at - 1] >> 24 > cc
+            decreases at
+        {
+            points[at] = points[at - 1];
+            at -= 1;
+        }
+    }
+    points[at] = (cc << 24) | code;
+    length + 1
+}
+
+fn decompose(points: &mut [u32], length: usize, code: u32) -> usize {
+    if code >= 0xac00 && code < 0xd7a4 {
+        let s = code - 0xac00;
+        let l = append(&mut points, length, 0x1100 + s / 588);
+        let lv = append(&mut points, l, 0x1161 + (s / 28) % 21);
+        if s % 28 != 0 {
+            return append(&mut points, lv, 0x11a7 + s % 28);
+        }
+        return lv;
+    }
+    let info = nfc_tables::decomp(code as u64);
+    if info == 0 {
+        return append(&mut points, length, code);
+    }
+    let len = (info as usize & 3) + 1;
+    let offset = (info >> 2) as usize;
+    let mut total = length;
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        let cp = nfc_tables::scalar(offset + i);
+        total = append(&mut points, total, cp);
+        i += 1;
+    }
+    total
+}
+
+fn compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xac00 + (a - 0x1100) * 588 + (b - 0x1161) * 28;
+    }
+    if a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return a + (b - 0x11a7);
+    }
+    nfc_tables::pair(((a as u64) << 21) | b as u64)
+}
+
+fn scalar(data: &[u8], at: usize, next: &mut usize) -> u32 {
+    let lead = data[at];
+    let n = if lead < 128 {
+        1usize
+    } else if lead < 224 {
+        2usize
+    } else if lead < 240 {
+        3usize
+    } else {
+        4usize
+    };
+    let mut c = if n == 1 { lead as u32 } else { (lead & (127u8 >> (n as u32))) as u32 };
+    let mut k: usize = 1;
+    while k < n
+        decreases n - k
+    {
+        c = (c << 6) | ((data[at + k] & 63) as u32);
+        k += 1;
+    }
+    next = at + n;
+    c
+}
+
+fn normalized(data: &[u8], start: usize, end: usize, points: &mut [u32]) -> bool {
+    let mut length: usize = 0;
+    let mut count: usize = 0;
+    let mut at = start;
+    let mut prior_class = 0u32;
+    while at < end
+        decreases end - at
+    {
+        let mut next = at;
+        let c = scalar(&data, at, &mut next);
+        let properties = nfc_tables::properties(c);
+        let cc = properties & 255;
+        if forbidden(c) || properties & 256 != 0 || (cc != 0 && cc < prior_class) {
+            return false;
+        }
+        prior_class = cc;
+        length = decompose(&mut points, length, c);
+        count += 1;
+        at = next;
+    }
+    let mut used: usize = 0;
+    let mut starter: usize = 0;
+    let mut previous = 0u32;
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        let c = points[i] & 0x1fffff;
+        let cc = points[i] >> 24;
+        let merged = if used > 0 && (previous == 0 || previous < cc) {
+            compose(points[starter], c)
+        } else {
+            0u32
+        };
+        if merged != 0 {
+            points[starter] = merged;
+        } else {
+            if cc == 0 {
+                starter = used;
+            }
+            points[used] = c;
+            used += 1;
+            previous = cc;
+        }
+        i += 1;
+    }
+    if used != count {
+        return false;
+    }
+    at = start;
+    i = 0;
+    while i < used
+        decreases used - i
+    {
+        let mut next = at;
+        let original = scalar(&data, at, &mut next);
+        if original != points[i] {
+            return false;
+        }
+        at = next;
+        i += 1;
+    }
+    true
+}
+
+fn long_nfc(data: &[u8], start: usize, end: usize) -> bool {
+    // ASCII contributes one scalar per byte; every non-ASCII scalar occupies at least
+    // two bytes and has at most four fully decomposed components in the pinned tables.
+    let mut points = [0u32; 32768];
+    normalized(&data, start, end, &mut points)
+}
+
+pub fn valid_path(data: &[u8], start: usize, end: usize) -> bool {
+    if start >= end || end > data.len() || end - start > 16384 {
+        return false;
+    }
+    let mut i = start;
+    while i < end && data[i] < 128
+        decreases end - i
+    {
+        if forbidden(data[i] as u32) {
+            return false;
+        }
+        i += 1;
+    }
+    if i == end {
+        return true;
+    }
+    if !simdutf8::valid_utf8(&data, i, end) {
+        return false;
+    }
+    // Retain the last ASCII starter. A following mark can compose with it.
+    let from = if i == start { start } else { i - 1 };
+    if end - from > 255 {
+        return long_nfc(&data, from, end);
+    }
+    let mut small = [0u32; 510];
+    normalized(&data, from, end, &mut small)
+}
+
+pub fn valid(data: &[u8], start: usize, end: usize) -> bool {
+    start < end && end - start <= 255 && valid_path(&data, start, end)
+}
+
+pub fn decode(bytes: &[u8], start: usize, length: usize) -> Option<Text> {
+    if length < 42 || length > 297 || start > bytes.len() || length > bytes.len() - start {
+        return None;
+    }
+    let mut frame_bytes = [0u8; 297];
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        frame_bytes[i] = bytes[start + i];
+        i += 1;
+    }
+    let schema = NAME;
+    let frame_view = match frame::open_frame(&frame_bytes, length, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if frame_view.layout != Layout::Compact || frame_view.start != 40 {
+        return None;
+    }
+    let size = match payload::read_length(&frame_bytes, 40, length, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if size.value != (length - size.next) as u64 || !valid(&frame_bytes, size.next, length) {
+        return None;
+    }
+    Some(Text { start: start + size.next, end: start + length })
+}
+
+pub fn path(data: &[u8], name: Text, out: &mut [u8]) -> Option<usize> {
+    if name.end < name.start || name.end > data.len() {
+        return None;
+    }
+    let len = name.end - name.start;
+    if len == 0 || len > 255 {
+        return None;
+    }
+    let prefix = payload::write_length(&mut out, 40, Layout::Compact, len as u64);
+    let at = match prefix {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if len > out.len() - at {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        out[at + i] = data[name.start + i];
+        i += 1;
+    }
+    let schema = PATH;
+    frame::seal_frame(&mut out, &schema, Layout::Compact, 1, at + len)
+}
+
+pub fn canonical_path_frame(data: &[u8], first: usize, length: usize) -> bool {
+    if first > data.len() || length > data.len() - first || length < 42 || length > 16439 {
+        return false;
+    }
+    let end = first + length;
+    let mut head = [0u8; 40];
+    let mut i: usize = 0;
+    while i < 40
+        decreases 40 - i
+    {
+        head[i] = data[first + i];
+        i += 1;
+    }
+    let schema = PATH;
+    let parsed = match frame::inspect_header(&head, &schema) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if parsed.layout != Layout::Compact
+        || parsed.size != length - 40
+        || frame::extend_crc_range(0, &data, first + 40, end) != Some(parsed.checksum) {
+        return false;
+    }
+    let text = match payload::read_length(&data, first + 40, end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    text.value == (end - text.next) as u64 && valid_path(&data, text.next, end)
+}

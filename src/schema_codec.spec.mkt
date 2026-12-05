@@ -1,0 +1,26 @@
+use query_cursor::Parsed;
+use query_cursor::Cursor;
+use baseline_host::Effect;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_image::View;
+use baseline_memory::Layout;
+use value_syscall::Value;
+use pointer_abi::Kind;
+/// Convert Order, OrderByTime, TradeV1 and TradeV2 between canonical Json and typed Norito.
+/// Quote both input lengths and the full output allowance. Charge only the payload being
+/// converted on success. Unknown names trap. SCHEMA_ENCODE also converts QueryRequest::Continue.
+/// SCHEMA_DECODE returns NoritoInvalid at the reserved fee for both query schemas. Their
+/// tagged registry JSON emits kind before content and fails CoreHost's canonical Json read.
+/// Other registered query encoders stop resumably after the common checks.
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

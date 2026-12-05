@@ -1,0 +1,7 @@
+/// Low byte is the canonical combining class. Bit eight rejects a scalar that changes under NFC.
+pub fn properties(key: u32) -> u32;
+/// Packed offset and length-minus-one of the scalar's fully decomposed form, or zero.
+pub fn decomp(key: u64) -> u32;
+/// Compose a Unicode scalar pair packed as (starter << 21) | next, or return zero.
+pub fn pair(key: u64) -> u32;
+pub fn scalar(index: usize) -> u32;

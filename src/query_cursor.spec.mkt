@@ -1,0 +1,25 @@
+use payload::Span;
+use payload::Layout;
+use byteorder::Endian;
+
+/// Supported QueryRequest registry variant. Other registered variants require their own codecs.
+pub enum Parsed {
+    Other,
+    Invalid,
+    Continue,
+}
+
+#[derive(Copy)]
+pub struct Cursor {
+    pub query_bytes: usize,
+    pub next: u64,
+    pub has_budget: bool,
+    pub gas_budget: u64,
+}
+
+/// Parse the exact outer kind/content wrapper of a canonical QueryRequest Json document.
+/// ForwardCursor accepts extra content fields. Its opaque query ID is a UTF-8 string;
+/// the nonzero cursor and optional gas budget each use the complete unsigned u64 domain.
+pub fn parse(data: &[u8], root: Span, query: &mut [u8], out: &mut Cursor) -> Parsed;
+/// Write the Compact QueryRequest variant with tag 2 and a length-delimited ForwardCursor.
+pub fn encode(cursor: Cursor, query: &[u8], out: &mut [u8]) -> Option<usize>;

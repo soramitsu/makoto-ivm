@@ -1,0 +1,288 @@
+fn digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn within_digits(data: &[u8], start: usize, limit: usize, largest: &[u8]) -> bool {
+    let n = limit - start;
+    if n != largest.len() {
+        return n < largest.len();
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if data[start + i] != largest[i] {
+            return data[start + i] < largest[i];
+        }
+        i += 1;
+    }
+    true
+}
+
+fn times(value: &Wide, n: u64) -> Wide {
+    let multiplier = numeric_wide::word(n);
+    numeric_wide::product(&value, &multiplier)
+}
+
+fn shift(value: &Wide, n: usize) -> Wide {
+    let words = n / 64;
+    let bits = (n % 64) as u32;
+    let mut out = numeric_wide::word(0);
+    let mut i: usize = 0;
+    while i < value.used
+        decreases value.used - i
+    {
+        let j = i + words;
+        out.words[j] = out.words[j] | (value.words[i] <<% bits);
+        if bits != 0 {
+            let hi = value.words[i] >> (64 - bits);
+            if hi != 0 {
+                out.words[j + 1] = hi;
+            }
+        }
+        i += 1;
+    }
+    out.used = words + value.used;
+    if bits != 0 && out.used < 20 && out.words[out.used] != 0 {
+        out.used += 1;
+    }
+    out
+}
+
+fn power_five(k: usize) -> Wide {
+    let mut n = k;
+    let mut power = numeric_wide::word(5);
+    let mut out = numeric_wide::word(1);
+    while n > 0
+        decreases n
+    {
+        if n & 1 == 1 {
+            out = numeric_wide::product(&out, &power);
+        }
+        n = n >> 1;
+        if n > 0 {
+            power = numeric_wide::product(&power, &power);
+        }
+    }
+    out
+}
+
+// A decimal candidate C*A/B lies in this binary mantissa's rounding cell.
+// The gap below an exact normal power of two is half the ordinary gap.
+fn in_cell(c: u64, a: &Wide, b: &Wide, m: u64, e: i32) -> bool {
+    let x = times(&a, 4 * c);
+    let even = m & 1 == 0;
+    let delta = if m == (1u64 << 52) && e > -1074 { 1u64 } else { 2u64 };
+    let low = times(&b, 4 * m - delta);
+    let high = times(&b, 4 * m + 2);
+    let l = numeric_wide::order(&x, &low);
+    let h = numeric_wide::order(&x, &high);
+    (l > 0 || (even && l == 0)) && (h < 0 || (even && h == 0))
+}
+
+fn shortest(c: u64, k: i32) -> bool {
+    let mut a = numeric_wide::word(1);
+    let mut b = a;
+    if k > 0 {
+        a = power_five(k as usize);
+    } else if k < 0 {
+        b = power_five((-k) as usize);
+    }
+    let scaled = times(&a, c);
+    let delta = numeric_wide::bits(&scaled) as i32 - numeric_wide::bits(&b) as i32;
+    let below = if delta >= 0 {
+        let denominator = shift(&b, delta as usize);
+        numeric_wide::order(&scaled, &denominator) < 0
+    } else {
+        let numerator = shift(&scaled, (-delta) as usize);
+        numeric_wide::order(&numerator, &b) < 0
+    };
+    let log2 = delta + k - (if below { 1i32 } else { 0i32 });
+    if log2 > 1023 || log2 < -1075 {
+        return false;
+    }
+    let mut e = if log2 <= -1022 { -1074i32 } else { log2 - 52 };
+    if k > e {
+        a = shift(&a, (k - e) as usize);
+    } else if k < e {
+        b = shift(&b, (e - k) as usize);
+    }
+    let source = times(&a, c);
+    let mut remainder = numeric_wide::word(0);
+    let q = numeric_wide::divide(&source, &b, &mut remainder);
+    let r2 = times(&remainder, 2);
+    let order = numeric_wide::order(&r2, &b);
+    let mut m = q.words[0];
+    if order > 0 || (order == 0 && m & 1 == 1) {
+        m += 1;
+    }
+    if m == 0 {
+        return false;
+    }
+    if m == (1u64 << 53) {
+        if e == 971 {
+            return false;
+        }
+        m = m >> 1;
+        e += 1;
+        b = times(&b, 2);
+    }
+    // A coarser decimal lattice point in the same cell disproves shortestness.
+    let low = c / 10 * 10;
+    if in_cell(low, &a, &b, m, e) || in_cell(low + 10, &a, &b, m, e) {
+        return false;
+    }
+    // Among equally short spellings choose the nearest one, breaking a tie
+    // toward the even coefficient. Adjacent candidates suffice by convexity.
+    let twice_binary = times(&b, 2 * m);
+    let left_mid = times(&a, 2 * c - 1);
+    let right_mid = times(&a, 2 * c + 1);
+    let l = numeric_wide::order(&twice_binary, &left_mid);
+    let h = numeric_wide::order(&twice_binary, &right_mid);
+    if (l < 0 || (l == 0 && c & 1 == 1)) && in_cell(c - 1, &a, &b, m, e) {
+        return false;
+    }
+    if (h > 0 || (h == 0 && c & 1 == 1)) && in_cell(c + 1, &a, &b, m, e) {
+        return false;
+    }
+    true
+}
+
+pub fn end(data: &[u8], start: usize, limit: usize) -> usize {
+    if start >= limit || limit > data.len() {
+        return start;
+    }
+    let negative = data[start] == 45;
+    let integer = start + if negative { 1usize } else { 0usize };
+    let mut i = integer;
+    while i < limit && digit(data[i])
+        decreases limit - i
+    {
+        i += 1;
+    }
+    if i == integer || (i - integer > 1 && data[integer] == 48) {
+        return start;
+    }
+    let point = i;
+    let mut fraction = i;
+    if i < limit && data[i] == 46 {
+        i += 1;
+        fraction = i;
+        while i < limit && digit(data[i])
+            decreases limit - i
+        {
+            i += 1;
+        }
+        if i == fraction {
+            return start;
+        }
+    }
+    let mantissa_end = i;
+    let exponent = i < limit && data[i] == 101;
+    let mut exp: i32 = 0;
+    if exponent {
+        i += 1;
+        if i >= limit || (data[i] != 45 && data[i] != 43) {
+            return start;
+        }
+        let minus = data[i] == 45;
+        i += 1;
+        let first = i;
+        while i < limit && digit(data[i])
+            decreases limit - i
+        {
+            if i - first == 3 {
+                return start;
+            }
+            exp = exp * 10 + (data[i] - 48) as i32;
+            i += 1;
+        }
+        if i == first || data[first] == 48 {
+            return start;
+        }
+        if minus {
+            exp = -exp;
+        }
+    }
+    if point == mantissa_end && !exponent {
+        if negative && point == integer + 1 && data[integer] == 48 {
+            return start;
+        }
+        let allowed = if negative {
+            let max = b"9223372036854775808";
+            within_digits(&data, integer, point, &max)
+        } else {
+            let max = b"340282366920938463463374607431768211455";
+            within_digits(&data, integer, point, &max)
+        };
+        return if allowed { i } else { start };
+    }
+    if i - start > 26 {
+        return start;
+    }
+    let mut leading = integer;
+    while leading < mantissa_end && (data[leading] == 48 || data[leading] == 46)
+        decreases mantissa_end - leading
+    {
+        leading += 1;
+    }
+    if leading == mantissa_end {
+        return if !exponent
+            && point == integer + 1
+            && fraction == point + 1
+            && mantissa_end == fraction + 1 {
+            i
+        } else {
+            start
+        };
+    }
+    let mut trailing = mantissa_end;
+    while trailing > leading && (data[trailing - 1] == 48 || data[trailing - 1] == 46)
+        decreases trailing - leading
+    {
+        trailing -= 1;
+    }
+    let mut c: u64 = 0;
+    let mut pos = leading;
+    let mut digits: i32 = 0;
+    while pos < trailing
+        decreases trailing - pos
+    {
+        if data[pos] != 46 {
+            if digits == 17 {
+                return start;
+            }
+            c = 10 * c + (data[pos] - 48) as u64;
+            digits += 1;
+        }
+        pos += 1;
+    }
+    let first_power = exp
+        + point as i32
+        - leading as i32
+        - if leading >= fraction && fraction != point { 0i32 } else { 1i32 };
+    let k = first_power - digits + 1;
+    if first_power < -324 || first_power > 308 || k < -324 {
+        return start;
+    }
+    if exponent {
+        if (first_power >= -5 && first_power < 16)
+            || point - integer != 1
+            || leading != integer
+            || trailing != mantissa_end {
+            return start;
+        }
+    } else {
+        if first_power < -5 || first_power >= 16 {
+            return start;
+        }
+        if k >= 0 {
+            if mantissa_end != fraction + 1 || data[fraction] != 48 {
+                return start;
+            }
+        } else if trailing != mantissa_end {
+            return start;
+        }
+    }
+    if shortest(c, k) { i } else { start }
+}

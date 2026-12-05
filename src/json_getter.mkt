@@ -1,0 +1,418 @@
+use payload::Layout;
+
+pub fn handles(number: u32) -> bool {
+    number == 0x7c
+        || number == 0x80
+        || number == 0x79
+        || number == 0x7a
+        || number == 0x7d
+        || (number >= 0x10160 && number <= 0x10162)
+        || number == 0x10166
+        || number == 0x10167
+}
+
+fn copy_text(kind: u16, source: &[u8], span: Span, out: &mut [u8]) -> Option<usize> {
+    if kind >= 16 && kind <= 18 {
+        return exact_decimal_text::frame(kind, &source, span.start, span.end, &mut out);
+    }
+    let decoded = canonical_json::unescape(&source, span.start, span.end, &mut out, 0);
+    let n = match decoded {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if kind == 5 {
+        return nft_getter::frame(&mut out, n);
+    }
+    if kind == 2 {
+        return asset_getter::frame(&mut out, n);
+    }
+    if kind == 3 {
+        if !name_frame::valid(&out, 0, n) {
+            return None;
+        }
+        let id = [183u8, 58, 107, 244, 210, 158, 91, 103, 188, 115, 96, 215, 220, 94, 165, 185];
+        let header = if n < 128 { 41usize } else { 42usize };
+        let mut i = n;
+        while i > 0
+            decreases i
+        {
+            i -= 1;
+            out[header + i] = out[i];
+        }
+        let wrote = payload::write_length(&mut out, 40, Layout::Compact, n as u64);
+        assert wrote == Some(header);
+        return frame::seal_frame(&mut out, &id, Layout::Compact, 1, header + n);
+    }
+    // Discriminant zero selects a canonical lowercase "0x" string.
+    if kind == 0 {
+        if n < 2 || out[0] != 48 || out[1] != 120 || n % 2 != 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < (n - 2) / 2
+            decreases (n - 2) / 2 - i
+        {
+            let a = nibble(out[2 + i * 2]);
+            let b = nibble(out[3 + i * 2]);
+            if a > 15 || b > 15 {
+                return None;
+            }
+            out[i] = (a << 4) | b;
+            i += 1;
+        }
+        return Some((n - 2) / 2);
+    }
+    Some(n)
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 255u8 }
+}
+
+fn put_word(data: &mut [u8], first: usize, word: u64) {
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        data[first + i as usize] = (word >> (8 * i)) as% u8;
+        i += 1;
+    }
+}
+
+fn groups(n: usize) -> usize {
+    if n < 128 { 1usize } else if n < 16384 { 2usize } else { 3usize }
+}
+
+fn write_json(
+    literal: bool,
+    field: Span,
+    place: usize,
+    frame_size: usize,
+    image: &[u8],
+    backing: &mut [u8],
+) {
+    let text = field.end - field.start;
+    let header = place + 7;
+    let body = header + 40;
+    let dest = header + frame_size - text;
+    typed_data::move_bytes(literal, field.start, dest, text, &image, &mut backing);
+    let child_len = text + groups(text);
+    let outer = payload::write_length(&mut backing, body, Layout::Compact, child_len as u64);
+    let inner = payload::write_length(
+        &mut backing,
+        body + groups(child_len),
+        Layout::Compact,
+        text as u64,
+    );
+    let inner_pos = body + groups(child_len);
+    assert outer == Some(inner_pos) && inner == Some(dest);
+    let crc = match frame::extend_crc_range(0, &backing, body, header + frame_size) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let prefix = [
+        78u8,
+        82,
+        84,
+        48,
+        0,
+        0,
+        0xdb,
+        0x40,
+        0x4a,
+        0x72,
+        0x8c,
+        0xd8,
+        0xc9,
+        0x3f,
+        0x7e,
+        0x44,
+        0xa8,
+        0x88,
+        0x13,
+        0x3f,
+        0x67,
+        0x19,
+        0,
+    ];
+    let mut i: usize = 0;
+    while i < 23
+        decreases 23 - i
+    {
+        backing[header + i] = prefix[i];
+        i += 1;
+    }
+    put_word(&mut backing, header + 23, (frame_size - 40) as u64);
+    put_word(&mut backing, header + 31, crc);
+    backing[header + 39] = 2;
+}
+
+// Preflight the locally mapped handle words without changing either allocator.
+// A protocol heap-capacity failure occurs later, after any typed TLV allocation.
+fn handle_mapped(
+    host: &State,
+    space: &baseline_memory::Layout,
+    backing: &[u8],
+    envelope: usize,
+    present: bool,
+) -> bool {
+    let aligned = (baseline_host::input_used(&host) + 7) & !7usize;
+    let bump = if envelope > 65536 - aligned { (envelope + 7) & !7usize } else { 0usize };
+    let start = baseline_host::heap_used(&host) + bump;
+    if start > space.heap_bytes || space.heap_bytes - start < 16 {
+        return true;
+    }
+    let addr = 0x100000 + start as u64;
+    let tag = baseline_memory::offset(&space, addr, 8);
+    let value = if present { baseline_memory::offset(&space, addr + 8, 8) } else { tag };
+    match tag {
+        Some(v) => {
+            if v > backing.len() || backing.len() - v < 8 {
+                return false;
+            }
+        },
+        None => {
+            return false;
+        }
+    }
+    match value {
+        Some(v) => v <= backing.len() && backing.len() - v >= 8,
+        None => false,
+    }
+}
+
+fn finish_option(
+    present: bool,
+    word: u64,
+    quote: u64,
+    actual: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let reserved = baseline_host::reserve_heap_bytes(&mut host, &space, 16);
+    let address = match reserved {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(quote, false, 0);
+        }
+    };
+    let first = match baseline_memory::offset(&space, address, 8) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    put_word(&mut backing, first, if present { 1u64 } else { 0u64 });
+    if present {
+        let next = match baseline_memory::offset(&space, address + 8, 8) {
+            Some(v) => v,
+            None => {
+                assert false;
+                return baseline_host::effect(0, false, 0);
+            }
+        };
+        put_word(&mut backing, next, word);
+    }
+    baseline_host::effect(actual, true, address)
+}
+
+fn member(
+    j: Value,
+    k: Value,
+    root: Span,
+    key: name_frame::Text,
+    image: &[u8],
+    backing: &[u8],
+) -> Option<Span> {
+    if j.literal {
+        if k.literal {
+            canonical_json::member(&image, root.start, root.end, &image, key.start, key.end)
+        } else {
+            canonical_json::member(&image, root.start, root.end, &backing, key.start, key.end)
+        }
+    } else {
+        if k.literal {
+            canonical_json::member(&backing, root.start, root.end, &image, key.start, key.end)
+        } else {
+            canonical_json::member(&backing, root.start, root.end, &backing, key.start, key.end)
+        }
+    }
+}
+
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    let j = baseline_host::quoted_value(first, &mut host, &space, &backing, &image, &view);
+    let mut json = match j {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let jumbo = number == 0x79;
+    let input_bound = if jumbo { 1048537usize } else { 32768usize };
+    if json.type_id != 4 || json.length > input_bound {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let k = baseline_host::quoted_value(second, &mut host, &space, &backing, &image, &view);
+    let mut key = match k {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    if key.type_id != 3 || key.length > 32768 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let base = 32 + json.length as u64 + key.length as u64;
+    let quote = base + if jumbo { 1048537u64 } else { 65536u64 };
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut auth = baseline_host::authenticate_value(&mut json, first, &space, &backing);
+    if auth == Failure::Clear {
+        auth = baseline_host::authenticate_value(&mut key, second, &space, &backing);
+    }
+    if auth != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let jc = if json.literal {
+        canonical_json::frame_text(&image, json.first + 7, json.length)
+    } else {
+        canonical_json::frame_text(&backing, json.first + 7, json.length)
+    };
+    let root = match jc {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let kd = if key.literal {
+        name_frame::decode(&image, key.first + 7, key.length)
+    } else {
+        name_frame::decode(&backing, key.first + 7, key.length)
+    };
+    let key_name = match kd {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let begin = if json.literal { image[root.start] } else { backing[root.start] };
+    if begin != 123 {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let field = match member(json, key, root, key_name, &image, &backing) {
+        Some(v) => v,
+        None => {
+            if !handle_mapped(&host, &space, &backing, 0, false) {
+                return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            return finish_option(false, 0, quote, base, &mut host, &space, &mut backing);
+        }
+    };
+    if number == 0x10167 {
+        let c = if json.literal { image[field.start] } else { backing[field.start] };
+        if c != 116 && c != 102 {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+        if !handle_mapped(&host, &space, &backing, 0, true) {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        return finish_option(
+            true,
+            if c == 116 { 1u64 } else { 0u64 },
+            quote,
+            base + 8,
+            &mut host,
+            &space,
+            &mut backing,
+        );
+    }
+    let id = match number {
+        0x79 => 4u16,
+        0x7a => 3u16,
+        0x7d => 0u16,
+        0x80 => 2u16,
+        0x7c => 5u16,
+        0x10160 => 17u16,
+        0x10161 => 18u16,
+        0x10162 => 16u16,
+        _ => 6u16,
+    };
+    let ty = match pointer_abi::from_id(if id == 0 { 6u16 } else { id }) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let mut converted = [0u8; 32768];
+    let size = if jumbo {
+        let n = field.end - field.start;
+        let field_len = groups(n) + n;
+        40 + groups(field_len) + field_len
+    } else {
+        let decoded = if json.literal {
+            copy_text(id, &image, field, &mut converted)
+        } else {
+            copy_text(id, &backing, field, &mut converted)
+        };
+        match decoded {
+            Some(v) => v,
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+            }
+        }
+    };
+    let total = size + 39;
+    let inspect = baseline_host::slot(total, &mut host, &space, &backing);
+    let place = match inspect {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(
+                if host.fault == Failure::Workspace { 0u64 } else { quote },
+                false,
+                0,
+            );
+        }
+    };
+    if !handle_mapped(&host, &space, &backing, total, true) {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if jumbo {
+        write_json(json.literal, field, place.dest, size, &image, &mut backing);
+    } else {
+        let mut i: usize = 0;
+        while i < size
+            decreases size - i
+        {
+            backing[place.dest + 7 + i] = converted[i];
+            i += 1;
+        }
+    }
+    let valid = value_syscall::finish_envelope(ty, &mut backing, place.dest, size);
+    assert valid;
+    let stored = baseline_host::commit_slot(place, 0, &mut host);
+    finish_option(true, stored.value, quote, base + size as u64, &mut host, &space, &mut backing)
+}

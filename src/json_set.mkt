@@ -1,0 +1,140 @@
+fn checked_quote(
+    address: u64,
+    kind: Kind,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value> {
+    let v = baseline_host::quoted_value(address, &mut host, &space, &backing, &image, &view);
+    match v {
+        Some(raw) => {
+            if raw.type_id != pointer_abi::type_id(kind) || raw.length > 32768 {
+                host.fault = Failure::NoritoInvalid;
+                return None;
+            }
+            Some(raw)
+        }
+        None => None,
+    }
+}
+
+pub fn call(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if number != 0x82 {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let first = checked_quote(args[0], Kind::Json, &mut host, &space, &backing, &image, &view);
+    let mut root = match first {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let second = checked_quote(args[1], Kind::Name, &mut host, &space, &backing, &image, &view);
+    let mut key = match second {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let input = (root.length + key.length + 8) as u64;
+    let quote = 65552 + input;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let r = baseline_host::authenticate_value(&mut root, args[0], &space, &backing);
+    if r != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            r,
+            if r == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let k = baseline_host::authenticate_value(&mut key, args[1], &space, &backing);
+    if k != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            k,
+            if k == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let parsed = if root.literal {
+        canonical_json::frame_text(&image, root.first + 7, root.length)
+    } else {
+        canonical_json::frame_text(&backing, root.first + 7, root.length)
+    };
+    let json = match parsed {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let initial = if root.literal { image[json.start] } else { backing[json.start] };
+    if initial != 123 {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let decoded = if key.literal {
+        name_frame::decode(&image, key.first + 7, key.length)
+    } else {
+        name_frame::decode(&backing, key.first + 7, key.length)
+    };
+    let name = match decoded {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let mut key_data = [0u8; 255];
+    let size = name.end - name.start;
+    let mut i: usize = 0;
+    while i < size
+        decreases size - i
+    {
+        key_data[i] = if key.literal { image[name.start + i] } else { backing[name.start + i] };
+        i += 1;
+    }
+    let mut frame_bytes = [0u8; 33400];
+    let made = if root.literal {
+        canonical_json::set_i64_frame(&image, json, &key_data, size, args[2], &mut frame_bytes)
+    } else {
+        canonical_json::set_i64_frame(&backing, json, &key_data, size, args[2], &mut frame_bytes)
+    };
+    let n = match made {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let room = baseline_host::slot(n + 39, &mut host, &space, &backing);
+    let dest = match room {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(
+                if host.fault == Failure::Workspace { 0u64 } else { quote },
+                false,
+                0,
+            );
+        }
+    };
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        backing[dest.dest + 7 + i] = frame_bytes[i];
+        i += 1;
+    }
+    let finished = value_syscall::finish_envelope(Kind::Json, &mut backing, dest.dest, n);
+    assert finished;
+    baseline_host::commit_slot(dest, 16 + input + n as u64, &mut host)
+}

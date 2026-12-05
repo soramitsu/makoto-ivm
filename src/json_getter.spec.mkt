@@ -1,0 +1,24 @@
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_host::Effect;
+use baseline_image::View;
+use value_syscall::Value;
+use payload::Span;
+use pointer_abi::Kind;
+
+/// Typed JSON getters over a canonical JSON object and an NFC Name. A missing
+/// key allocates Option::none, while a present field of the wrong type traps.
+/// A pointer result is published before the 16-byte Option handle is allocated.
+/// Allocation failure at the second step retains that first publication.
+pub fn handles(number: u32) -> bool;
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

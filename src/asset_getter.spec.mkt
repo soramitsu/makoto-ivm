@@ -1,0 +1,7 @@
+use payload::Span;
+use payload::Layout;
+
+/// Extract a UUIDv4 from its complete canonical Base58 address (version, variant, and checksum).
+/// Replace the decoded literal in the caller's workspace with the compact AssetDefinitionId
+/// frame whose body has sixteen single-byte fixed-array elements.
+pub fn frame(out: &mut [u8], n: usize) -> Option<usize>;

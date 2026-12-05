@@ -1,0 +1,181 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut out = 0u64;
+    let mut i = 0u32;
+    while i < 64
+        decreases 64 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        out = out | ((byte as u64) << i);
+        i += 8;
+    }
+    Some(out)
+}
+fn field(x: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(x);
+}
+fn main() -> u8
+    uses io
+{
+    let mut seen = 0u64;
+    while seen < 1000000
+        decreases 1000000 - seen
+    {
+        seen += 1;
+        let op = match read_word() {
+            Some(x) => x,
+            None => {
+                return 0;
+            }
+        };
+        let mut row = [0u64; 5];
+        let mut i: usize = 0;
+        while i < 5
+            decreases 5 - i
+        {
+            row[i] = match read_word() {
+                Some(x) => x,
+                None => {
+                    return 2;
+                }
+            };
+            i += 1;
+        }
+        let mut backing = [0u8; 65535];
+        i = 0;
+        while i < 384
+            decreases 384 - i
+        {
+            backing[i] = match read_byte() {
+                Some(x) => x,
+                None => {
+                    return 2;
+                }
+            };
+            i += 1;
+        }
+        let heap = row[4] as usize;
+        let mut layout = baseline_memory::windowed_layout(100, heap, false);
+        let mapped_input = (65535 - heap - 16) & !15usize;
+        let input_ok = baseline_memory::add_window(&mut layout, 0x200000, mapped_input);
+        let tail_ok = baseline_memory::add_window(&mut layout, 0x20fff0, 16);
+        if heap > 0 {
+            let heap_ok = baseline_memory::add_window(&mut layout, 0x100000, heap);
+            if !heap_ok {
+                return 3;
+            }
+        }
+        let mut host = baseline_host::start(heap);
+        let reserved = baseline_host::reserve_input(&mut host, row[3] as usize);
+        if !reserved || !input_ok || !tail_ok {
+            return 3;
+        }
+        let mut vm = baseline_run::start_with_memory(row[0], &layout);
+        vm.registers[10] = row[1];
+        vm.registers[11] = row[2];
+        vm.registers[1] = 17;
+        let fixtures = [0xf011u64, 0, 1, u64::MAX, 1u64 << 63, (1u64 << 63) - 1];
+        let register_12 = fixtures[(op >> 32) as usize];
+        vm.registers[12] = register_12;
+        vm.registers[13] = 0xbaa5;
+        vm.registers[14] = 0x1234;
+        vm.registers[15] = u64::MAX;
+        vm.registers[201] = 0xdef0;
+        let before = vm.registers;
+        let number = (op as% u32) & 0xffffff;
+        if instruction_fetch::syscall_number(0x60000000 | number) != (number & 255)
+            || instruction_fetch::syscall_number(0x62000000 | number) != number {
+            return 6;
+        }
+        let code = [
+            op as% u8,
+            (op >> 8) as% u8,
+            (op >> 16) as% u8,
+            (op >> 24) as% u8,
+            0,
+            0,
+            0,
+            0x49,
+        ];
+        let mut output = [0u8; 0];
+        let stop = baseline_run::run_with_host(
+            &code,
+            8,
+            &mut vm,
+            &mut layout,
+            &mut backing,
+            &mut host,
+            &mut output,
+            0,
+            8,
+        );
+        i = 0;
+        while i < 256
+            decreases 256 - i
+        {
+            if i != 10 && i != 11 && vm.registers[i] != before[i] {
+                return 4;
+            }
+            i += 1;
+        }
+        let status = if stop == Stop::Halted {
+            0u64
+        } else if stop == Stop::OutOfGas {
+            1u64
+        } else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory {
+            2u64
+        } else if stop == Stop::HostFault && host.fault == Failure::NoritoInvalid {
+            3u64
+        } else if stop == Stop::HostFault && host.fault == Failure::DecodeError {
+            4u64
+        } else if stop == Stop::HostFault && host.fault == Failure::PointerAbiFault {
+            10 + host.pointer_fault as u64
+        } else {
+            return 5;
+        };
+        print_uint(status);
+        field(vm.pc);
+        field(vm.gas);
+        field(vm.cycles);
+        field(vm.registers[10]);
+        field(vm.registers[11]);
+        let input_cursor = (baseline_host::input_used(&host) + 7) & !7usize;
+        field(input_cursor as u64);
+        field(baseline_host::heap_used(&host) as u64);
+        if layout.output_used != 0 || baseline_host::output_used(&host) != 0 {
+            return 7;
+        }
+        // The fixture and every permitted result start below 1024 or in HEAP.
+        // Both mapped INPUT windows must retain zero through their suffixes.
+        i = 1024;
+        while i < mapped_input + 16
+            decreases mapped_input + 16 - i
+        {
+            if backing[i] != 0 {
+                return 8;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < 1024 + heap
+            decreases 1024 + heap - i
+        {
+            let at = if i < 1024 { i } else { mapped_input + 16 + i - 1024 };
+            field(backing[at] as u64);
+            i += 1;
+        }
+        println();
+    }
+    0
+}

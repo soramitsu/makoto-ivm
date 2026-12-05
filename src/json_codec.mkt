@@ -1,0 +1,92 @@
+pub fn handles(number: u32) -> bool {
+    number == 0x57 || number == 0x58
+}
+
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if !handles(number) {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    if number == 0x58 && first == 0 {
+        if budget < 65552 {
+            return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        return baseline_host::effect(16, true, 0);
+    }
+    let quoted = baseline_host::quoted_value(first, &mut host, &space, &backing, &image, &view);
+    let mut v = match quoted {
+        Some(a) => a,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let source_kind = if number == 0x57 { Kind::Json } else { Kind::NoritoBytes };
+    if v.type_id != pointer_abi::type_id(source_kind) || v.length > 32768 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 65552 + v.length as u64;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let fault = baseline_host::authenticate_value(&mut v, first, &space, &backing);
+    if fault != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            fault,
+            if fault == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let valid = if v.literal {
+        canonical_json::frame_valid(&image, v.first + 7, v.length)
+    } else {
+        canonical_json::frame_valid(&backing, v.first + 7, v.length)
+    };
+    if !valid {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let length = v.length + 39;
+    let available = baseline_host::slot(length, &mut host, &space, &backing);
+    let slot = match available {
+        Some(s) => s,
+        None => {
+            return baseline_host::effect(
+                if host.fault == Failure::Workspace { 0u64 } else { quote },
+                false,
+                0,
+            );
+        }
+    };
+    if v.literal || slot.dest < v.first {
+        let mut i: usize = 0;
+        while i < length
+            decreases length - i
+        {
+            let b = if v.literal { image[v.first + i] } else { backing[v.first + i] };
+            backing[slot.dest + i] = b;
+            i += 1;
+        }
+    } else if slot.dest != v.first {
+        let mut i = length;
+        while i > 0
+            decreases i
+        {
+            i -= 1;
+            backing[slot.dest + i] = backing[v.first + i];
+        }
+    }
+    let dest_kind = if number == 0x57 { Kind::NoritoBytes } else { Kind::Json };
+    let id = pointer_abi::type_id(dest_kind);
+    backing[slot.dest] = (id >> 8) as u8;
+    backing[slot.dest + 1] = id as% u8;
+    baseline_host::commit_slot(slot, 16 + 2 * (v.length as u64), &mut host)
+}

@@ -1,0 +1,20 @@
+use baseline_host::Effect;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_image::View;
+use baseline_memory::Layout;
+use pointer_abi::Kind;
+use value_syscall::Value;
+/// Replace or insert an object member named by the canonical Name pointer in r11.
+/// r12 supplies the signed i64 value. Quote the full output bound before authenticating,
+/// then charge for the actual emitted canonical frame. Existing input can alias output.
+pub fn call(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

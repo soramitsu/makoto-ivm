@@ -1,0 +1,5 @@
+/// Encode the canonical quoted decimal text in [start,end) as the exact numeric
+/// V1 frame requested by a typed JSON getter (Int=17, Decimal=18, Quantity=16).
+/// Leading zeroes, a sign on zero, fractional trailing zeroes, excessive scales,
+/// unrepresentable mantissas and alternate JSON number spellings are rejected.
+pub fn frame(kind: u16, data: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>;

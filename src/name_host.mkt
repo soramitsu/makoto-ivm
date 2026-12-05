@@ -1,0 +1,116 @@
+pub fn handles(number: u32) -> bool {
+    number == 0x5c || number == 0x010037
+}
+
+fn emit(
+    number: u32,
+    data: &[u8],
+    start: usize,
+    length: usize,
+    quote: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let name = match name_frame::decode(&data, start, length) {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let mut frame_bytes = [0u8; 297];
+    let is_path = number == 0x010037;
+    if is_path {
+        let written = name_frame::path(&data, name, &mut frame_bytes);
+        if written != Some(length) {
+            return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < length
+            decreases length - i
+        {
+            frame_bytes[i] = data[start + i];
+            i += 1;
+        }
+    }
+    let mut bytes = [0u8; 336];
+    let kind = if is_path { Kind::NoritoBytes } else { Kind::Name };
+    let encoded = pointer_abi::encode(kind, &frame_bytes, length, &mut bytes);
+    if encoded != Some(length + 39) {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let actual = 16 + 2 * length as u64;
+    let change = baseline_host::publish_bytes(
+        &bytes,
+        0,
+        length + 39,
+        actual,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault == Failure::OutOfMemory {
+        return baseline_host::effect(quote, false, 0);
+    }
+    change
+}
+
+pub fn call(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    let is_path = number == 0x010037;
+    let bound = if is_path { 310usize } else { 65536usize };
+    if !is_path && pointer == 0 {
+        if budget < 16 + bound as u64 {
+            return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        return baseline_host::effect(16, true, 0);
+    }
+    let raw = baseline_host::quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut value = match raw {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let kind = if is_path { Kind::Name } else { Kind::NoritoBytes };
+    if value.type_id != pointer_abi::type_id(kind)
+        || value.length > (if is_path { bound } else { 32768usize }) {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 16 + value.length as u64 + bound as u64;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let auth = baseline_host::authenticate_value(&mut value, pointer, &space, &backing);
+    if auth != Failure::Clear {
+        let fee = if auth == Failure::Workspace { 0u64 } else { quote };
+        return baseline_host::pointer_failure(&mut host, auth, fee);
+    }
+    // A scratch snapshot keeps INPUT/heap aliases legal, including output overlapping the argument.
+    if value.length > 297 {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let start = value.first + 7;
+    if value.literal {
+        return emit(number, &image, start, value.length, quote, &mut host, &space, &mut backing);
+    }
+    let mut frame_bytes = [0u8; 297];
+    let mut i: usize = 0;
+    while i < value.length
+        decreases value.length - i
+    {
+        frame_bytes[i] = backing[start + i];
+        i += 1;
+    }
+    emit(number, &frame_bytes, 0, value.length, quote, &mut host, &space, &mut backing)
+}

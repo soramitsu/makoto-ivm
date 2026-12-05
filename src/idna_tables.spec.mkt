@@ -1,0 +1,2 @@
+/// Packed IDNA validity, mark, joining, and bidirectional character properties.
+pub fn properties(code: u32) -> u16;

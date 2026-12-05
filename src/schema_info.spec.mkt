@@ -1,0 +1,19 @@
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_host::Effect;
+use baseline_image::View;
+use name_frame::Text;
+use pointer_abi::Kind;
+
+/// Resolve the canonical schema family from an exact or family Name. The stock
+/// registry has Order, Trade, QueryRequest and QueryResponse. SCHEMA_INFO
+/// reserves 32 + input + 65536 and returns canonical Json in a new pointer.
+pub fn call(
+    first: u64,
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

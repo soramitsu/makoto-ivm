@@ -1,0 +1,197 @@
+fn quoted(
+    ptr: u64,
+    id: u16,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value> {
+    let raw = baseline_host::quoted_value(ptr, &mut host, &space, &backing, &image, &view);
+    match raw {
+        Some(v) => {
+            if v.type_id == id && v.length <= 32768 {
+                Some(v)
+            } else {
+                host.fault = Failure::NoritoInvalid;
+                None
+            }
+        },
+        None => None,
+    }
+}
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    let json = number == 0x5a;
+    let left = quoted(first, 3, &mut host, &space, &backing, &image, &view);
+    let mut key = match left {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let right = quoted(
+        second,
+        if json { 9u16 } else { 4u16 },
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    let mut val = match right {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    let quote = 65568 + (key.length + val.length) as u64;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut auth = baseline_host::authenticate_value(&mut key, first, &space, &backing);
+    if auth == Failure::Clear {
+        auth = baseline_host::authenticate_value(&mut val, second, &space, &backing);
+    }
+    if auth != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let decoded = if key.literal {
+        name_frame::decode(&image, key.first + 7, key.length)
+    } else {
+        name_frame::decode(&backing, key.first + 7, key.length)
+    };
+    let text = match decoded {
+        Some(v) => v,
+        None => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let id = if key.literal {
+        schema_record::tag(&image, text)
+    } else {
+        schema_record::tag(&backing, text)
+    };
+    if json && (id == 5 || id == 6) {
+        // Valid query enums serialize "kind" before "content". CoreHost requires
+        // sorted canonical Json and traps here for every registered query variant.
+        // Invalid wire records yield the same reserved-fee refusal in the registry.
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    let mut data = [0u8; 32768];
+    let mut i: usize = 0;
+    while i < val.length
+        decreases val.length - i
+    {
+        data[i] = if val.literal { image[val.first + 7 + i] } else { backing[val.first + 7 + i] };
+        i += 1;
+    }
+    let mut unpacked = [0u8; 32768];
+    let mut parsed: Option<schema_record::Record> = None;
+    let mut encoded_query: usize = 0;
+    if !json {
+        let input = match canonical_json::frame_text(&data, 0, val.length) {
+            Some(v) => v,
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+            }
+        };
+        if id > 0 && id <= 4 {
+            parsed = schema_record::from_json(id, &data, input, &mut unpacked);
+        } else if id == 5 {
+            let mut cursor = Cursor { query_bytes: 0, next: 0, has_budget: false, gas_budget: 0 };
+            let conversion = query_cursor::parse(&data, input, &mut unpacked, &mut cursor);
+            match conversion {
+                Parsed::Continue => {},
+                Parsed::Other => {
+                    return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+                },
+                Parsed::Invalid => {
+                    return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+                }
+            }
+            let encoded = query_cursor::encode(cursor, &unpacked, &mut data);
+            encoded_query = match encoded {
+                Some(v) => v,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+                }
+            };
+        }
+    } else if id > 0 && id <= 4 {
+        parsed = schema_record::from_wire(id, &data, val.length);
+    }
+    if id == 6 {
+        return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+    }
+    let n = match parsed {
+        Some(record) => {
+            if json {
+                schema_record::size(true, &record, &data)
+            } else {
+                schema_record::size(false, &record, &unpacked)
+            }
+        },
+        None => {
+            if encoded_query == 0 {
+                return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+            }
+            encoded_query
+        }
+    };
+    if n > 65536 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    let actual = 32 + val.length as u64 + n as u64;
+    let alloc = baseline_host::slot(n + 39, &mut host, &space, &backing);
+    let slot = match alloc {
+        Some(x) => x,
+        None => {
+            return baseline_host::effect(
+                if host.fault == Failure::Workspace { 0u64 } else { quote },
+                false,
+                0,
+            );
+        }
+    };
+    match parsed {
+        Some(record) => {
+            if json {
+                schema_record::write(true, &record, &data, n, &mut backing, slot.dest + 7);
+            } else {
+                schema_record::write(false, &record, &unpacked, n, &mut backing, slot.dest + 7);
+            }
+        },
+        None => {
+            let mut j: usize = 0;
+            while j < n
+                decreases n - j
+            {
+                backing[slot.dest + 7 + j] = data[j];
+                j += 1;
+            }
+        }
+    }
+    let ok = value_syscall::finish_envelope(
+        if json { Kind::Json } else { Kind::NoritoBytes },
+        &mut backing,
+        slot.dest,
+        n,
+    );
+    assert ok;
+    baseline_host::commit_slot(slot, actual, &mut host)
+}

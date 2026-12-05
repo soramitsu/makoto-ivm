@@ -1,0 +1,49 @@
+use payload::Span;
+/// Validate one compact canonical Norito Json frame, including schema, length fields,
+/// CRC, UTF-8, depth, exact number and string spelling, and strictly sorted decoded keys.
+pub fn frame_valid(data: &[u8], first: usize, length: usize) -> bool;
+/// Validate the raw UTF-8 document belonging to a Json frame.
+pub fn valid(data: &[u8], first: usize, limit: usize) -> bool;
+
+/// Return the validated canonical UTF-8 document within the frame.
+pub fn frame_text(data: &[u8], first: usize, length: usize) -> Option<Span>;
+/// Look up a decoded key in a previously validated object. Present members retain
+/// their original canonical byte span, including any string quotes or nested containers.
+pub fn member(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    key: &[u8],
+    key_first: usize,
+    key_end: usize,
+) -> Option<Span>;
+/// Decode a quoted canonical UTF-8 string into the destination and return byte count.
+pub fn unescape(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    offset: usize,
+) -> Option<usize>;
+
+/// A nonempty span identifies an existing member's value; an empty span is
+/// the ordered insertion offset (the next key's opening quote, or closing brace).
+pub fn field_position(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    key: &[u8],
+    key_first: usize,
+    key_end: usize,
+) -> Option<Span>;
+
+/// Encode the updated canonical object into a Compact Json frame. The input is
+/// the validated document and a decoded Name, the scalar has signed i64 bit representation.
+pub fn set_i64_frame(
+    data: &[u8],
+    text: Span,
+    key: &[u8],
+    size: usize,
+    word: u64,
+    out: &mut [u8; 33400],
+) -> Option<usize>;

@@ -1,0 +1,39 @@
+use numeric_reader::OperandGas;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_host::Effect;
+use baseline_image::View;
+use baseline_memory::Layout;
+use value_syscall::Value;
+use pointer_abi::Kind;
+
+/// Calls implemented by the baseline typed codec host.
+pub fn handles(number: u32) -> bool;
+
+/// JSON_OBJECT ignores its registers. It reserves the codec output bound before
+/// allocation and refunds the unused balance only after successful publication.
+/// POINTER_TO_NORITO encapsulates the authenticated source envelope; the inverse
+/// authenticates the outer and inner envelopes, then checks r11 and the nominal
+/// numeric frame in that order. A null inverse returns zero unless r11 names a
+/// numeric type. These calls charge 16 plus the full inner envelope length.
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Move an authenticated range across a possibly overlapping host output.
+pub fn move_bytes(
+    literal: bool,
+    source: usize,
+    dest: usize,
+    count: usize,
+    image: &[u8],
+    backing: &mut [u8],
+);

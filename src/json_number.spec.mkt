@@ -1,0 +1,7 @@
+use numeric_wide::Wide;
+
+/// End of the canonical Norito JSON number starting at start, or start on failure.
+/// Integers use the signed i64 or unsigned u128 lexical domain. Floating tokens must
+/// be the nearest shortest base-ten spelling of a finite IEEE binary64 value. The
+/// verifier uses bounded integer rational arithmetic, including subnormal midpoints.
+pub fn end(data: &[u8], start: usize, limit: usize) -> usize;

@@ -1,0 +1,4 @@
+/// Encode the canonical display string of NftId. A domain and dataspace
+/// each have exactly one DNS label. Canonical A-labels are checked against
+/// UTS #46, including NFC, joiner context and the bidirectional text rules.
+pub fn frame(out: &mut [u8], n: usize) -> Option<usize>;

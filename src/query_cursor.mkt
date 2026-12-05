@@ -1,0 +1,219 @@
+fn field(data: &[u8], obj: Span, name: &[u8]) -> Option<Span> {
+    if obj.start >= obj.end || obj.end > data.len() || data[obj.start] != 123 {
+        return None;
+    }
+    canonical_json::member(&data, obj.start, obj.end, &name, 0, name.len())
+}
+
+fn matches(data: &[u8], text: Span, expected: &[u8]) -> bool {
+    if text.end - text.start != expected.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < expected.len()
+        decreases expected.len() - i
+    {
+        if data[text.start + i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn unsigned(data: &[u8], number: Span) -> Option<u64> {
+    let mut i = number.start;
+    let mut value: u64 = 0;
+    while i < number.end
+        decreases number.end - i
+    {
+        if data[i] < 48 || data[i] > 57 {
+            return None;
+        }
+        let digit = (data[i] - 48) as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        i += 1;
+    }
+    Some(value)
+}
+
+pub fn parse(data: &[u8], root: Span, query: &mut [u8], out: &mut Cursor) -> Parsed {
+    let kind_key = b"kind";
+    let kind = match field(&data, root, &kind_key) {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    let continued = b"\"Continue\"";
+    if !matches(&data, kind, &continued) {
+        let singular = b"\"Singular\"";
+        let start = b"\"Start\"";
+        return if matches(&data, kind, &singular) || matches(&data, kind, &start) {
+            Parsed::Other
+        } else {
+            Parsed::Invalid
+        };
+    }
+    let content_key = b"content";
+    let content = match field(&data, root, &content_key) {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    // Includes two braces, the comma, and both quoted field names and colons.
+    if root.end - root.start != 20 + kind.end - kind.start + content.end - content.start {
+        return Parsed::Invalid;
+    }
+    let query_key = b"query";
+    let text = match field(&data, content, &query_key) {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    let decoded = canonical_json::unescape(&data, text.start, text.end, &mut query, 0);
+    let n = match decoded {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    let cursor_key = b"cursor";
+    let next_field = match field(&data, content, &cursor_key) {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    let next = match unsigned(&data, next_field) {
+        Some(v) => v,
+        None => {
+            return Parsed::Invalid;
+        }
+    };
+    if next == 0 {
+        return Parsed::Invalid;
+    }
+    let gas_key = b"gas_budget";
+    let null = b"null";
+    let mut gas_budget: Option<u64> = None;
+    match field(&data, content, &gas_key) {
+        Some(v) => {
+            if !matches(&data, v, &null) {
+                gas_budget = unsigned(&data, v);
+                if gas_budget == None {
+                    return Parsed::Invalid;
+                }
+            }
+        },
+        None => {}
+    }
+    out.query_bytes = n;
+    out.next = next;
+    out.has_budget = gas_budget != None;
+    out.gas_budget = match gas_budget {
+        Some(v) => v,
+        None => 0u64,
+    };
+    Parsed::Continue
+}
+
+pub fn encode(cursor: Cursor, query: &[u8], out: &mut [u8]) -> Option<usize> {
+    let n = cursor.query_bytes;
+    if n > 32768 || n > query.len() || cursor.next == 0 {
+        return None;
+    }
+    let inner = payload::length_size(Layout::Compact, n as u64) + n;
+    let budget_bytes = if cursor.has_budget { 11usize } else { 2usize };
+    let body = payload::length_size(Layout::Compact, inner as u64) + inner + 9 + budget_bytes;
+    let end = 44 + payload::length_size(Layout::Compact, body as u64) + body;
+    if end > out.len() {
+        return None;
+    }
+    let tag = byteorder::write_uint(&mut out, 40, end, 4, Endian::Little, 2);
+    assert tag;
+    let lengths = [body, inner, n];
+    let mut at: usize = 44;
+    let mut i: usize = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let advanced = payload::write_length(&mut out, at, Layout::Compact, lengths[i] as u64);
+        at = match advanced {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        i += 1;
+    }
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        out[at + i] = query[i];
+        i += 1;
+    }
+    at += n;
+    out[at] = 8;
+    let word = byteorder::write_uint(&mut out, at + 1, end, 8, Endian::Little, cursor.next);
+    assert word;
+    at += 9;
+    if cursor.has_budget {
+        let v = cursor.gas_budget;
+        out[at] = 10;
+        out[at + 1] = 1;
+        out[at + 2] = 8;
+        let gas = byteorder::write_uint(&mut out, at + 3, end, 8, Endian::Little, v);
+        assert gas;
+    } else {
+        out[at] = 1;
+        out[at + 1] = 0;
+    }
+    let schema = [
+        0xdbu8,
+        0x78,
+        0x3b,
+        0xdc,
+        0xa9,
+        0x95,
+        0xcf,
+        0x9a,
+        0xf1,
+        0x65,
+        0x8b,
+        0xae,
+        0x69,
+        0x32,
+        0xcc,
+        0xf0,
+    ];
+    frame::seal_frame(&mut out, &schema, Layout::Compact, 8, end)
+}
+
+#[test]
+fn continuation_id_is_opaque_and_cursor_is_nonzero() {
+    let input = b"{\"content\":{\"cursor\":1,\"query\":\"a\"},\"kind\":\"Continue\"}";
+    let mut q = [0u8; 8];
+    let mut c = Cursor { query_bytes: 0, next: 0, has_budget: false, gas_budget: 0 };
+    let parsed = parse(&input, Span { start: 0, end: input.len() }, &mut q, &mut c);
+    let mut out = [0u8; 64];
+    match parsed {
+        Parsed::Continue => {
+            assert c.next == 1 && c.query_bytes == 1 && q[0] == 97;
+            let n = encode(c, &q, &mut out);
+            assert n == Some(59) && out[40] == 2 && out[44] == 14 && out[47] == 97;
+        },
+        _ => {
+            assert false;
+        }
+    }
+    let zero = b"{\"content\":{\"cursor\":0,\"query\":\"\"},\"kind\":\"Continue\"}";
+    let invalid = parse(&zero, Span { start: 0, end: zero.len() }, &mut q, &mut c);
+    assert invalid == Parsed::Invalid;
+}

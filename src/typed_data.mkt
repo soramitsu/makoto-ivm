@@ -1,0 +1,298 @@
+pub fn handles(number: u32) -> bool {
+    number == 0x81 || number == 0x5b || number == 0x5d || number == 0x5e
+}
+
+// Empty canonical JSON text is a constant Compact Json frame. Its nested
+// field and string lengths are 3 and 2. Cache the complete authenticated
+// envelope, including its CRC64 and Iroha payload hash.
+const EMPTY_OBJECT: [u8; 83] = [
+    0x00,
+    0x04,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x2c,
+    0x4e,
+    0x52,
+    0x54,
+    0x30,
+    0x00,
+    0x00,
+    0xdb,
+    0x40,
+    0x4a,
+    0x72,
+    0x8c,
+    0xd8,
+    0xc9,
+    0x3f,
+    0x7e,
+    0x44,
+    0xa8,
+    0x88,
+    0x13,
+    0x3f,
+    0x67,
+    0x19,
+    0x00,
+    0x04,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x63,
+    0x29,
+    0x2e,
+    0x7e,
+    0xbf,
+    0xce,
+    0x00,
+    0x7d,
+    0x02,
+    0x03,
+    0x02,
+    0x7b,
+    0x7d,
+    0x3c,
+    0x9e,
+    0x62,
+    0xa4,
+    0x98,
+    0xe5,
+    0xe2,
+    0xbf,
+    0x06,
+    0x6d,
+    0x3a,
+    0x74,
+    0x36,
+    0xd6,
+    0x60,
+    0x6c,
+    0xbc,
+    0x75,
+    0x2f,
+    0x17,
+    0xb1,
+    0x33,
+    0x59,
+    0x03,
+    0xa0,
+    0xe4,
+    0x63,
+    0x7c,
+    0xaa,
+    0x72,
+    0xed,
+    0x3b,
+];
+
+pub fn call(
+    number: u32,
+    first: u64,
+    second: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if number == 0x5b {
+        return schema_info::call(first, budget, &mut host, &space, &mut backing, &image, &view);
+    }
+    if number == 0x5d || number == 0x5e {
+        let converted = pointer_call(
+            number == 0x5d,
+            first,
+            second,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return converted;
+    }
+    if number != 0x81 {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let quote = 16u64 + 65536;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let envelope = EMPTY_OBJECT;
+    let change = baseline_host::publish_bytes(
+        &envelope,
+        0,
+        83,
+        60,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault == Failure::OutOfMemory {
+        return baseline_host::effect(quote, false, 0);
+    }
+    change
+}
+
+// Copy before writing the enclosing header. Source and destination may name
+// overlapping public input, including the same envelope start.
+pub fn move_bytes(
+    literal: bool,
+    source: usize,
+    dest: usize,
+    count: usize,
+    image: &[u8],
+    backing: &mut [u8],
+) {
+    if !literal && dest > source && dest - source < count {
+        let mut i = count;
+        while i > 0
+            decreases i
+        {
+            i -= 1;
+            backing[dest + i] = backing[source + i];
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            backing[dest + i] = if literal { image[source + i] } else { backing[source + i] };
+            i += 1;
+        }
+    }
+}
+
+fn numeric_tag(kind: u16, data: &[u8], first: usize, length: usize) -> u8 {
+    if kind < 16 || kind > 18 {
+        return 0;
+    }
+    let mut meter = OperandGas {
+        used: 0,
+        charges: [0u64; 5],
+        pointer_fault: 0,
+        exhausted_phase: 255,
+    };
+    let mut value = int_operand::zero_int();
+    let mut scale = 0u32;
+    let valid = numeric_reader::decode_frame(
+        kind,
+        &data,
+        first,
+        length,
+        u64::MAX,
+        &mut meter,
+        &mut value,
+        &mut scale,
+    );
+    if valid { 0u8 } else { meter.pointer_fault }
+}
+
+fn pointer_call(
+    pack: bool,
+    first: u64,
+    expected: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if first == 0 {
+        if pack {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        if budget < 16 {
+            return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        if expected >= 16 && expected <= 18 {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 16);
+        }
+        return baseline_host::effect(16, true, 0);
+    }
+    let read = baseline_host::quoted_value(first, &mut host, &space, &backing, &image, &view);
+    let mut outer = match read {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(0, false, 0);
+        }
+    };
+    if !pack && outer.type_id != 9 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let inner_len = outer.length + if pack { 39usize } else { 0usize };
+    let quote = 16 + inner_len as u64;
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let auth = baseline_host::authenticate_value(&mut outer, first, &space, &backing);
+    if auth != Failure::Clear {
+        return baseline_host::pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let mut source = outer.first;
+    let mut kind = outer.type_id;
+    if !pack {
+        source += 7;
+        let inner = if outer.literal {
+            pointer_abi::open_range(&image, source, source + inner_len)
+        } else {
+            pointer_abi::open_range(&backing, source, source + inner_len)
+        };
+        kind = match inner {
+            Some(v) => pointer_abi::type_id(v.kind),
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+            }
+        };
+        if expected != 0 && expected != kind as u64 {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+    }
+    let tag = if outer.literal {
+        numeric_tag(kind, &image, source + 7, inner_len - 39)
+    } else {
+        numeric_tag(kind, &backing, source + 7, inner_len - 39)
+    };
+    if tag != 0 {
+        host.pointer_fault = tag;
+        return baseline_host::pointer_failure(&mut host, Failure::PointerAbiFault, quote);
+    }
+    let length = inner_len + if pack { 39usize } else { 0usize };
+    let inspect = baseline_host::slot(length, &mut host, &space, &backing);
+    let place = match inspect {
+        Some(v) => v,
+        None => {
+            return baseline_host::effect(
+                if host.fault == Failure::Workspace { 0u64 } else { quote },
+                false,
+                0,
+            );
+        }
+    };
+    let dest = place.dest + if pack { 7usize } else { 0usize };
+    move_bytes(outer.literal, source, dest, inner_len, &image, &mut backing);
+    if pack {
+        let written = value_syscall::finish_envelope(
+            Kind::NoritoBytes,
+            &mut backing,
+            place.dest,
+            inner_len,
+        );
+        assert written;
+    }
+    baseline_host::commit_slot(place, quote, &mut host)
+}
