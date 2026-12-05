@@ -1,5 +1,7 @@
 # Iroha Virtual Machine in Makoto
 
+The baseline AESENC and AESDEC opcodes call the independent [Makoto AES library](https://github.com/soramitsu/makoto-aes). AESDEC undoes the forward round with its original key.
+
 This Kamotsu library implements instruction fetch, opcode gas prices, public scalar C10 instructions and standalone scalar and memory execution for baseline ABI v1 of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
 
 | Module | Behavior |

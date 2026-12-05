@@ -1,160 +1,5 @@
-// Standard AES substitution tables, eight successive byte entries per little-endian word.
-const SBOX: [u64; 32] = [
-    0xc56f6bf27b777c63,
-    0x76abd7fe2b670130,
-    0xf04759fa7dc982ca,
-    0xc072a49cafa2d4ad,
-    0xccf73f362693fdb7,
-    0x1531d871f1e5a534,
-    0x9a059618c323c704,
-    0x75b227ebe2801207,
-    0xa05a6e1b1a2c8309,
-    0x842fe329b3d63b52,
-    0x5bb1fc20ed00d153,
-    0xcf584c4a39becb6a,
-    0x85334d43fbaaefd0,
-    0xa89f3c507f02f945,
-    0xf5389d928f40a351,
-    0xd2f3ff1021dab6bc,
-    0x1744975fec130ccd,
-    0x73195d643d7ea7c4,
-    0x88902a22dc4f8160,
-    0xdb0b5ede14b8ee46,
-    0x5c2406490a3a32e0,
-    0x79e4959162acd3c2,
-    0xa94ed58d6d37c8e7,
-    0x08ae7a65eaf4566c,
-    0xc6b4a61c2e2578ba,
-    0x8a8bbd4b1f74dde8,
-    0x0ef6034866b53e70,
-    0x9e1dc186b9573561,
-    0x948ed9691198f8e1,
-    0xdf2855cee9871e9b,
-    0x6842e6bf0d89a18c,
-    0x16bb54b00f2d9941,
-];
-const INV_SBOX: [u64; 32] = [
-    0x38a53630d56a0952,
-    0xfbd7f3819ea340bf,
-    0x87ff2f9b8239e37c,
-    0xcbe9dec444438e34,
-    0x3d23c2a632947b54,
-    0x4ec3fa420b954cee,
-    0xb224d92866a12e08,
-    0x25d18b6d49a25b76,
-    0x1698688664f6f872,
-    0x92b6655dcc5ca4d4,
-    0xdab9edfd5048706c,
-    0x849d8da75746155e,
-    0x0ad3bc8c00abd890,
-    0x0645b3b80558e4f7,
-    0x020f3fca8f1e2cd0,
-    0x6b8a130103bdafc1,
-    0xeadc674f4111913a,
-    0x73e6b4f0cecff297,
-    0x8535ade72274ac96,
-    0x6edf751ce837f9e2,
-    0x89c5291d711af147,
-    0x1bbe18aa0e62b76f,
-    0x2079d2c64b3e56fc,
-    0xf45acd78fec0db9a,
-    0x31c7078833a8dd1f,
-    0x5fec8027591012b1,
-    0x0d4ab519a97f5160,
-    0xef9cc9939f7ae52d,
-    0xb0f52aae4d3be0a0,
-    0x619953833cbbebc8,
-    0x26d677ba7e042b17,
-    0x7d0c2155631469e1,
-];
-
 pub fn handles(op: u8) -> bool {
     (op >= 0x70 && op <= 0x78) || op == 0x84 || op == 0x85
-}
-fn substitute(value: u8, inverse: bool) -> u8 {
-    let index = (value >> 3) as usize;
-    let shift = ((value & 7) as u32) * 8;
-    let mut packed = SBOX[index];
-    if inverse {
-        packed = INV_SBOX[index];
-    }
-    ((packed >> shift) & 255) as u8
-}
-fn twice(value: u8) -> u8 {
-    let mut doubled = value <<% 1;
-    if (value & 128) != 0 {
-        doubled ^= 0x1b;
-    }
-    doubled
-}
-// For the inverse transform, first multiply by the square of the MixColumns matrix.
-fn mix_column(state: &mut [u8; 16], at: usize, inverse: bool) {
-    let mut a = state[at];
-    let mut b = state[at + 1];
-    let mut c = state[at + 2];
-    let mut d = state[at + 3];
-    if inverse {
-        let even = twice(twice(a ^ c));
-        let odd = twice(twice(b ^ d));
-        a ^= even;
-        c ^= even;
-        b ^= odd;
-        d ^= odd;
-    }
-    let sum = a ^ b ^ c ^ d;
-    state[at] = a ^ sum ^ twice(a ^ b);
-    state[at + 1] = b ^ sum ^ twice(b ^ c);
-    state[at + 2] = c ^ sum ^ twice(c ^ d);
-    state[at + 3] = d ^ sum ^ twice(d ^ a);
-}
-fn shift_sub(input: &[u8; 16], inverse: bool) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let mut i: usize = 0;
-    while i < 16
-        decreases 16 - i
-    {
-        let row = i % 4;
-        let col = i / 4;
-        let mut src = (col + row) % 4;
-        if inverse {
-            src = (col + 4 - row) % 4;
-        }
-        out[i] = substitute(input[4 * src + row], inverse);
-        i += 1;
-    }
-    out
-}
-fn aes_round(input: [u8; 16], key: [u8; 16], inverse: bool) -> [u8; 16] {
-    let mut s = input;
-    let mut i: usize = 0;
-    if inverse {
-        while i < 16
-            decreases 16 - i
-        {
-            s[i] ^= key[i];
-            i += 1;
-        }
-    } else {
-        s = shift_sub(&input, false);
-    }
-    i = 0;
-    while i < 4
-        decreases 4 - i
-    {
-        mix_column(&mut s, 4 * i, inverse);
-        i += 1;
-    }
-    if inverse {
-        return shift_sub(&s, true);
-    }
-    i = 0;
-    while i < 16
-        decreases 16 - i
-    {
-        s[i] ^= key[i];
-        i += 1;
-    }
-    s
 }
 fn pair(regs: &[u64; 256], at: usize) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -270,7 +115,11 @@ pub fn apply(
         }
         let state = pair(&registers, lhs);
         let key = pair(&registers, rhs);
-        let applied = aes_round(state, key, op == 0x85);
+        let applied = if op == 0x85 {
+            aes_block::undo_cipher_round(&state, &key)
+        } else {
+            aes_block::cipher_round(&state, &key)
+        };
         store_pair(&mut registers, dest, &applied);
         return VectorFault::Clear;
     }
