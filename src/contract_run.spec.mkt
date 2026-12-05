@@ -6,6 +6,7 @@ use baseline_host::Failure;
 use baseline_image::View;
 use baseline_image::Segment;
 use contract_binding::Binding;
+use contract_binding::Arguments;
 use contract_binding::Selected;
 use literal_admission::LiteralStatus;
 use program_header::Profile;
@@ -19,6 +20,7 @@ pub enum Stage {
     Workspace,
     Execution,
     BadReturn,
+    InvalidArguments,
     InvalidResult,
     Returned,
 }
@@ -42,6 +44,28 @@ pub fn run(
     registered: &[u8; 32],
     selector: &[u8],
     selector_size: usize,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Outcome;
+
+/// Execute the chain-prepared argument route for a signed Unit-returning Kotoage entry with
+/// one to sixteen public Boolean fields. The record is checked against the exact signed schema
+/// and charged once before the protected guest receives its owned argument and result tables.
+pub fn run_with_arguments(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+    record: &[u8],
+    record_size: usize,
     machine: &mut Machine,
     space: &mut Layout,
     backing: &mut [u8],

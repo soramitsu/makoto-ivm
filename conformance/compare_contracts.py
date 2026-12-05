@@ -43,17 +43,28 @@ def main():
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
+    parser.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     args = parser.parse_args()
     root = args.iroha.resolve(strict=True)
     ivm = args.ivm_rlib.resolve(strict=True)
-    fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
-    start = fixture.index("fn contract_artifact() -> Vec<u8> {")
-    end = fixture.index("\n}", start) + 2
-    package = HERE / "contracts"
+    if args.arguments:
+        package = HERE / "arguments"
+        binary_name = "typed_argument_cases"
+        memory_bytes = 144
+    else:
+        package = HERE / "contracts"
+        binary_name = "contract_cases"
+        memory_bytes = 176
     with tempfile.TemporaryDirectory() as temp:
         build = Path(temp)
-        combined = build / "contracts.rs"
-        combined.write_text((HERE / "contracts.rs").read_text() + "\n" + fixture[start:end] + "\n")
+        if args.arguments:
+            combined = HERE / "typed_arguments.rs"
+        else:
+            fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
+            start = fixture.index("fn contract_artifact() -> Vec<u8> {")
+            end = fixture.index("\n}", start) + 2
+            combined = build / "contracts.rs"
+            combined.write_text((HERE / "contracts.rs").read_text() + "\n" + fixture[start:end] + "\n")
         cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
         for name, path in dependency_graph(ivm).items():
             cmd += ["--extern", f"{name}={path}"]
@@ -64,7 +75,7 @@ def main():
             raise ValueError(stock.stderr.decode())
         wanted = int(stock.stderr.splitlines()[-1])
     subprocess.run([args.kamotsu.resolve(strict=True), "--package", package, "build"], check=True)
-    actual = subprocess.run([package / "target/debug/contract_cases"], input=stock.stdout,
+    actual = subprocess.run([package / "target/debug" / binary_name], input=stock.stdout,
                             capture_output=True, env={**os.environ, "PATH": ""})
     if actual.returncode or actual.stdout.strip() != str(wanted).encode():
         raise ValueError((actual.returncode, actual.stdout, actual.stderr))
@@ -78,7 +89,7 @@ def main():
                 rlib, = deps.glob(f"lib{crate}-*.rlib")
                 cmd += ["--extern", f"{crate}={rlib}"]
             subprocess.run([*cmd, HERE / "contract_interpreter.rs", "-o", binary], check=True)
-            result = subprocess.run([binary, package], input=stock.stdout, capture_output=True)
+            result = subprocess.run([binary, package, str(memory_bytes)], input=stock.stdout, capture_output=True)
             if result.returncode or result.stdout.strip() != str(wanted).encode():
                 raise ValueError((result.returncode, result.stdout, result.stderr))
             print(f"{wanted} Rust signed contract executions and controls matched the Makoto reference interpreter.")

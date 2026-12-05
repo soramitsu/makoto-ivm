@@ -1,0 +1,16 @@
+use contract_binding::Arguments;
+use byteorder::Endian;
+use payload::Layout;
+
+/// Validate the original canonical schema-bound record and decode each Boolean argument into a guest table word.
+/// Coordinates come from contract_binding::select_arguments. Writes the destination only on complete success.
+pub fn decode(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    decoded: &mut [u64; 16],
+) -> bool;
+
+/// Exact stock prepared-record charge for the bounded Boolean schema, including materialization.
+pub fn charge(args: &Arguments, record_size: usize) -> Option<u64>;

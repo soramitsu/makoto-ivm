@@ -79,3 +79,7 @@ The Rust oracle loads each original under the baseline engine in `crates/ivm/src
 python3 conformance/vector/compare.py --ivm-rlib "$IVM_RLIB" --kamotsu "$KAMOTSU"
 python3 conformance/crypto/compare.py --ivm-rlib "$IVM_RLIB" --kamotsu "$KAMOTSU"
 ```
+
+The prepared-record route `contract_run::run_with_arguments` accepts original signed Unit-returning Kotoage entries with one to sixteen public Boolean fields and a matching canonical Norito argument record. Field names have a 64-byte local cap and must belong to the common source declaration vocabulary. The runtime compares the manifest, parameter descriptors, recursive schema and compact CALL schema, binds the record to the exact framed schema hash, and prepays the stock decode and materialization fee. Prefix LOAD64 instructions can read the declared argument slots. The owned result word, stack and return link retain their protected-call checks.
+
+Run `conformance/compare_contracts.py --arguments` with the same Iroha, stock IVM rlib and Kamotsu paths as the zero-argument signed-contract suite. Add `--compiler-deps` to perform the same comparison in the Makoto reference interpreter.

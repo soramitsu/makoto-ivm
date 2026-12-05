@@ -1,0 +1,166 @@
+pub fn charge(args: &Arguments, record_size: usize) -> Option<u64> {
+    // Rust first enforces MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES on the original input.
+    if args.words < 1
+        || args.words > 16
+        || args.start > args.end
+        || args.end - args.start > 2048
+        || record_size > 0x100000 {
+        return None;
+    }
+    Some(32 + record_size as u64 + 40 + (args.end - args.start) as u64 + 8 * (args.words as u64))
+}
+
+pub fn decode(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    decoded: &mut [u64; 16],
+) -> bool {
+    if charge(&args, used) == None || args.end > image.len() || used > record.len() {
+        return false;
+    }
+    let record_id = [
+        0x87u8,
+        0xea,
+        0xbd,
+        0x05,
+        0xa0,
+        0xda,
+        0xe4,
+        0x71,
+        0x9e,
+        0x42,
+        0x1c,
+        0xa8,
+        0x15,
+        0xf3,
+        0x44,
+        0x49,
+    ];
+    let v = match frame::open_frame(&record, used, &record_id, 8) {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    if v.layout != Layout::Compact {
+        return false;
+    }
+    let h = match payload::read_field(&record, v.start, used, Layout::Compact) {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    if h.end - h.start != 32 {
+        return false;
+    }
+    let tape = match payload::read_field(&record, h.end, used, Layout::Compact) {
+        Some(f) => f,
+        None => {
+            return false;
+        }
+    };
+    if tape.end != used
+        || byteorder::read_uint(&record, tape.start, used, 8, Endian::Little)
+            != Some(args.words as u64) {
+        return false;
+    }
+    let mut at = tape.start + 8;
+    let mut local = [0u64; 16];
+    let mut i: usize = 0;
+    while i < args.words
+        decreases args.words - i
+    {
+        let a = match payload::read_field(&record, at, used, Layout::Compact) {
+            Some(f) => f,
+            None => {
+                return false;
+            }
+        };
+        // Boolean atom discriminant is 1, with one separately delimited Boolean.
+        if a.end - a.start != 6
+            || byteorder::read_uint(&record, a.start, a.end, 4, Endian::Little) != Some(1)
+            || record[a.start + 4] != 1
+            || record[a.start + 5] > 1 {
+            return false;
+        }
+        local[i] = record[a.start + 5] as u64;
+        at = a.end;
+        i += 1;
+    }
+    if at != used {
+        return false;
+    }
+    let schema_id = [
+        0xc8u8,
+        0x79,
+        0x66,
+        0xa4,
+        0x10,
+        0x3a,
+        0xd5,
+        0xd1,
+        0xce,
+        0x81,
+        0xea,
+        0xd2,
+        0xde,
+        0x65,
+        0xb1,
+        0xed,
+    ];
+    let n = args.end - args.start;
+    let mut schema = [0u8; 2088];
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        schema[40 + i] = image[args.start + i];
+        i += 1;
+    }
+    let sealed = frame::seal_frame(&mut schema, &schema_id, Layout::Compact, 8, 40 + n);
+    if sealed != Some(40 + n) {
+        return false;
+    }
+    let domain = b"KOTODAMA_ENTRYPOINT_ARGUMENT_SCHEMA_V1";
+    let zero = [0u8];
+    let mut hash = blake2::start();
+    let a = blake2::update(&mut hash, &domain, 0, domain.len());
+    let b = blake2::update(&mut hash, &zero, 0, 1);
+    let c = blake2::update(&mut hash, &schema, 0, 40 + n);
+    if !a || !b || !c {
+        return false;
+    }
+    let mut actual = blake2::finish(&hash);
+    actual[31] |= 1;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if actual[i] != record[h.start + i] {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < args.words
+        decreases args.words - i
+    {
+        decoded[i] = local[i];
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn preparation_charges_record_schema_and_one_table_allocation() {
+    let args = Arguments { start: 12, end: 76, words: 2 };
+    let price = charge(&args, 96);
+    assert price == Some(248);
+    let mut out = [9u64; 16];
+    let bad = b"";
+    let rejected = decode(&bad, &args, &bad, 0, &mut out);
+    assert !rejected && out[0] == 9;
+}

@@ -15,6 +15,9 @@ fn main() {
     let package = std::env::args_os()
         .nth(1)
         .expect("contract conformance package");
+    let memory_bytes = std::env::args()
+        .nth(2)
+        .map_or(176, |s| s.parse().expect("comparison RAM size"));
     let checked =
         kamotsu::load(std::path::Path::new(&package)).expect("check contract conformance");
     let program = checked.program();
@@ -62,8 +65,8 @@ fn main() {
                 .map(|&n| Value::Int(n.into(), IntTy::U64))
                 .collect(),
         ));
-        let (expected, tail) = body.split_at(176);
-        args.push(bytes(&[0; 176]));
+        let (expected, tail) = body.split_at(memory_bytes);
+        args.push(bytes(&vec![0; memory_bytes]));
         let run = vm
             .run_function(FnId(id as u32), &args, &[], &mut io::stderr())
             .unwrap();
