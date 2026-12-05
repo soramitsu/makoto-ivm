@@ -1,0 +1,84 @@
+pub fn prefix(address: &[u8; 60]) -> [u8; 68] {
+    let hash = iroha_hash::hash_bytes(&address);
+    let hex = b"0123456789abcdef";
+    let mut key = [0u8; 68];
+    key[0] = 115;
+    key[1] = 99;
+    key[2] = 47;
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        key[3 + 2 * i] = hex[(hash[i] >> 4) as usize];
+        key[4 + 2 * i] = hex[(hash[i] & 15) as usize];
+        i += 1;
+    }
+    key[67] = 47;
+    key
+}
+
+pub fn resolve(
+    scoped: bool,
+    prefix: &[u8; 68],
+    logical: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    used: &mut usize,
+) -> Status {
+    if !name_frame::valid_path(&logical, start, end) {
+        return Status::InvalidPath;
+    }
+    let len = end - start;
+    let n = if scoped { 68usize } else { 0usize };
+    if len > 16384 - n {
+        return Status::InvalidPath;
+    }
+    if !scoped
+        && len >= 2
+        && (logical[start] == 115 || logical[start] == 108)
+        && logical[start + 1] == 99
+        && (len == 2 || logical[start + 2] == 47) {
+        return Status::PermissionDenied;
+    }
+    if n + len > out.len() {
+        return Status::Workspace;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = prefix[i];
+        i += 1;
+    }
+    i = 0;
+    while i < len
+        decreases len - i
+    {
+        out[n + i] = logical[start + i];
+        i += 1;
+    }
+    used = n + len;
+    Status::Written
+}
+
+#[test]
+fn raw_runtime_namespaces_are_exact_segments_and_rejections_preserve_output() {
+    let rawsc = b"sc";
+    let rawlc = b"/lc/x";
+    let blank = b"";
+    let inside = b"ok";
+    let normal = b"lcs/x";
+    let prefix = [42u8; 68];
+    let mut out = [85u8; 8];
+    let mut used = 7usize;
+    let sc = resolve(false, &prefix, &rawsc, 0, 2, &mut out, &mut used);
+    let lc = resolve(false, &prefix, &rawlc, 1, 5, &mut out, &mut used);
+    let empty = resolve(false, &prefix, &blank, 0, 0, &mut out, &mut used);
+    let small = resolve(true, &prefix, &inside, 0, 2, &mut out, &mut used);
+    assert sc == Status::PermissionDenied && lc == Status::PermissionDenied;
+    assert empty == Status::InvalidPath && small == Status::Workspace;
+    assert used == 7 && out == [85u8; 8];
+    let ordinary = resolve(false, &prefix, &normal, 0, 5, &mut out, &mut used);
+    assert ordinary == Status::Written && used == 5 && out == [108u8, 99, 115, 47, 120, 85, 85, 85];
+}

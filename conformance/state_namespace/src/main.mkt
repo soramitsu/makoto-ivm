@@ -1,0 +1,118 @@
+use state_namespace::Status;
+
+fn size() -> Option<usize>
+    uses io
+{
+    let mut n: usize = 0;
+    let mut i: u32 = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        n |= (b as usize) << (8 * i);
+        i += 1;
+    }
+    Some(n)
+}
+
+fn check(length: usize) -> bool
+    uses io
+{
+    let mut addr = [0u8; 60];
+    let mut text = [0u8; 16386];
+    let mut key = [90u8; 16384];
+    let mut i: usize = 0;
+    while i < 60
+        decreases 60 - i
+    {
+        addr[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    if length > 16385 {
+        return false;
+    }
+    i = 0;
+    while i < length
+        decreases length - i
+    {
+        text[1 + i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let expected = match size() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut host = baseline_host::start(0);
+    let bound = baseline_host::set_contract_address(&mut host, &addr);
+    if !bound {
+        return false;
+    }
+    let mut used = 17usize;
+    let status = baseline_host::state_key(&host, &text, 1, 1 + length, &mut key, &mut used);
+    if expected == 0 {
+        if status != Status::InvalidPath || used != 17 {
+            return false;
+        }
+    } else if status != Status::Written || used != expected {
+        return false;
+    }
+    i = 0;
+    while i < expected
+        decreases expected - i
+    {
+        if read_byte() != Some(key[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    while i < 16384
+        decreases 16384 - i
+    {
+        if key[i] != 90 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let mut count = 0usize;
+    while count < 100000
+        decreases 100000 - count
+    {
+        let n = match size() {
+            Some(v) => v,
+            None => {
+                print_uint(count as u64);
+                println();
+                return 0;
+            }
+        };
+        if !check(n) {
+            print_uint(count as u64);
+            println();
+            return 1;
+        }
+        count += 1;
+    }
+    2
+}

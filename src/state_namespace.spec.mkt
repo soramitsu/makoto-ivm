@@ -1,0 +1,21 @@
+/// Outcome of translating a logical StatePath to its immutable ledger key.
+pub enum Status {
+    Written,
+    InvalidPath,
+    PermissionDenied,
+    Workspace,
+}
+/// Construct sc/<marked Iroha hash of the canonical address in lowercase hex>/.
+pub fn prefix(address: &[u8; 60]) -> [u8; 68];
+/// Resolve a canonical logical path. Unscoped owners cannot access sc or lc and their
+/// descendants. An instance's prefix counts toward the 16 KiB StatePath bound.
+/// On any failure both the output bytes and the caller's length remain unchanged.
+pub fn resolve(
+    scoped: bool,
+    prefix: &[u8; 68],
+    logical: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    used: &mut usize,
+) -> Status;
