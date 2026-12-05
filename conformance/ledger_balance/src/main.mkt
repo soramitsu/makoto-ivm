@@ -1,0 +1,264 @@
+use baseline_host::Failure;
+use baseline_run::Stop;
+use balance_query::Decision;
+fn word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        value |= (b as u64) << (8 * i);
+        i += 1;
+    }
+    Some(value)
+}
+fn field(n: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(n);
+}
+fn check(op: u32, row: [u64; 4]) -> bool
+    uses io
+{
+    let mut ram = [0u8; 512];
+    let mut i: usize = 0;
+    while i < 512
+        decreases 512 - i
+    {
+        ram[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let before = ram;
+    let mut qty = quantity::zero();
+    qty.scale = match read_byte() {
+        Some(v) => v as u32,
+        None => {
+            return false;
+        }
+    };
+    i = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        qty.magnitude[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let key = [
+        0x59u8,
+        0xc8,
+        0xa4,
+        0xda,
+        0x1e,
+        0xbb,
+        0x53,
+        0x80,
+        0xf7,
+        0x4a,
+        0xba,
+        0x51,
+        0xf5,
+        0x02,
+        0x71,
+        0x46,
+        0x52,
+        0xfd,
+        0xcc,
+        0xe9,
+        0x61,
+        0x1f,
+        0xaf,
+        0xb9,
+        0x90,
+        0x4e,
+        0x4a,
+        0x3c,
+        0x4d,
+        0x38,
+        0x27,
+        0x74,
+    ];
+    let mut host = baseline_host::start_ledger(0, key, 0, 0);
+    if row[3] != 0 {
+        host.balance = balance_query::attach();
+    }
+    let mut layout = baseline_memory::windowed_layout(100, 0, false);
+    let mapped = baseline_memory::add_window(&mut layout, 0x200000, 512);
+    if !mapped {
+        return false;
+    }
+    let mut vm = baseline_run::start_with_memory(row[0], &layout);
+    vm.registers[10] = row[1];
+    vm.registers[11] = row[2];
+    vm.registers[200] = 0xabc;
+    let regs = vm.registers;
+    // Narrowing casts are checked, so each instruction byte is masked first.
+    let code = [
+        (op & 0xff) as u8,
+        ((op >> 8) & 0xff) as u8,
+        ((op >> 16) & 0xff) as u8,
+        (op >> 24) as u8,
+        0u8,
+        0,
+        0,
+        0x49,
+    ];
+    let mut out = [0u8; 0];
+    let mut status = baseline_run::run_with_host(
+        &code,
+        8,
+        &mut vm,
+        &mut layout,
+        &mut ram,
+        &mut host,
+        &mut out,
+        0,
+        10,
+    );
+    let pending = balance_query::requested(&host.balance);
+    match pending {
+        None => {}
+        Some(request) => {
+            if status != Stop::HostFault
+                || host.fault != Failure::Workspace
+                || vm.gas != row[0]
+                || vm.pc != 0
+                || vm.registers != regs
+                || ram != before
+                || request.authority != key
+                || request.bucket.holder != key
+                || request.reserved_gas != vm.gas - 5
+                || request.bucket.definition[15] != 16 + row[3] as u8 {
+                return false;
+            }
+            let decision = if row[3] == 1 {
+                Decision::AbsentGlobal
+            } else if row[3] == 2 || row[3] == 3 {
+                Decision::DecodeError
+            } else {
+                Decision::Value
+            };
+            let supplied = balance_query::answer(&mut host.balance, request, decision, qty);
+            if !supplied {
+                return false;
+            }
+            status = baseline_run::run_with_host(
+                &code,
+                8,
+                &mut vm,
+                &mut layout,
+                &mut ram,
+                &mut host,
+                &mut out,
+                0,
+                10,
+            );
+        }
+    }
+    let code_status = if status == Stop::Halted {
+        0u64
+    } else if status == Stop::OutOfGas {
+        1u64
+    } else if host.fault == Failure::NoritoInvalid {
+        2u64
+    } else if host.fault == Failure::DecodeError {
+        3u64
+    } else if host.fault == Failure::NotImplemented {
+        4u64
+    } else if host.fault == Failure::PermissionDenied {
+        5u64
+    } else {
+        99u64
+    };
+    if host.fault == Failure::NotImplemented && host.fault_syscall != 0xf9 {
+        return false;
+    }
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if (i != 10 || vm.pc == 0) && vm.registers[i] != regs[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let used = baseline_host::input_used(&host);
+    print_uint(code_status);
+    field(vm.pc);
+    field(vm.gas);
+    field(vm.cycles);
+    field(vm.registers[10]);
+    field(0x200000 + ((used as u64 + 7) / 8) * 8);
+    field(0x100000 + baseline_host::heap_used(&host) as u64);
+    if used > 148 || baseline_host::output_used(&host) != 0 {
+        return false;
+    }
+    i = 0;
+    while i < used
+        decreases used - i
+    {
+        field(ram[i] as u64);
+        i += 1;
+    }
+    while i < 512
+        decreases 512 - i
+    {
+        if ram[i] != before[i] {
+            return false;
+        }
+        i += 1;
+    }
+    println();
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let mut remaining = 100000usize;
+    while remaining > 0
+        decreases remaining
+    {
+        let op = match word() {
+            Some(v) => v as u32,
+            None => {
+                return 0;
+            }
+        };
+        let mut row = [0u64; 4];
+        let mut i: usize = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            row[i] = match word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            i += 1;
+        }
+        if !check(op, row) {
+            return 2;
+        }
+        remaining -= 1;
+    }
+    3
+}

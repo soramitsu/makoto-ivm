@@ -1,0 +1,145 @@
+pub fn call(
+    pointers: [u64; 2],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if budget < 1000 {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut target = Bucket { holder: [0u8; 32], definition: [0u8; 16] };
+    let kinds = [1u16, 2];
+    let mut i: usize = 0;
+    while i < 2
+        decreases 2 - i
+    {
+        let header = baseline_host::quoted_value(
+            pointers[i],
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        let mut v = match header {
+            Some(raw) => raw,
+            None => {
+                if host.fault == Failure::Workspace {
+                    return baseline_host::effect(0, false, 0);
+                }
+                return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+            }
+        };
+        let check = baseline_host::authenticate_value(&mut v, pointers[i], &space, &backing);
+        if check == Failure::Workspace {
+            return baseline_host::pointer_failure(&mut host, check, 0);
+        }
+        if check != Failure::Clear || v.type_id != kinds[i] {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+        }
+        let at = v.first + 7;
+        if i == 0 {
+            let status = if v.literal {
+                account_frame_cache::decode(
+                    &mut host.accounts,
+                    &image,
+                    at,
+                    v.length,
+                    &mut target.holder,
+                )
+            } else {
+                account_frame_cache::decode(
+                    &mut host.accounts,
+                    &backing,
+                    at,
+                    v.length,
+                    &mut target.holder,
+                )
+            };
+            if status == LiteralStatus::UnsupportedPayload {
+                return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+            }
+            if status != LiteralStatus::Checked {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, budget);
+            }
+        } else {
+            let id = if v.literal {
+                ledger_supply::definition(&image, at, v.length)
+            } else {
+                ledger_supply::definition(&backing, at, v.length)
+            };
+            target.definition = match id {
+                Some(found) => found,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, budget);
+                }
+            };
+        }
+        i += 1;
+    }
+    let mut qty = quantity::zero();
+    if balance_query::attached(&host.balance) && budget < 1250 {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let authority = ledger_instruction::owner(&host.ledger);
+    let action = balance_query::get(&mut host.balance, target, authority, budget, &mut qty);
+    if action == Status::Pending {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if action == Status::Detached {
+        host.fault_syscall = 0xf9;
+        return baseline_host::pointer_failure(&mut host, Failure::NotImplemented, budget);
+    }
+    if action == Status::Denied {
+        return baseline_host::pointer_failure(&mut host, Failure::PermissionDenied, budget);
+    }
+    if action == Status::Invalid {
+        return baseline_host::pointer_failure(&mut host, Failure::DecodeError, budget);
+    }
+    if action == Status::Unfunded {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut signed = int_operand::zero_int();
+    signed.magnitude = qty.magnitude;
+    let mut width = 64usize;
+    while width > 1 && qty.magnitude[width - 1] == 0
+        decreases width
+    {
+        width -= 1;
+    }
+    signed.limbs = ((width + 7) / 8) as u64;
+    let length = int_operand::frame_size(16, &signed);
+    // Global Ed25519 Asset responses use 136 bare bytes and 190 framed bytes
+    // plus one signed mantissa per record. The published Quantity frame is separate.
+    let signed_width = (length - 45) as u64;
+    let processed_bytes = 326u64 + 2 * signed_width;
+    let query_base = if action == Status::AbsentGlobal { 1250u64 } else { 1000u64 };
+    let charge = query_base + 2 * (processed_bytes + length as u64);
+    if budget < charge {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut frame = [0u8; 109];
+    let written = int_operand::encode_frame(16, &signed, qty.scale, length, &mut frame);
+    let mut envelope = [0u8; 148];
+    let encoded = pointer_abi::encode(Kind::Quantity, &frame, length, &mut envelope);
+    if written != Some(length) || encoded != Some(length + 39) {
+        return baseline_host::pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    host.fault = Failure::Clear;
+    let effect = baseline_host::publish_bytes(
+        &envelope,
+        0,
+        length + 39,
+        charge,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    if host.fault == Failure::OutOfMemory {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfMemory, budget);
+    }
+    effect
+}

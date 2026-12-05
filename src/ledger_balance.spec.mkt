@@ -1,0 +1,19 @@
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_host::Effect;
+use baseline_memory::Layout;
+use baseline_image::View;
+use balance_query::Status;
+use literal_admission::LiteralStatus;
+use transfer_input::Bucket;
+use pointer_abi::Kind;
+/// The baseline ledger lookup reserves all remaining gas with a minimum of 1,000.
+pub fn call(
+    pointers: [u64; 2],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

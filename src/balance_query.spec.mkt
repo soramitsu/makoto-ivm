@@ -1,0 +1,53 @@
+use quantity::Quantity;
+use transfer_input::Bucket;
+
+/// Result of validating and executing a FindAssetById for one invocation and one exact bucket.
+/// The ledger executor authenticates the World lookup and its authority. A missing global holding
+/// is distinct from a stored zero balance for item metering.
+pub enum Decision {
+    Value,
+    AbsentGlobal,
+    PermissionDenied,
+    DecodeError,
+    OutOfGas,
+}
+pub struct View {
+    attached: bool,
+    asked: bool,
+    answered: bool,
+    bucket: Bucket,
+    authority: [u8; 32],
+    budget: u64,
+    value: Quantity,
+    decision: Decision,
+}
+pub fn detached() -> View;
+pub fn attach() -> View;
+/// A request exists only after both guest operands have been authenticated.
+#[derive(Copy)]
+pub struct Request {
+    pub bucket: Bucket,
+    pub authority: [u8; 32],
+    pub reserved_gas: u64,
+}
+pub fn requested(view: &View) -> Option<Request>;
+pub fn attached(view: &View) -> bool;
+/// Answer the outstanding exact holder, definition, authority and reserved gas. AbsentGlobal
+/// requires an existing account and global definition with no holding. Its result is zero.
+pub fn answer(view: &mut View, request: Request, decision: Decision, value: Quantity) -> bool;
+pub enum Status {
+    Detached,
+    Pending,
+    Found,
+    AbsentGlobal,
+    Denied,
+    Invalid,
+    Unfunded,
+}
+pub fn get(
+    view: &mut View,
+    target: Bucket,
+    authority: [u8; 32],
+    budget: u64,
+    value: &mut Quantity,
+) -> Status;

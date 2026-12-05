@@ -1,0 +1,79 @@
+pub fn detached() -> View {
+    View {
+        attached: false,
+        asked: false,
+        answered: false,
+        authority: [0u8; 32],
+        budget: 0,
+        bucket: Bucket { holder: [0u8; 32], definition: [0u8; 16] },
+        value: quantity::zero(),
+        decision: Decision::DecodeError,
+    }
+}
+pub fn attach() -> View {
+    let mut view = detached();
+    view.attached = true;
+    view
+}
+pub fn attached(view: &View) -> bool {
+    view.attached
+}
+pub fn requested(view: &View) -> Option<Request> {
+    if view.asked && !view.answered {
+        Some(Request { bucket: view.bucket, authority: view.authority, reserved_gas: view.budget })
+    } else {
+        None
+    }
+}
+pub fn answer(view: &mut View, request: Request, decision: Decision, value: Quantity) -> bool {
+    if !view.asked
+        || view.answered
+        || view.bucket != request.bucket
+        || view.budget != request.reserved_gas
+        || view.authority != request.authority {
+        return false;
+    }
+    if decision == Decision::Value && !quantity::valid(value) {
+        return false;
+    }
+    if decision == Decision::AbsentGlobal && value != quantity::zero() {
+        return false;
+    }
+    view.decision = decision;
+    view.value = value;
+    view.answered = true;
+    true
+}
+pub fn get(
+    view: &mut View,
+    target: Bucket,
+    authority: [u8; 32],
+    budget: u64,
+    value: &mut Quantity,
+) -> Status {
+    if !view.attached {
+        return Status::Detached;
+    }
+    if !view.asked
+        || !view.answered
+        || view.bucket != target
+        || view.budget != budget
+        || view.authority != authority {
+        view.asked = true;
+        view.answered = false;
+        view.bucket = target;
+        view.budget = budget;
+        view.authority = authority;
+        return Status::Pending;
+    }
+    value = view.value;
+    view.asked = false;
+    view.answered = false;
+    match view.decision {
+        Decision::Value => Status::Found,
+        Decision::AbsentGlobal => Status::AbsentGlobal,
+        Decision::DecodeError => Status::Invalid,
+        Decision::PermissionDenied => Status::Denied,
+        Decision::OutOfGas => Status::Unfunded,
+    }
+}
