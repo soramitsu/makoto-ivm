@@ -112,6 +112,17 @@ pub fn write_join(
             i += 1;
         }
     }
+    finish_envelope(kind, &mut backing, dest, length)
+}
+
+pub fn finish_envelope(kind: Kind, backing: &mut [u8], dest: usize, length: usize) -> bool {
+    if dest > backing.len()
+        || backing.len() - dest < 39
+        || length > backing.len() - dest - 39
+        || length as u64 > 0xffffffff {
+        return false;
+    }
+    let start = dest + 7;
     let id = pointer_abi::type_id(kind);
     backing[dest] = (id >> 8) as u8;
     backing[dest + 1] = id as% u8;

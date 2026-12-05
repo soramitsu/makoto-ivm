@@ -77,7 +77,7 @@ fn check_machine(image: &[u8], length: usize, fields: &[u64; 16], bytes: &mut [u
     let full = length > 512;
     let low = baseline_memory::add_window(&mut space, 0x200000, if full { 65536usize } else { 160usize });
     let high = if full { true } else { baseline_memory::add_window(&mut space, 0x20ff80, 128) };
-    let heap = baseline_memory::add_window(&mut space, 0x100000, fields[3] as usize);
+    let heap = if fields[3] == 0 { true } else { baseline_memory::add_window(&mut space, 0x100000, fields[3] as usize) };
     if !low || !high || !heap { return false; }
     let mut host = baseline_host::start(if fields[3] > 256 { fields[3] as usize } else { 256 });
     let reserved = baseline_host::reserve_input(&mut host, fields[2] as usize);

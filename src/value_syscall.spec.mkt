@@ -30,3 +30,6 @@ pub fn write_join(
     backing: &mut [u8],
     dest: usize,
 ) -> bool;
+
+/// Set the header and digest around an already initialized payload at dest + 7.
+pub fn finish_envelope(kind: Kind, backing: &mut [u8], dest: usize, length: usize) -> bool;

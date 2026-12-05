@@ -131,3 +131,18 @@ pub fn signature_opcode(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+/// Identify the two baseline SM4-CCM host calls.
+pub fn handles_ccm(number: u32) -> bool;
+
+/// Quote, authenticate and execute SM4_CCM_SEAL or SM4_CCM_OPEN on r10..r14.
+pub fn sm4_ccm_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

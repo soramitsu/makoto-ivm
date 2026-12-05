@@ -43,7 +43,9 @@ def main():
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
-    parser.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
+    selected = parser.add_mutually_exclusive_group()
+    selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     args = parser.parse_args()
     root = args.iroha.resolve(strict=True)
     ivm = args.ivm_rlib.resolve(strict=True)
@@ -70,7 +72,7 @@ def main():
             cmd += ["--extern", f"{name}={path}"]
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
-        stock = subprocess.run([binary], capture_output=True)
+        stock = subprocess.run([binary, *(["--sm4-ccm"] if args.sm4_ccm else [])], capture_output=True)
         if stock.returncode:
             raise ValueError(stock.stderr.decode())
         wanted = int(stock.stderr.splitlines()[-1])

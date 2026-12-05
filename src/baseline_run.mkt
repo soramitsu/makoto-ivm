@@ -422,6 +422,7 @@ fn execute(
             }
             if !host_enabled
                 || (number != signature_syscall::NUMBER
+                    && !baseline_host::handles_ccm(number)
                     && !value_syscall::handles(number)
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
@@ -441,6 +442,24 @@ fn execute(
                     &view,
                 );
                 value
+            } else if baseline_host::handles_ccm(number) {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                ];
+                baseline_host::sm4_ccm_call(
+                    number,
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
             } else if number == signature_syscall::NUMBER {
                 let args = [argument, reg(&machine, 11), reg(&machine, 12), reg(&machine, 13)];
                 let verified = baseline_host::signature(

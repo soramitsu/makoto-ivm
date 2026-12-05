@@ -1060,3 +1060,237 @@ fn block_sysvars_use_the_supplied_context_and_charge_the_original_quote() {
     assert current.value == time.value && time.charge == 16 && current.charge == 16;
     assert h.fault == Failure::Clear && h.heap_used == 0 && h.input_used == 0;
 }
+
+pub fn handles_ccm(number: u32) -> bool {
+    number == 0x94 || number == 0x95
+}
+
+fn ccm_tag(
+    cipher: &sm4_ccm::Cipher,
+    aad: Value,
+    data: Value,
+    image: &[u8],
+    backing: &[u8],
+    opening: bool,
+) -> Option<[u8; 16]> {
+    let a = if aad.length == 0 { 0usize } else { aad.first + 7 };
+    let d = data.first + 7;
+    if aad.literal {
+        if data.literal {
+            return sm4_ccm::tag(&cipher, &image, a, &image, d, opening);
+        }
+        return sm4_ccm::tag(&cipher, &image, a, &backing, d, opening);
+    }
+    if data.literal {
+        return sm4_ccm::tag(&cipher, &backing, a, &image, d, opening);
+    }
+    sm4_ccm::tag(&cipher, &backing, a, &backing, d, opening)
+}
+
+fn copy_ccm_payload(data: Value, size: usize, image: &[u8], backing: &mut [u8], offset: usize) {
+    let first = data.first + 7;
+    // A later host allocation can overlap guest-preloaded INPUT. Preserve its
+    // complete initialized bytes while moving the payload to the result slot.
+    if !data.literal && offset > first && offset - first < size {
+        let mut remaining = size;
+        while remaining > 0
+            decreases remaining
+        {
+            remaining -= 1;
+            backing[offset + remaining] = backing[first + remaining];
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < size
+            decreases size - i
+        {
+            let byte = if data.literal { image[first + i] } else { backing[first + i] };
+            backing[offset + i] = byte;
+            i += 1;
+        }
+    }
+}
+
+pub fn sm4_ccm_call(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.fault = Failure::Clear;
+    if !handles_ccm(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let header = quoted_blob(args[0], true, &mut host, &space, &backing, &image, &view);
+    let mut key_blob = match header {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let header = quoted_blob(args[1], true, &mut host, &space, &backing, &image, &view);
+    let mut nonce_blob = match header {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let header = if args[2] == 0 {
+        Some(Value { type_id: 0, literal: false, first: 0, length: 0 })
+    } else {
+        quoted_blob(args[2], true, &mut host, &space, &backing, &image, &view)
+    };
+    let mut aad = match header {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let header = quoted_blob(args[3], true, &mut host, &space, &backing, &image, &view);
+    let mut data = match header {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let quote = 64 + aad.length as u64 + data.length as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut err = authenticate_value(&mut key_blob, args[0], &space, &backing);
+    if err == Failure::Clear {
+        err = authenticate_value(&mut nonce_blob, args[1], &space, &backing);
+    }
+    if err == Failure::Clear && args[2] != 0 {
+        err = authenticate_value(&mut aad, args[2], &space, &backing);
+    }
+    if err == Failure::Clear {
+        err = authenticate_value(&mut data, args[3], &space, &backing);
+    }
+    if err != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            err,
+            if err == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let width = if args[4] == 0 { 16u64 } else { args[4] };
+    let opening = number == 0x95;
+    if width < 4
+        || width > 16
+        || width % 2 != 0
+        || key_blob.length != 16
+        || nonce_blob.length < 7
+        || nonce_blob.length > 13
+        || (opening && data.length < width as usize) {
+        return effect(quote, true, 0);
+    }
+    let size = if opening { data.length - width as usize } else { data.length };
+    let mut key = [0u8; 16];
+    let mut nonce = [0u8; 13];
+    copy_blob(&mut key, key_blob, &backing, &image);
+    copy_blob(&mut nonce, nonce_blob, &backing, &image);
+    let cipher = match sm4_ccm::start(
+        &key,
+        &nonce,
+        nonce_blob.length,
+        aad.length,
+        size,
+        width as usize,
+    ) {
+        Some(c) => c,
+        None => {
+            return effect(quote, true, 0);
+        }
+    };
+    let tag = match ccm_tag(&cipher, aad, data, &image, &backing, opening) {
+        Some(t) => t,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if opening {
+        let tag_at = data.first + 7 + size;
+        let valid = if data.literal {
+            sm4_ccm::verify_tag(&cipher, &tag, &image, tag_at)
+        } else {
+            sm4_ccm::verify_tag(&cipher, &tag, &backing, tag_at)
+        };
+        if !valid {
+            return effect(quote, true, 0);
+        }
+    }
+    let result_len = if opening { size } else { size + width as usize };
+    let reserved = slot(result_len + 39, &mut host, &space, &backing);
+    let place = match reserved {
+        Some(p) => p,
+        None => {
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { quote }, false, 0);
+        }
+    };
+    let start = place.dest + 7;
+    copy_ccm_payload(data, size, &image, &mut backing, start);
+    let transformed = sm4_ccm::apply_keystream(&cipher, &mut backing, start);
+    assert transformed;
+    if !opening {
+        let mut i: usize = 0;
+        while i < width as usize
+            decreases width as usize - i
+        {
+            backing[start + size + i] = tag[i];
+            i += 1;
+        }
+    }
+    let finished = value_syscall::finish_envelope(Kind::Blob, &mut backing, place.dest, result_len);
+    assert finished;
+    commit_slot(place, quote, &mut host)
+}
+
+#[test]
+fn sm4_ccm_checks_mutable_tlvs_after_quote_before_publishing_any_result() {
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 512);
+    let mut host = start(0);
+    let reserved = reserve_input(&mut host, 256);
+    assert mapped && reserved;
+    let mut bytes = [0u8; 512];
+    let mut encoded = [0u8; 56];
+    let key = [71u8; 16];
+    let nonce = [32u8; 12];
+    let n = pointer_abi::encode(Kind::Blob, &key, 16, &mut encoded);
+    assert n == Some(55);
+    let mut i: usize = 0;
+    while i < 55
+        decreases 55 - i
+    {
+        bytes[i] = encoded[i];
+        i += 1;
+    }
+    let written = pointer_abi::encode(Kind::Blob, &nonce, 12, &mut encoded);
+    assert written == Some(51);
+    i = 0;
+    while i < 51
+        decreases 51 - i
+    {
+        bytes[64 + i] = encoded[i];
+        i += 1;
+    }
+    bytes[114] ^= 1;
+    let original = bytes;
+    let view = baseline_image::raw(0);
+    let image = b"";
+    let args = [0x200000u64, 0x200040, 0, 0x200000, 4];
+    let low = sm4_ccm_call(0x94, args, 79, &mut host, &space, &mut bytes, &image, &view);
+    assert host.fault == Failure::OutOfGas && low.charge == 0 && bytes == original;
+    let failed = sm4_ccm_call(0x94, args, 80, &mut host, &space, &mut bytes, &image, &view);
+    assert host.fault == Failure::NoritoInvalid
+        && failed.charge == 80
+        && !failed.write_register
+        && bytes == original;
+    let used = input_used(&host);
+    assert used == 256;
+}

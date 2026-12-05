@@ -128,6 +128,12 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     if mutation == 12 {
                         assert_eq!(vm.register(5), u64::MAX);
                     }
+                    if mutation == 14 {
+                        assert_ne!(vm.register(5), 0);
+                    }
+                    if mutation == 15 {
+                        assert_eq!(vm.register(5), 0);
+                    }
                     if mutation == 13 {
                         assert_eq!(vm.register(5), 1_876_543_210_123);
                     }
@@ -215,6 +221,42 @@ fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>])
     }
     bytes
 }
+fn signed_ccm(
+    original: &[u8],
+    end: &[u32],
+    run: &mut impl FnMut(&[u8], u64, u64) -> io::Result<()>,
+) -> io::Result<()> {
+    let key = [0x35u8; 16];
+    let nonce = [0x62u8; 12];
+    let aad = b"chain context";
+    let plain = b"signed ledger contract";
+    let (mut ciphertext, tag) = iroha_crypto::Sm4Key::new(key)
+        .encrypt_ccm(&nonce, aad, plain, 8)
+        .unwrap();
+    ciphertext.extend(tag);
+    let mut damaged = ciphertext.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    for (call, source, expected) in [
+        (0x60000094, plain.as_slice(), 14),
+        (0x62000095, ciphertext.as_slice(), 14),
+        (0x62000095, damaged.as_slice(), 15),
+    ] {
+        let literals: Vec<_> = [key.as_slice(), nonce.as_slice(), aad.as_slice(), source]
+            .into_iter()
+            .map(|v| ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::Blob, v).unwrap())
+            .collect();
+        let mut words = vec![
+            0x20080c00, 0x340a0000, 0x340b0001, 0x340c0002, 0x340d0003, 0x200e0008, call,
+            0x20050a00, 0x200c0800,
+        ];
+        words.extend_from_slice(end);
+        let image = literal_workload(original, &words, &literals);
+        run(&image, 10000, expected)?;
+        run(&image, 60, 0)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let original = contract_artifact();
     let end = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
@@ -230,6 +272,12 @@ fn main() -> io::Result<()> {
         cases += 1;
         signed_case(image, gas, mutation, cases)
     };
+    if std::env::args().nth(1).as_deref() == Some("--sm4-ccm") {
+        signed_ccm(&original, &end, &mut run)?;
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     run(&original, 10_000, 0)?;
     if std::env::args().nth(1).as_deref() != Some("one") {
         for gas in [0, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 24, 25] {
@@ -281,6 +329,7 @@ fn main() -> io::Result<()> {
                 run(&image, budget, expected)?;
             }
         }
+        signed_ccm(&original, &end, &mut run)?;
         let publish_then_measure = [
             vec![0x340a0000, 0x600000e0, 0x62000077, 0x20050a00],
             end.to_vec(),
