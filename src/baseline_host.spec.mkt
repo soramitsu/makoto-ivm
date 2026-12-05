@@ -7,6 +7,8 @@ use pointer_abi::Kind;
 /// Invocation-owned state for the standalone default host. The caller supplies the published
 /// byte buffer; only the prefix ending at output_used is visible as committed host output.
 pub struct State {
+    authority: [u8; 32],
+    authority_bound: bool,
     block_height: u64,
     block_time_ms: u64,
     heap_ceiling: usize,
@@ -41,6 +43,13 @@ pub fn start(heap_ceiling: usize) -> State;
 
 /// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);
+
+/// Bind a transaction-authenticated Ed25519 authority to this invocation. A newly
+/// created standalone host has no ledger authority.
+pub fn set_ed25519_authority(host: &mut State, key: [u8; 32]);
+pub fn has_authority(host: &State) -> bool;
+/// A standalone SYSVAR_AUTHORITY returns null. GET_AUTHORITY requires the ledger host.
+pub fn handles_authority(number: u32, bound: bool) -> bool;
 
 /// Guest heap bytes owned by completed allocations.
 pub fn heap_used(host: &State) -> usize;

@@ -1,0 +1,106 @@
+use pointer_abi::Kind;
+use baseline_run::Stop;
+use baseline_host::Failure;
+use contract_binding::Binding;
+use contract_run::Stage;
+
+fn number() -> u64
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return u64::MAX;
+            }
+        };
+        n |= (b as u64) << ((8 * i) as u32);
+        i += 1;
+    }
+    n
+}
+
+fn fill(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn check(image: &[u8], size: usize, frame: &[u8], len: usize, signer: [u8; 32], sig: [u8; 64], hash: [u8; 32], caller: [u8; 32], gas: u64, expected: u64) -> bool {
+    let mut layout = baseline_memory::windowed_layout(gas, 256, false);
+    let heap = baseline_memory::add_window(&mut layout, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut layout, 0x200000, 320);
+    if !heap || !input { return false; }
+    let mut host = baseline_host::start(256);
+    baseline_host::set_ed25519_authority(&mut host, caller);
+    let mut vm = baseline_run::start_with_memory(gas, &layout);
+    let mut ram = [0u8; 336];
+    let mut out = [0u8; 1];
+    let selector = b"run";
+    let invocation = contract_run::run(&image, size, &frame, len, &signer, &sig, &hash, &selector, 3, &mut vm, &mut layout, &mut ram, &mut host, &mut out);
+    if expected == 1 { return invocation.stage == Stage::Execution && invocation.stop == Stop::OutOfGas; }
+    if expected == 2 { return invocation.stage == Stage::InvalidResult; }
+    if invocation.stage != Stage::Returned || !vm.halted || vm.gas != 0 || vm.registers[5] != 0x200000 || vm.registers[6] != 0x2000a0 { return false; }
+    let mut account = [0u8; 119];
+    let wrote = authority_account::encode(caller, &mut account);
+    let mut tlv = [0u8; 158];
+    let signed = pointer_abi::encode(Kind::AccountId, &account, 119, &mut tlv);
+    if wrote != Some(119) || signed != Some(158) { return false; }
+    let mut i: usize = 0;
+    while i < tlv.len() decreases tlv.len() - i {
+        if ram[16 + i] != tlv[i] || ram[176 + i] != tlv[i] { return false; }
+        i += 1;
+    }
+    true
+}
+fn main() -> u8 uses io {
+    let size = number() as usize;
+    let len = number() as usize;
+    let gas = number();
+    let mut image = [0u8; 2048];
+    let mut frame = [0u8; 1024];
+    let mut signer = [0u8; 32];
+    let mut sig = [0u8; 64];
+    let mut hash = [0u8; 32];
+    let mut caller = [0u8; 32];
+    if gas == 0 { return 1; }
+    let im = fill(&mut image, size);
+    let fr = fill(&mut frame, len);
+    let sk = fill(&mut signer, 32);
+    let sg = fill(&mut sig, 64);
+    let id = fill(&mut hash, 32);
+    let who = fill(&mut caller, 32);
+    let extra = read_byte();
+    if !im || !fr || !sk || !sg || !id || !who || extra != None { return 1; }
+    let positive = check(&image,size,&frame,len,signer,sig,hash,caller,gas,0);
+    let short = check(&image,size,&frame,len,signer,sig,hash,caller,gas-1,1);
+    // The registered manifest signer is normally the caller in this public corpus. Use
+    // an independent valid key for the negative test so decoding it is well-defined.
+    let seed = [0x4du8; 32];
+    let other = ed25519_dalek::public_key(&seed);
+    let foreign = check(&image,size,&frame,len,signer,sig,hash,other,gas,2);
+    if !positive { return 2; }
+    if !short { return 3; }
+    if !foreign { return 4; }
+    print_str("Exact gas, both typed caller pointers, underfunding and a different caller agree."); println();
+    0
+}

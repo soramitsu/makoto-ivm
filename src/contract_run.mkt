@@ -5,7 +5,7 @@ fn outcome(stage: Stage, stop: Stop) -> Outcome {
 // Restrict this owner to one straight-line region with one protected return. No instruction
 // can replace the host-owned result allocation, link, or stack pointer. Other contracts are
 // deferred without touching state until their own call frames or ledger host are supplied.
-fn body(image: &[u8], used: usize, region: Segment, words: usize) -> Stage {
+fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
     if at == used {
@@ -55,6 +55,7 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize) -> Stage {
                 && !baseline_host::handles_sm4_aead(n)
                 && !value_syscall::handles(n)
                 && !digest_syscall::handles(n)
+                && !baseline_host::handles_authority(n, authority)
                 && !baseline_host::handles(n) {
                 return Stage::RequiresHost;
             }
@@ -81,7 +82,7 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize) -> Stage {
 fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
     let image = [1u8, 0, 0, 75, 0, 1, 0, 72];
     let region = Segment { header: 0, first: 0, cycles: 0 };
-    let stage = body(&image, image.len(), region, 0);
+    let stage = body(&image, image.len(), region, 0, false);
     assert stage == Stage::Bytecode;
 }
 
@@ -216,7 +217,7 @@ fn execute(
         return outcome(Stage::Bytecode, Stop::FetchFault);
     }
     let region = baseline_image::segment(&view);
-    let admitted = body(&image, used, region, args.words);
+    let admitted = body(&image, used, region, args.words, baseline_host::has_authority(&host));
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
     }
@@ -468,10 +469,10 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
     let beyond = [16u8, 10, 5, 0x30, 0, 1, 0, 0x48];
     let replaced = [0u8, 10, 12, 0x20, 0, 0, 12, 0x31, 0, 1, 0, 0x48];
     let late = [0u8, 0, 5, 0x20, 0, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let a = body(&accepted, accepted.len(), region, 2);
-    let b = body(&beyond, beyond.len(), region, 2);
-    let c = body(&replaced, replaced.len(), region, 2);
-    let d = body(&late, late.len(), region, 2);
+    let a = body(&accepted, accepted.len(), region, 2, false);
+    let b = body(&beyond, beyond.len(), region, 2, false);
+    let c = body(&replaced, replaced.len(), region, 2, false);
+    let d = body(&late, late.len(), region, 2, false);
     assert a == Stage::Execution
         && b == Stage::Bytecode
         && c == Stage::Bytecode

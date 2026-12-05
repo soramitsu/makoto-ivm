@@ -86,6 +86,9 @@ Run `conformance/compare_contracts.py --arguments` with the same Iroha, stock IV
 
 The invocation owner binds block height and deterministic time in milliseconds with `baseline_host::set_block_context`. Signed contracts and standalone programs read these values via `SYSVAR_BLOCK_HEIGHT`, `SYSVAR_BLOCK_TIME_MS` and `CURRENT_TIME_MS`. Each scalar read reserves 16 gas in addition to the instruction price. An unset context supplies zero for both fields.
 
+For an authenticated single-Ed25519 caller, `baseline_host::set_ed25519_authority` binds the signed key before execution. `GET_AUTHORITY` and `SYSVAR_AUTHORITY` each allocate a separate host-owned TLV containing the complete canonical domainless AccountId frame. Both reserve 135 gas plus the instruction price for this controller. The signed differential compares both handles with a typed account literal, checks the exact gas boundary, and exercises a different valid caller. [Authority conformance](conformance/authority/compare.py)
+
+
 ## SM4 authenticated encryption host calls
 
 A signed baseline contract or generic image can call `SM4_CCM_SEAL` and `SM4_CCM_OPEN` with ordinary Blob pointers in r10–r13 and the tag selector in r14. The host charges 64 plus the AAD and data byte lengths. It authenticates both writable guest memory and admitted literal data before allocating the result. Sealing appends the selected tag to the ciphertext. Opening returns a plaintext Blob after successful authentication. Invalid key, nonce, tag width or authentication returns zero. Invalid pointer envelopes raise the stock fault. The registry and access checks for an invoking ledger remain with the contract execution owner.

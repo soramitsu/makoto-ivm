@@ -424,6 +424,7 @@ fn execute(
                 || (number != signature_syscall::NUMBER
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
+                    && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;

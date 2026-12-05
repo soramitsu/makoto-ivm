@@ -1,5 +1,7 @@
 pub fn start(heap_ceiling: usize) -> State {
     State {
+        authority: [0u8; 32],
+        authority_bound: false,
         block_height: 0,
         block_time_ms: 0,
         heap_ceiling: heap_ceiling,
@@ -15,6 +17,37 @@ pub fn start(heap_ceiling: usize) -> State {
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64) {
     host.block_height = height;
     host.block_time_ms = time_ms;
+}
+
+pub fn set_ed25519_authority(host: &mut State, key: [u8; 32]) {
+    host.authority = key;
+    host.authority_bound = true;
+}
+pub fn has_authority(host: &State) -> bool {
+    host.authority_bound
+}
+pub fn handles_authority(number: u32, bound: bool) -> bool {
+    number == 0x010023 || (bound && number == 0xa4)
+}
+
+fn authority_result(budget: u64, host: &mut State, space: &Layout, backing: &mut [u8]) -> Effect {
+    host.fault = Failure::Clear;
+    if !host.authority_bound {
+        if budget < 16 { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+        return effect(16, true, 0);
+    }
+    let key = host.authority;
+    // CoreHost charges 16 plus the complete canonical AccountId frame. The bounded
+    // controller is the signed Ed25519 key in the stock Single controller variant.
+    let charge: u64 = 135;
+    if budget < charge { return pointer_failure(&mut host, Failure::OutOfGas, 0); }
+    let mut account = [0u8; 119];
+    let encoded = authority_account::encode(key, &mut account);
+    if encoded != Some(119) { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    let mut envelope = [0u8; 158];
+    let wrapped = pointer_abi::encode(Kind::AccountId, &account, 119, &mut envelope);
+    if wrapped != Some(158) { return pointer_failure(&mut host, Failure::Workspace, 0); }
+    publish_bytes(&envelope, 0, 158, charge, &mut host, &space, &mut backing)
 }
 
 pub fn input_used(host: &State) -> usize {
@@ -602,6 +635,9 @@ pub fn invoke_image(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    if handles_authority(number, has_authority(&host)) {
+        return authority_result(budget, &mut host, &space, &mut backing);
+    }
     if digest_syscall::handles(number) {
         return hash_blob(number, argument, budget, &mut host, &space, &mut backing, &image, &view);
     }
@@ -1391,4 +1427,24 @@ fn sm4_ccm_checks_mutable_tlvs_after_quote_before_publishing_any_result() {
         && bytes == original;
     let used = input_used(&host);
     assert used == 256;
+}
+
+#[test]
+fn signed_authority_reserves_exact_gas_and_publishes_distinct_typed_handles() {
+    let mut space = baseline_memory::windowed_layout(500, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 320);
+    let mut store = [0u8; 320];
+    let mut host = start(0);
+    let absent = authority_result(16, &mut host, &space, &mut store);
+    let bound = has_authority(&host);
+    assert mapped && !bound && absent.value == 0 && absent.charge == 16;
+    set_ed25519_authority(&mut host, [0x54u8; 32]);
+    let short = authority_result(134, &mut host, &space, &mut store);
+    assert host.fault == Failure::OutOfGas && !short.write_register && short.charge == 0 && store == [0u8; 320];
+    let first = authority_result(135, &mut host, &space, &mut store);
+    let again = authority_result(135, &mut host, &space, &mut store);
+    assert first.charge == 135 && again.charge == 135 && first.value == 0x200000 && again.value == 0x2000a0;
+    let typed = pointer_abi::open(&store, 158);
+    let good = match typed { Some(v) => v.kind == Kind::AccountId && v.length == 119, None => false };
+    assert good && store[63] == 0x54 && store[125] == 0x54;
 }
