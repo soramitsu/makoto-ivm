@@ -274,25 +274,57 @@ pub fn path(regs: &[u64; 256], index: usize, depth: u32, cache: &mut Cache) -> P
         while j < width
             decreases width - j
         {
-            if ((changed >> ((j * 2) as u32)) & 3) != 0 {
-                let n = width - 1 + j;
-                let left = 2 * n + 1;
-                let flag = 1u64 << (n as u32);
-                if ((cache.occupied >> (left as u32)) & 3) == 0 {
-                    cache.occupied &= !flag;
-                } else {
-                    let l = value(&cache, left, level);
-                    let r = value(&cache, left + 1, level);
-                    let mut bytes = [0u8; 64];
-                    write_hash(&mut bytes, 0, &l);
-                    write_hash(&mut bytes, 32, &r);
-                    let h = marked(&bytes);
-                    write_hash(&mut cache.nodes, n * 32, &h);
-                    cache.occupied |= flag;
+            // Coalesce two ready parents when both have present children.
+            // Sparse updates continue to touch just the affected branch.
+            let n = width - 1 + j;
+            let left = 2 * n + 1;
+            let changes = changed >> ((j * 2) as u32);
+            let live = cache.occupied >> (left as u32);
+            if j + 1 < width
+                && (changes & 3) != 0
+                && (changes & 12) != 0
+                && (live & 3) != 0
+                && (live & 12) != 0 {
+                let mut pairs = [0u8; 128];
+                let mut sums = [0u8; 64];
+                let mut k = 0usize;
+                while k < 4
+                    decreases 4 - k
+                {
+                    let h = value(&cache, left + k, level);
+                    write_hash(&mut pairs, 32 * k, &h);
+                    k += 1;
                 }
-                parents |= 1u32 << (j as u32);
+                let hashed = sha2::digest_many_64(&pairs, &mut sums);
+                assert hashed;
+                sums[31] |= 1;
+                sums[63] |= 1;
+                let a = read_hash(&sums, 0);
+                let b = read_hash(&sums, 32);
+                write_hash(&mut cache.nodes, 32 * n, &a);
+                write_hash(&mut cache.nodes, 32 * (n + 1), &b);
+                cache.occupied |= 3u64 << (n as u32);
+                parents |= 3u32 << (j as u32);
+                j += 2;
+            } else {
+                if ((changed >> ((j * 2) as u32)) & 3) != 0 {
+                    let flag = 1u64 << (n as u32);
+                    if ((cache.occupied >> (left as u32)) & 3) == 0 {
+                        cache.occupied &= !flag;
+                    } else {
+                        let l = value(&cache, left, level);
+                        let r = value(&cache, left + 1, level);
+                        let mut bytes = [0u8; 64];
+                        write_hash(&mut bytes, 0, &l);
+                        write_hash(&mut bytes, 32, &r);
+                        let h = marked(&bytes);
+                        write_hash(&mut cache.nodes, n * 32, &h);
+                        cache.occupied |= flag;
+                    }
+                    parents |= 1u32 << (j as u32);
+                }
+                j += 1;
             }
-            j += 1;
         }
         level += 1;
         changed = parents;

@@ -222,6 +222,34 @@ fn subtree(
             return Some(empty_hash(level));
         }
     }
+    // Four complete leaves in the immutable code segment have two
+    // independent parents. Partial and unmapped regions use the general walk.
+    if level == 2 && source[1] == 1 && source[0] - address >= 128 {
+        let mut children = [0u8; 128];
+        let mut chunk = [0u8; 32];
+        let mut parents = [0u8; 64];
+        let mut leaf = 0usize;
+        while leaf < 4
+            decreases 4 - leaf
+        {
+            let start = header + address + 32 * leaf;
+            let mut i = 0usize;
+            while i < 32
+                decreases 32 - i
+            {
+                chunk[i] = image[start + i];
+                i += 1;
+            }
+            let h = if chunk == [0u8; 32] { empty_hash(0) } else { marked(&chunk) };
+            put_hash(&mut children, leaf, &h);
+            leaf += 1;
+        }
+        let hashed = sha2::digest_many_64(&children, &mut parents);
+        assert hashed;
+        parents[31] |= 1;
+        parents[63] |= 1;
+        return Some(marked(&parents));
+    }
     if level == 0 {
         let mut leaf = [0u8; 32];
         let mut i = 0usize;
