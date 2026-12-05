@@ -1,0 +1,26 @@
+use ledger_policy::Lookup;
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+use value_syscall::Value;
+use literal_admission::LiteralStatus;
+use byteorder::Endian;
+use asset_amount_isi::Kind;
+use asset_amount_isi::Instruction;
+use transfer_input::Bucket;
+
+/// Quote all four required nominal pointers and nonzero r14 before reserving 180.
+/// Decode in register order, then consult the latest authenticated definition policy.
+/// A global definition ignores an already validated dataspace. A restricted definition
+/// requires its explicit r14; dataspace zero and a missing pointer have distinct meanings.
+pub fn call(
+    pointers: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

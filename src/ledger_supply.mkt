@@ -1,0 +1,202 @@
+pub fn handles(number: u32) -> bool {
+    number == 0x22 || number == 0x23
+}
+
+pub fn definition(data: &[u8], at: usize, length: usize) -> Option<[u8; 16]> {
+    if length != 72 || at > data.len() || length > data.len() - at {
+        return None;
+    }
+    let id = match transfer_input::asset(&data, Span { start: at + 40, end: at + 72 }) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut canonical = [0u8; 72];
+    let mut i: usize = 40;
+    while i < 72
+        decreases 72 - i
+    {
+        canonical[i] = data[at + i];
+        i += 1;
+    }
+    let schema = [132u8, 79, 74, 205, 90, 125, 79, 48, 9, 170, 88, 139, 160, 138, 50, 15];
+    let sealed = frame::seal_frame(&mut canonical, &schema, Layout::Compact, 1, 72);
+    if sealed != Some(72) {
+        return None;
+    }
+    i = 0;
+    while i < 40
+        decreases 40 - i
+    {
+        if data[at + i] != canonical[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(id)
+}
+
+pub fn amount(data: &[u8], at: usize, length: usize) -> Option<Quantity> {
+    let mut parsed = int_operand::zero_int();
+    let mut scale = 0u32;
+    let mut meter = OperandGas {
+        used: 0,
+        charges: [0u64; 5],
+        pointer_fault: 0,
+        exhausted_phase: 255,
+    };
+    let decoded = numeric_reader::decode_frame(
+        16,
+        &data,
+        at,
+        length,
+        u64::MAX,
+        &mut meter,
+        &mut parsed,
+        &mut scale,
+    );
+    if !decoded {
+        return None;
+    }
+    Some(Quantity { magnitude: parsed.magnitude, scale: scale })
+}
+
+pub fn call(
+    number: u32,
+    pointers: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !handles(number)
+        || !ledger_instruction::enabled(&host.ledger)
+        || ledger_instruction::pending(&host.ledger) {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut quote = 4096u64 + 4 * (65536 + 32768);
+    let mut account_header: Option<Value> = None;
+    let mut definition_header: Option<Value> = None;
+    let mut amount_header: Option<Value> = None;
+    let mut i: usize = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let v = baseline_host::quoted_value(
+            pointers[i],
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        if host.fault == Failure::Workspace {
+            return baseline_host::effect(0, false, 0);
+        }
+        if i == 0 {
+            account_header = v;
+        } else if i == 1 {
+            definition_header = v;
+        } else {
+            amount_header = v;
+        }
+        match v {
+            Some(raw) => {
+                quote += 64 * raw.length as u64;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    if budget < quote {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let kinds = [1u16, 2, 16];
+    let mut holder = [0u8; 32];
+    let mut asset = [0u8; 16];
+    let mut qty = quantity::zero();
+    let mut frame_bytes: usize = 0;
+    i = 0;
+    while i < 3
+        decreases 3 - i
+    {
+        let header = if i == 0 {
+            account_header
+        } else if i == 1 {
+            definition_header
+        } else {
+            amount_header
+        };
+        let mut v = match header {
+            Some(raw) => raw,
+            None => {
+                return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+            }
+        };
+        let valid = baseline_host::authenticate_value(&mut v, pointers[i], &space, &backing);
+        if valid == Failure::Workspace {
+            return baseline_host::pointer_failure(&mut host, valid, 0);
+        }
+        if valid != Failure::Clear || v.type_id != kinds[i] {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+        let at = v.first + 7;
+        if i == 0 {
+            let parsed = if v.literal {
+                account_frame_cache::decode(&mut host.accounts, &image, at, v.length, &mut holder)
+            } else {
+                account_frame_cache::decode(&mut host.accounts, &backing, at, v.length, &mut holder)
+            };
+            if parsed == LiteralStatus::UnsupportedPayload {
+                return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+            }
+            if parsed != LiteralStatus::Checked {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+            }
+        } else if i == 1 {
+            let parsed = if v.literal {
+                definition(&image, at, v.length)
+            } else {
+                definition(&backing, at, v.length)
+            };
+            asset = match parsed {
+                Some(id) => id,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+                }
+            };
+        } else {
+            let parsed = if v.literal {
+                amount(&image, at, v.length)
+            } else {
+                amount(&backing, at, v.length)
+            };
+            qty = match parsed {
+                Some(q) => q,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, quote);
+                }
+            };
+            frame_bytes = v.length;
+        }
+        i += 1;
+    }
+    let instruction = Instruction {
+        kind: if number == 0x22 { Kind::Mint } else { Kind::Burn },
+        asset: Bucket { holder: holder, definition: asset },
+        amount: qty,
+        recipient: holder,
+    };
+    // Canonical InstructionBox size plus the stock per-item charge. The only variable
+    // field in this controller projection is the signed mantissa of the quantity.
+    let retained = 262 + (frame_bytes - 45) as u64;
+    let ok = ledger_instruction::retain_asset(&mut host.ledger, instruction, retained);
+    if !ok {
+        return baseline_host::pointer_failure(&mut host, Failure::HostOutputBudgetExceeded, quote);
+    }
+    host.fault = Failure::Clear;
+    baseline_host::effect(asset_amount_isi::gas(instruction), false, 0)
+}

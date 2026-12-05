@@ -1,0 +1,340 @@
+use ledger_policy::Policy;
+use program_header::Metadata;
+use program_header::Profile;
+use baseline_run::Stop;
+use baseline_host::Failure;
+use ledger_instruction::OutputFault;
+use asset_amount_isi::Kind;
+
+fn word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        value |= (b as u64) << (8 * i);
+        i += 1;
+    }
+    Some(value)
+}
+fn field(n: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(n);
+}
+fn check(op: u32, row: [u64; 10]) -> bool
+    uses io
+{
+    let mut backing = [0u8; 912];
+    let mut i: usize = 0;
+    while i < 896
+        decreases 896 - i
+    {
+        backing[i] = match read_byte() {
+            Some(x) => x,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let before = backing;
+    let times = row[9] as usize;
+    if times == 0 || times > 2 {
+        return false;
+    }
+    let key = [
+        0x59u8,
+        0xc8,
+        0xa4,
+        0xda,
+        0x1e,
+        0xbb,
+        0x53,
+        0x80,
+        0xf7,
+        0x4a,
+        0xba,
+        0x51,
+        0xf5,
+        0x02,
+        0x71,
+        0x46,
+        0x52,
+        0xfd,
+        0xcc,
+        0xe9,
+        0x61,
+        0x1f,
+        0xaf,
+        0xb9,
+        0x90,
+        0x4e,
+        0x4a,
+        0x3c,
+        0x4d,
+        0x38,
+        0x27,
+        0x74,
+    ];
+    let mut host = baseline_host::start_ledger(0, key, row[7], row[8]);
+    if row[6] != 0 {
+        host.transfer_query = ledger_policy::attach(row[6] == 4);
+    }
+    let mut layout = baseline_memory::windowed_layout(100, 0, false);
+    let mapped = baseline_memory::add_window(&mut layout, 0x200000, 896);
+    let tail = baseline_memory::add_window(&mut layout, 0x20fff0, 16);
+    if !mapped || !tail {
+        return false;
+    }
+    let mut vm = baseline_run::start_with_memory(row[0], &layout);
+    vm.registers[10] = row[1];
+    vm.registers[11] = row[2];
+    vm.registers[12] = row[3];
+    vm.registers[13] = row[4];
+    vm.registers[14] = row[5];
+    vm.registers[200] = 0xbad;
+    let regs = vm.registers;
+    let mut image = [0u8; 61];
+    let meta = Metadata { major: 1, minor: 1, mode: 0, cycles: 0, abi_version: 1 };
+    let header = program_header::encode(Profile::BaselineAbiV1, meta, 0, &mut image);
+    if header != Some(49) {
+        return false;
+    }
+    i = 0;
+    while i < times
+        decreases times - i
+    {
+        image[49 + i * 4] = op as% u8;
+        image[52 + i * 4] = (op >> 24) as u8;
+        i += 1;
+    }
+    image[52 + times * 4] = 0x49;
+    let mut published = [0u8; 0];
+    let mut first: Option<ledger_instruction::TransferEffect> = None;
+    let mut second: Option<ledger_instruction::TransferEffect> = None;
+    let mut count: usize = 0;
+    let mut outcome = baseline_run::run_image(
+        &image,
+        53 + 4 * times,
+        &mut vm,
+        &mut layout,
+        &mut backing,
+        &mut host,
+        &mut published,
+        8,
+    );
+    let request = ledger_policy::requested(&host.transfer_query);
+    match request {
+        Some(wanted) => {
+            if outcome.stop != Stop::HostFault
+                || host.fault != Failure::SchemaUnavailable
+                || vm.gas != row[0]
+                || vm.pc != 0
+                || vm.cycles != 0
+                || ledger_instruction::pending(&host.ledger)
+                || vm.registers != regs
+                || backing != before {
+                return false;
+            }
+            let id = [1u8, 2, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16];
+            let policy = if wanted != id {
+                Policy::Missing
+            } else if row[6] == 2 {
+                Policy::DataspaceRestricted
+            } else {
+                Policy::Global
+            };
+            ledger_policy::bind(&mut host.transfer_query, wanted, policy);
+            outcome = baseline_run::run_image(
+                &image,
+                53 + 4 * times,
+                &mut vm,
+                &mut layout,
+                &mut backing,
+                &mut host,
+                &mut published,
+                8,
+            );
+        }
+        None => {}
+    }
+    while outcome.stop == Stop::InstructionReady && count < 2
+        decreases 2 - count
+    {
+        let pc = vm.pc;
+        let gas = vm.gas;
+        let waiting = baseline_run::run_image(
+            &image,
+            53 + 4 * times,
+            &mut vm,
+            &mut layout,
+            &mut backing,
+            &mut host,
+            &mut published,
+            8,
+        );
+        if waiting.stop != Stop::InstructionReady || vm.gas != gas || vm.pc != pc {
+            return false;
+        }
+        let wrong = ledger_instruction::take_asset(&mut host.ledger);
+        if wrong != None {
+            return false;
+        }
+        let next = ledger_instruction::take_transfer(&mut host.ledger);
+        if next == None {
+            return false;
+        }
+        if count == 0 {
+            first = next;
+        } else {
+            second = next;
+        }
+        count += 1;
+        outcome = baseline_run::run_image(
+            &image,
+            53 + 4 * times,
+            &mut vm,
+            &mut layout,
+            &mut backing,
+            &mut host,
+            &mut published,
+            8,
+        );
+    }
+    let status = if outcome.stop == Stop::Halted {
+        0u64
+    } else if outcome.stop == Stop::OutOfGas {
+        1u64
+    } else if outcome.stop == Stop::HostFault && host.fault == Failure::NoritoInvalid {
+        2u64
+    } else if outcome.stop == Stop::HostFault && host.fault == Failure::DecodeError {
+        3u64
+    } else if outcome.stop == Stop::HostFault && host.fault == Failure::HostOutputBudgetExceeded {
+        if host.ledger.fault == OutputFault::Items { 4u64 } else { 5u64 }
+    } else if outcome.stop == Stop::HostFault && host.fault == Failure::PermissionDenied {
+        6u64
+    } else {
+        99u64
+    };
+    if vm.registers != regs
+        || backing != before
+        || baseline_host::input_used(&host) != 0
+        || baseline_host::heap_used(&host) != 0
+        || baseline_host::output_used(&host) != 0 {
+        return false;
+    }
+    print_uint(status);
+    field(vm.pc);
+    field(vm.gas);
+    field(vm.cycles);
+    field(host.ledger.attempted);
+    field(host.ledger.limit);
+    field(ledger_instruction::items(&host.ledger));
+    field(ledger_instruction::bytes(&host.ledger));
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let item = if i == 0 { first } else { second };
+        let e = match item {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if e.authority != key || e.instruction.kind != Kind::Transfer {
+            return false;
+        }
+        field(if e.scoped { 1u64 } else { 0u64 });
+        field(e.dataspace);
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            field(e.instruction.asset.holder[j] as u64);
+            j += 1;
+        }
+        j = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            field(e.instruction.recipient[j] as u64);
+            j += 1;
+        }
+        j = 0;
+        while j < 16
+            decreases 16 - j
+        {
+            field(e.instruction.asset.definition[j] as u64);
+            j += 1;
+        }
+        let mut digits = [0u8; 160];
+        let width = quantity::write_decimal(e.instruction.amount, &mut digits);
+        let n = match width {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        print_str(" ");
+        j = 0;
+        while j < n
+            decreases n - j
+        {
+            if digits[j] == 46 {
+                print_str(".");
+            } else {
+                print_uint((digits[j] - 48) as u64);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    println();
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut left = 1000000usize;
+    while left > 0
+        decreases left
+    {
+        let op = match word() {
+            Some(v) => v as u32,
+            None => {
+                return 0;
+            }
+        };
+        let mut row = [0u64; 10];
+        let mut i: usize = 0;
+        while i < 10
+            decreases 10 - i
+        {
+            row[i] = match word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            i += 1;
+        }
+        let ok = check(op, row);
+        if !ok {
+            return 2;
+        }
+        left -= 1;
+    }
+    3
+}

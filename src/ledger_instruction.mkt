@@ -1,3 +1,4 @@
+use asset_amount_isi::Kind;
 // Rust's counted SetParameter instruction is 82 bytes plus 64 retained bytes per item.
 const DEPTH_RECORD_BYTES: u64 = 146;
 
@@ -10,6 +11,16 @@ pub fn start(authority: [u8; 32], max_items: u64, max_bytes: u64) -> Queue {
         items: 0,
         bytes: 0,
         pending_depth: 0,
+        has_asset: false,
+        has_transfer: false,
+        scoped: false,
+        dataspace: 0,
+        asset: asset_amount_isi::Instruction {
+            kind: Kind::Mint,
+            asset: transfer_input::Bucket { holder: [0u8; 32], definition: [0u8; 16] },
+            amount: quantity::zero(),
+            recipient: [0u8; 32],
+        },
         fault: OutputFault::Clear,
         attempted: 0,
         limit: 0,
@@ -22,11 +33,15 @@ pub fn disabled() -> Queue {
     queue
 }
 
+pub fn owner(queue: &Queue) -> [u8; 32] {
+    queue.authority
+}
+
 pub fn enabled(queue: &Queue) -> bool {
     queue.enabled
 }
 pub fn pending(queue: &Queue) -> bool {
-    queue.pending_depth != 0
+    queue.pending_depth != 0 || queue.has_asset
 }
 pub fn items(queue: &Queue) -> u64 {
     queue.items
@@ -57,22 +72,85 @@ pub fn set_depth(queue: &mut Queue, raw: u64, available: u64) -> u64 {
     if raw == 0 {
         return price;
     }
-    // The counted instruction encoding has constant width for every nonzero u8.
-    if queue.max_bytes - queue.bytes < DEPTH_RECORD_BYTES {
+    let reserved = reserve_record(&mut queue, DEPTH_RECORD_BYTES);
+    if !reserved {
+        return available;
+    }
+    let depth = if raw > 255 { 255u8 } else { raw as u8 };
+    queue.pending_depth = depth;
+    price
+}
+
+fn reserve_record(queue: &mut Queue, retained_bytes: u64) -> bool {
+    if queue.max_bytes - queue.bytes < retained_bytes {
         queue.fault = OutputFault::Bytes;
         queue.limit = queue.max_bytes;
         queue.attempted = if queue.limit == u64::MAX { queue.limit } else { queue.limit + 1 };
-        return available;
+        return false;
     }
     if queue.items == queue.max_items {
         queue.fault = OutputFault::Items;
         queue.limit = queue.max_items;
         queue.attempted = if queue.limit == u64::MAX { queue.limit } else { queue.limit + 1 };
-        return available;
+        return false;
     }
-    let depth = if raw > 255 { 255u8 } else { raw as u8 };
-    queue.pending_depth = depth;
     queue.items += 1;
-    queue.bytes += DEPTH_RECORD_BYTES;
-    price
+    queue.bytes += retained_bytes;
+    true
+}
+
+pub fn retain_asset(
+    queue: &mut Queue,
+    instruction: asset_amount_isi::Instruction,
+    encoded_bytes: u64,
+) -> bool {
+    if queue.fault == OutputFault::Items || queue.fault == OutputFault::Bytes {
+        return false;
+    }
+    let funded = reserve_record(&mut queue, encoded_bytes);
+    if !funded {
+        return false;
+    }
+    queue.fault = OutputFault::Clear;
+    queue.asset = instruction;
+    queue.has_asset = true;
+    true
+}
+
+pub fn take_asset(queue: &mut Queue) -> Option<AssetEffect> {
+    if !queue.has_asset || queue.has_transfer {
+        return None;
+    }
+    queue.has_asset = false;
+    Some(AssetEffect { authority: queue.authority, instruction: queue.asset })
+}
+
+pub fn retain_transfer(
+    queue: &mut Queue,
+    instruction: asset_amount_isi::Instruction,
+    retained: u64,
+    scoped: bool,
+    dataspace: u64,
+) -> bool {
+    let accepted = retain_asset(&mut queue, instruction, retained);
+    if accepted {
+        queue.has_transfer = true;
+        queue.scoped = scoped;
+        queue.dataspace = if scoped { dataspace } else { 0 };
+    }
+    accepted
+}
+
+pub fn take_transfer(queue: &mut Queue) -> Option<TransferEffect> {
+    if !queue.has_transfer {
+        return None;
+    }
+    queue.has_transfer = false;
+    queue.has_asset = false;
+    Some(TransferEffect {
+        authority: queue.authority,
+        instruction: queue.asset,
+        scoped: queue.scoped,
+        dataspace: queue.dataspace,
+    })
 }

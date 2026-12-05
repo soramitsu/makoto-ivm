@@ -1,0 +1,56 @@
+pub fn empty() -> Cache {
+    Cache {
+        first: [0u8; 119],
+        second: [0u8; 119],
+        first_key: [0u8; 32],
+        second_key: [0u8; 32],
+        used: 0,
+        next_first: true,
+    }
+}
+
+pub fn decode(
+    cache: &mut Cache,
+    bytes: &[u8],
+    at: usize,
+    length: usize,
+    key: &mut [u8; 32],
+) -> LiteralStatus {
+    if at > bytes.len() || length > bytes.len() - at {
+        return LiteralStatus::InvalidPayload;
+    }
+    if length != 119 {
+        return literal_admission::single_account(&bytes, at, at + length, &mut key);
+    }
+    let mut frame = [0u8; 119];
+    let mut i: usize = 0;
+    while i < 119
+        decreases 119 - i
+    {
+        frame[i] = bytes[at + i];
+        i += 1;
+    }
+    if cache.used > 0 && cache.first == frame {
+        key = cache.first_key;
+        return LiteralStatus::Checked;
+    }
+    if cache.used > 1 && cache.second == frame {
+        key = cache.second_key;
+        return LiteralStatus::Checked;
+    }
+    let status = literal_admission::single_account(&frame, 0, 119, &mut key);
+    if status == LiteralStatus::Checked {
+        if cache.next_first {
+            cache.first = frame;
+            cache.first_key = key;
+        } else {
+            cache.second = frame;
+            cache.second_key = key;
+        }
+        cache.next_first = !cache.next_first;
+        if cache.used < 2 {
+            cache.used += 1;
+        }
+    }
+    status
+}

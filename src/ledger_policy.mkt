@@ -1,0 +1,73 @@
+pub fn detached() -> Query {
+    Query {
+        attached: false,
+        bound: false,
+        id: [0u8; 16],
+        policy: Policy::Missing,
+        requested: false,
+        request_id: [0u8; 16],
+        active_batch: false,
+    }
+}
+
+pub fn attach(active_batch: bool) -> Query {
+    let mut q = detached();
+    q.attached = true;
+    q.active_batch = active_batch;
+    q
+}
+
+pub fn bind(query: &mut Query, id: [u8; 16], policy: Policy) {
+    query.attached = true;
+    query.bound = true;
+    query.id = id;
+    query.policy = policy;
+    query.requested = false;
+}
+
+pub fn requested(query: &Query) -> Option<[u8; 16]> {
+    if query.requested { Some(query.request_id) } else { None }
+}
+
+pub fn in_batch(query: &Query) -> bool {
+    query.active_batch
+}
+pub fn resolve(query: &mut Query, id: [u8; 16]) -> Lookup {
+    if !query.attached {
+        return Lookup::Detached;
+    }
+    if !query.bound || query.id != id {
+        query.requested = true;
+        query.request_id = id;
+        return Lookup::Requested;
+    }
+    match query.policy {
+        Policy::Missing => Lookup::Missing,
+        Policy::Global => Lookup::Global,
+        Policy::DataspaceRestricted => Lookup::DataspaceRestricted,
+    }
+}
+
+#[test]
+fn policy_binding_is_specific_to_the_invocation_and_definition() {
+    let a = [1u8; 16];
+    let b = [2u8; 16];
+    let mut query = detached();
+    let no_state = resolve(&mut query, a);
+    assert no_state == Lookup::Detached;
+    query = attach(false);
+    let pending = resolve(&mut query, a);
+    let wanted_a = requested(&query);
+    assert pending == Lookup::Requested && wanted_a == Some(a);
+    bind(&mut query, a, Policy::DataspaceRestricted);
+    let scoped = resolve(&mut query, a);
+    let pending_other = resolve(&mut query, b);
+    let wanted_b = requested(&query);
+    assert scoped == Lookup::DataspaceRestricted
+        && pending_other == Lookup::Requested
+        && wanted_b == Some(b);
+    bind(&mut query, b, Policy::Missing);
+    let missing = resolve(&mut query, b);
+    let cleared = requested(&query);
+    assert missing == Lookup::Missing && cleared == None;
+}

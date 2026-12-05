@@ -1,0 +1,178 @@
+fn dataspace(data: &[u8], at: usize, length: usize) -> Option<u64> {
+    if at > data.len() || length > data.len() - at || length != 49 {
+        return None;
+    }
+    if literal_admission::dataspace_payload(&data, at, at + length) != LiteralStatus::Checked {
+        return None;
+    }
+    byteorder::read_uint(&data, at + 41, at + 49, 8, Endian::Little)
+}
+
+pub fn call(
+    pointers: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !ledger_instruction::enabled(&host.ledger) || ledger_instruction::pending(&host.ledger) {
+        return baseline_host::pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    if ledger_policy::in_batch(&host.transfer_query) {
+        return baseline_host::pointer_failure(&mut host, Failure::PermissionDenied, 0);
+    }
+    let count = if pointers[4] == 0 { 4usize } else { 5usize };
+    let kinds = [1u16, 1, 2, 16, 10];
+    let mut starts = [0usize; 5];
+    let mut lengths = [0usize; 5];
+    let mut literals = [false; 5];
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let raw = baseline_host::quoted_value(
+            pointers[i],
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        let v = match raw {
+            Some(value) => value,
+            None => {
+                return baseline_host::effect(0, false, 0);
+            }
+        };
+        if v.type_id != kinds[i] {
+            return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        starts[i] = v.first;
+        lengths[i] = v.length;
+        literals[i] = v.literal;
+        i += 1;
+    }
+    let fee = 180u64;
+    if budget < fee {
+        return baseline_host::pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut sender = [0u8; 32];
+    let mut recipient = [0u8; 32];
+    let mut id = [0u8; 16];
+    let mut qty = quantity::zero();
+    let mut ds = 0u64;
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut v = Value {
+            type_id: kinds[i],
+            first: starts[i],
+            length: lengths[i],
+            literal: literals[i],
+        };
+        let auth = baseline_host::authenticate_value(&mut v, pointers[i], &space, &backing);
+        if auth != Failure::Clear {
+            return baseline_host::pointer_failure(
+                &mut host,
+                auth,
+                if auth == Failure::Workspace { 0 } else { fee },
+            );
+        }
+        let at = v.first + 7;
+        if i < 2 {
+            let mut key = [0u8; 32];
+            let account = if v.literal {
+                account_frame_cache::decode(&mut host.accounts, &image, at, v.length, &mut key)
+            } else {
+                account_frame_cache::decode(&mut host.accounts, &backing, at, v.length, &mut key)
+            };
+            if account == LiteralStatus::UnsupportedPayload {
+                return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+            }
+            if account != LiteralStatus::Checked {
+                return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+            }
+            if i == 0 {
+                sender = key;
+            } else {
+                recipient = key;
+            }
+        } else if i == 2 {
+            let parsed = if v.literal {
+                ledger_supply::definition(&image, at, v.length)
+            } else {
+                ledger_supply::definition(&backing, at, v.length)
+            };
+            id = match parsed {
+                Some(value) => value,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+                }
+            };
+        } else if i == 3 {
+            let parsed = if v.literal {
+                ledger_supply::amount(&image, at, v.length)
+            } else {
+                ledger_supply::amount(&backing, at, v.length)
+            };
+            qty = match parsed {
+                Some(value) => value,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+                }
+            };
+        } else {
+            let parsed = if v.literal {
+                dataspace(&image, at, v.length)
+            } else {
+                dataspace(&backing, at, v.length)
+            };
+            ds = match parsed {
+                Some(value) => value,
+                None => {
+                    return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+                }
+            };
+        }
+        i += 1;
+    }
+    let lookup = ledger_policy::resolve(&mut host.transfer_query, id);
+    let scoped = match lookup {
+        Lookup::Detached => {
+            return baseline_host::pointer_failure(&mut host, Failure::PermissionDenied, fee);
+        }
+        Lookup::Requested => {
+            return baseline_host::pointer_failure(&mut host, Failure::SchemaUnavailable, 0);
+        }
+        Lookup::Missing => {
+            return baseline_host::pointer_failure(&mut host, Failure::DecodeError, fee);
+        }
+        Lookup::Global => false,
+        Lookup::DataspaceRestricted => true,
+    };
+    if scoped && count == 4 {
+        return baseline_host::pointer_failure(&mut host, Failure::NoritoInvalid, fee);
+    }
+    let instruction = Instruction {
+        kind: Kind::Transfer,
+        asset: Bucket { holder: sender, definition: id },
+        amount: qty,
+        recipient: recipient,
+    };
+    let retained = 346u64 + (lengths[3] - 45) as u64 + (if scoped { 11u64 } else { 0u64 });
+    let ok = ledger_instruction::retain_transfer(
+        &mut host.ledger,
+        instruction,
+        retained,
+        scoped,
+        ds,
+    );
+    if !ok {
+        return baseline_host::pointer_failure(&mut host, Failure::HostOutputBudgetExceeded, fee);
+    }
+    host.fault = Failure::Clear;
+    baseline_host::effect(fee, false, 0)
+}

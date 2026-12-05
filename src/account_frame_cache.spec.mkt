@@ -1,0 +1,21 @@
+use literal_admission::LiteralStatus;
+
+/// Two positive canonical AccountId frames per invocation. A cache hit checks every byte.
+/// Slot provenance and the guest TLV digest are authenticated independently for every call.
+pub struct Cache {
+    first: [u8; 119],
+    second: [u8; 119],
+    first_key: [u8; 32],
+    second_key: [u8; 32],
+    used: u8,
+    next_first: bool,
+}
+pub fn empty() -> Cache;
+/// Decode an exact prime-order single-Ed25519 account. Refusals do not populate this cache.
+pub fn decode(
+    cache: &mut Cache,
+    bytes: &[u8],
+    at: usize,
+    length: usize,
+    key: &mut [u8; 32],
+) -> LiteralStatus;

@@ -1,0 +1,35 @@
+/// Effective balance policy for a single exact definition in the invoking ledger view.
+pub enum Policy {
+    Missing,
+    Global,
+    DataspaceRestricted,
+}
+pub struct Query {
+    attached: bool,
+    bound: bool,
+    id: [u8; 16],
+    policy: Policy,
+    requested: bool,
+    request_id: [u8; 16],
+    active_batch: bool,
+}
+/// A generic CoreHost without an attached query view denies lookup.
+pub fn detached() -> Query;
+/// Bind the caller-owned authenticated view and active FastPQ batch status.
+/// The owner must resolve policy after preceding queued registrations/unregistrations.
+pub fn attach(active_batch: bool) -> Query;
+/// Bind exactly one authenticated definition response, including authenticated absence.
+pub fn bind(query: &mut Query, id: [u8; 16], policy: Policy);
+/// An attached view lacking the precise response suspends before spending guest gas.
+/// Read this ID, bind the answer for the same invocation and resume the instruction.
+pub fn requested(query: &Query) -> Option<[u8; 16]>;
+
+pub enum Lookup {
+    Detached,
+    Requested,
+    Missing,
+    Global,
+    DataspaceRestricted,
+}
+pub fn resolve(query: &mut Query, id: [u8; 16]) -> Lookup;
+pub fn in_batch(query: &Query) -> bool;

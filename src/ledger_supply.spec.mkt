@@ -1,0 +1,34 @@
+use baseline_host::State;
+use baseline_host::Effect;
+use baseline_host::Failure;
+use baseline_image::View;
+use payload::Layout;
+use value_syscall::Value;
+use literal_admission::LiteralStatus;
+use payload::Span;
+use numeric_reader::OperandGas;
+use quantity::Quantity;
+use asset_amount_isi::Instruction;
+use asset_amount_isi::Kind;
+use transfer_input::Bucket;
+
+/// Generic CoreHost MINT_ASSET and BURN_ASSET read AccountId, AssetDefinitionId, Quantity
+/// from r10..r12 in order. The quote counts structurally valid envelopes at those registers.
+/// On success the caller takes a typed global-bucket instruction before the guest resumes.
+/// The Ed25519 projection suspends other account controllers before consuming guest state.
+pub fn handles(number: u32) -> bool;
+pub fn call(
+    number: u32,
+    pointers: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &baseline_memory::Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Decode the canonical compact AssetDefinitionId frame for native asset effects.
+pub fn definition(data: &[u8], at: usize, length: usize) -> Option<[u8; 16]>;
+/// Decode one canonical, nonnegative Quantity frame for native asset effects.
+pub fn amount(data: &[u8], at: usize, length: usize) -> Option<Quantity>;
