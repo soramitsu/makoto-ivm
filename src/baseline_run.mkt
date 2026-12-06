@@ -1043,3 +1043,59 @@ fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
         && machine.gas == 200
         && machine.pc == 0;
 }
+
+#[test]
+fn a_refused_image_leaves_every_register_and_counter_unchanged() {
+    let meta = program_header::Metadata { major: 1, minor: 1, mode: 0, cycles: 0, abi_version: 1 };
+    let mut admitted = [0u8; 53];
+    let mut refused = [0u8; 57];
+    let a = program_header::encode(Profile::BaselineAbiV1, meta, 0, &mut admitted);
+    let r = program_header::encode(Profile::BaselineAbiV1, meta, 0, &mut refused);
+    admitted[52] = 0x49;
+    refused[52] = 0x49;
+    refused[53] = 0x50;
+    refused[56] = 0x60;
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let mut backing = [0u8; 1];
+    let mut published = [0u8; 1];
+    let mut host = baseline_host::start(0);
+    let mut machine = start_with_memory(100, &space);
+    machine.registers[10] = 0xa9;
+    let before = machine.registers;
+    let denied = run_image(
+        &refused,
+        57,
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        8,
+    );
+    assert a == Some(49) && r == Some(49);
+    assert !denied.loaded
+        && denied.stop == Stop::GenericSyscallNotAllowed
+        && machine.gas == 100
+        && machine.pc == 0
+        && machine.cycles == 0;
+    let mut k: usize = 0;
+    while k < 256
+        decreases 256 - k
+    {
+        assert machine.registers[k] == before[k];
+        k += 1;
+    }
+    let ran = run_image(
+        &admitted,
+        53,
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        8,
+    );
+    assert ran.loaded
+        && ran.stop == Stop::Halted
+        && machine.registers[31] == 0x300000 + space.stack_bytes as u64;
+}

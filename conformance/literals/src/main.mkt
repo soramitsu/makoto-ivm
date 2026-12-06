@@ -230,6 +230,7 @@ fn check_with_registry(
     }
     let mut vm = baseline_run::start_with_memory(fields[1], &space);
     vm.registers[10] = 0xa9;
+    let installed = vm.registers[31];
     let first = baseline_run::run_image(
         &image,
         length,
@@ -240,6 +241,14 @@ fn check_with_registry(
         &mut published,
         1,
     );
+    if !first.loaded {
+        // A refused image must leave the machine untouched. Rust installs the stack top only
+        // while loading an admitted image, so its refused VM still holds the fresh zero.
+        if vm.registers[31] != installed {
+            return false;
+        }
+        vm.registers[31] = 0;
+    }
     let mut stop = first.stop;
     if first.literal == LiteralStatus::Checked && stop == Stop::SliceComplete {
         let rest = baseline_run::run_image(
