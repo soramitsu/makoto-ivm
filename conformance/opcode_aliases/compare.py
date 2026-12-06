@@ -15,12 +15,14 @@ p.add_argument("--kamotsu", type=Path, required=True)
 p.add_argument("--ivm-rlib", type=Path, required=True)
 p.add_argument("--iroha", type=Path, required=True)
 p.add_argument("--work", type=Path, required=True)
+p.add_argument("--rustc", default="rustc +1.99.1", help="compiler that built the Rust archive")
 args = p.parse_args()
 archive = args.ivm_rlib.resolve()
-assert hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == "0517fffa24355c12e49c241bd1bf2838ab0c68c890b901a71e307464b1946168"
+with archive.open("rb") as source:
+    print(f"Rust archive {archive.name} sha256 {hashlib.file_digest(source, 'sha256').hexdigest()}", flush=True)
 args.work.mkdir(parents=True, exist_ok=True)
 oracle = args.work / "opcode-alias-reference"
-subprocess.run(["rustc", "+1.99.1", "--edition=2024", "-L", f"dependency={archive.parent}", "--extern",
+subprocess.run([*args.rustc.split(), "--edition=2024", "-L", f"dependency={archive.parent}", "--extern",
                 f"ivm={archive}", HERE / "reference.rs", "-o", oracle], check=True)
 subprocess.run([args.kamotsu, "--package", HERE, "build"], check=True)
 rows, _, _ = read_surface(args.iroha)

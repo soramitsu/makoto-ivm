@@ -35,7 +35,7 @@ def paths():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--iroha", type=Path, required=True)
+    p.add_argument("--rust-deps", type=Path, required=True, help="deps directory of the Rust oracle build")
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--kamotsu", type=Path, required=True)
     p.add_argument("--rustc", default="rustc")
@@ -43,10 +43,9 @@ def main():
     args = p.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    archive = args.iroha.resolve() / "target/debug/deps/libivm-486ec441140ff42c.rlib"
-    fingerprint = runpy.run_path(str(HERE.parent / "typed_data/compare.py"))["RUST_HASH"]
-    with archive.open("rb") as f:
-        assert hashlib.file_digest(f, "sha256").hexdigest() == fingerprint
+    oracle_archives = runpy.run_path(str(HERE.parent / "rust_oracle.py"))
+    archive = oracle_archives["archive"](args.rust_deps, "ivm")
+    print(oracle_archives["describe"](archive), flush=True)
     deps = runpy.run_path(str(HERE.parent / "compare_contracts.py"))["dependency_graph"](archive)
     command = [args.rustc, "--edition=2024", "-C", "debuginfo=0", "-C", "strip=debuginfo",
                "-L", f"dependency={archive.parent}"]

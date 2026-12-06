@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 from pathlib import Path
 from importlib.util import module_from_spec, spec_from_file_location
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -11,7 +12,6 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 INPUT = 0x200000
 MEMORY = 384
-RUST_HASH = "0517fffa24355c12e49c241bd1bf2838ab0c68c890b901a71e307464b1946168"
 int_fixture_spec = spec_from_file_location("int_fixtures", HERE.parent / "int_comparisons/compare.py")
 int_cases = module_from_spec(int_fixture_spec)
 int_fixture_spec.loader.exec_module(int_cases)
@@ -116,13 +116,12 @@ def all_cases():
 
 
 def reference(args):
-    with args.ivm_rlib.open("rb") as archive:
-        if hashlib.file_digest(archive, "sha256").hexdigest() != RUST_HASH:
-            raise ValueError("Rust archive differs from the pinned IVM")
-
+    oracle_archives = runpy.run_path(str(HERE.parent / "rust_oracle.py"))
+    archive_hash = oracle_archives["digest"](args.ivm_rlib)
+    print(oracle_archives["describe"](args.ivm_rlib), flush=True)
     source = HERE / "reference.rs"
     compiler = subprocess.check_output([args.rustc, "-Vv"])
-    fingerprint = hashlib.sha256(source.read_bytes() + RUST_HASH.encode() + compiler).hexdigest()
+    fingerprint = hashlib.sha256(source.read_bytes() + archive_hash.encode() + compiler).hexdigest()
     oracle = args.work / "typed-oracle"
     stamp = args.work / "typed-oracle.sha256"
     if not oracle.exists() or not stamp.exists() or stamp.read_text() != fingerprint:

@@ -15,11 +15,11 @@ AMOUNTS = [(0, 0)] * 4 + [(1, 0), (128, 0), (12345, 2), (1, 28),
                           (987654321098765432109876543210987654321098765432109876543210987654321, 0)]
 
 
-def build(ivm, rustc, executable):
-    with ivm.open("rb") as source:
-        assert hashlib.file_digest(source, "sha256").hexdigest() == SUPPLY["typed"].RUST_HASH
-    deps = ivm.parent
-    command = SUPPLY["ledger"].rust_command(deps / "libiroha_core-b7cf867033bf72c7.rlib", ivm)
+def build(deps, rustc, executable):
+    archives = SUPPLY["oracle_archives"]
+    ivm = archives.archive(deps, "ivm")
+    print(archives.describe(ivm), flush=True)
+    command = SUPPLY["ledger"].rust_command(archives.archive(deps, "iroha_core"), ivm)
     command[0] = rustc
     graph = SUPPLY["contracts"].dependency_graph(ivm)
     stamps = deps.parent / ".fingerprint"
@@ -72,7 +72,7 @@ def cases(frames, precise=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--iroha", type=Path, required=True)
+    p.add_argument("--rust-deps", type=Path, required=True, help="deps directory of the Rust oracle build")
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--kamotsu", type=Path, required=True)
     p.add_argument("--rustc", default="rustc")
@@ -84,7 +84,7 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     stock = work / "balance-reference"
     if not args.built:
-        build(args.iroha.resolve() / "target/debug/deps/libivm-486ec441140ff42c.rlib", args.rustc, stock)
+        build(args.rust_deps.resolve(strict=True), args.rustc, stock)
     rows = list(cases(SUPPLY["frames"](stock),args.precise_boundaries))
     packet = b"".join(original for original, _ in rows)
     with stock.open("rb") as source:

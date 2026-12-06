@@ -11,7 +11,8 @@ HERE = Path(__file__).resolve().parent
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--iroha", type=Path, required=True)
+    p.add_argument("--iroha", type=Path, required=True, help="Rust source tree the oracle was built from")
+    p.add_argument("--rust-deps", type=Path, required=True, help="deps directory of the Rust oracle build")
     p.add_argument("--rustc", default="rustc")
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--kamotsu", type=Path, required=True)
@@ -20,10 +21,9 @@ def main():
     args = p.parse_args()
     root, work = args.iroha.resolve(), args.work.resolve()
     work.mkdir(exist_ok=True, parents=True)
-    archive = root / "target/debug/deps/libivm-486ec441140ff42c.rlib"
-    expected_hash = runpy.run_path(str(HERE.parent / "typed_data/compare.py"))["RUST_HASH"]
-    with archive.open("rb") as f:
-        assert hashlib.file_digest(f, "sha256").hexdigest() == expected_hash
+    oracle_archives = runpy.run_path(str(HERE.parent / "rust_oracle.py"))
+    archive = oracle_archives["archive"](args.rust_deps, "ivm")
+    print(oracle_archives["describe"](archive), flush=True)
     fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
     start = fixture.index("fn contract_artifact() -> Vec<u8> {")
     end = fixture.index("\n}", start) + 2

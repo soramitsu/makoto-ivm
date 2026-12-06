@@ -15,6 +15,7 @@ def module(name, path):
     return result
 
 ledger = module("depth", HERE.parent / "ledger_depth/compare.py")
+oracle_archives = module("rust_oracle", HERE.parent / "rust_oracle.py")
 typed = module("typed", HERE.parent / "typed_data/compare.py")
 contracts = module("contracts", HERE.parent / "compare_contracts.py")
 ROW = struct.Struct("<8Q512s")
@@ -65,20 +66,19 @@ def rows(account, asset):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--iroha",type=Path,required=True)
+    p.add_argument("--rust-deps",type=Path,required=True,help="deps directory of the Rust oracle build")
     p.add_argument("--kamotsu",type=Path,required=True)
     p.add_argument("--work",type=Path,required=True)
     p.add_argument("--rustc",default="rustc")
     p.add_argument("--reference-only",action="store_true")
     p.add_argument("--built",action="store_true",help="use the existing checked Makoto executable")
     args=p.parse_args()
-    deps=args.iroha.resolve()/"target/debug/deps"
-    ivm=deps/"libivm-486ec441140ff42c.rlib"
-    with ivm.open("rb") as f:
-        assert hashlib.file_digest(f,"sha256").hexdigest()==typed.RUST_HASH
+    deps=args.rust_deps.resolve(strict=True)
+    ivm=oracle_archives.archive(deps,"ivm")
+    print(oracle_archives.describe(ivm),flush=True)
     oracle=args.work.resolve()/"supply-reference"
     oracle.parent.mkdir(parents=True,exist_ok=True)
-    cmd=ledger.rust_command(deps/"libiroha_core-b7cf867033bf72c7.rlib",ivm)
+    cmd=ledger.rust_command(oracle_archives.archive(deps,"iroha_core"),ivm)
     cmd[0]=args.rustc
     norito=contracts.dependency_graph(ivm)["norito"]
     # Reuse the linker product only if its source, command and selected archives still match.

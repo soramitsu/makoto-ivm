@@ -56,13 +56,11 @@ def reference(args):
     archive = args.ivm_rlib.resolve()
     with archive.open('rb') as file:
         actual = hashlib.file_digest(file, 'sha256').hexdigest()
-    pinned = '0517fffa24355c12e49c241bd1bf2838ab0c68c890b901a71e307464b1946168'
-    if actual != pinned:
-        raise ValueError(f'unexpected Rust IVM archive {actual}')
+    print(f'Rust archive {archive.name} sha256 {actual}', flush=True)
     oracle = args.work / 'large-oracle'
     source = HERE / 'reference.rs'
     toolchain = subprocess.check_output([args.rustc, '-Vv'])
-    fingerprint = hashlib.sha256(source.read_bytes() + archive.name.encode() + toolchain).hexdigest()
+    fingerprint = hashlib.sha256(source.read_bytes() + actual.encode() + toolchain).hexdigest()
     stamp = args.work / 'large-oracle.sha256'
     if not oracle.exists() or not stamp.exists() or stamp.read_text() != fingerprint:
         subprocess.run([

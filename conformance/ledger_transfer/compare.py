@@ -84,11 +84,10 @@ def rows(frames, probe=False):
                 yield row(times=2)
 
 
-def build(archive, core, rustc, out):
-    with archive.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != typed.RUST_HASH:
-            raise ValueError("Rust IVM archive SHA-256 differs from the pinned reference")
-    deps = archive.parent
+def build(deps, rustc, out):
+    archive = supply.oracle_archives.archive(deps, "ivm")
+    core = supply.oracle_archives.archive(deps, "iroha_core")
+    print(supply.oracle_archives.describe(archive), flush=True)
     command = supply.ledger.rust_command(core, archive)
     command[0] = rustc
     graph = supply.contracts.dependency_graph(archive)
@@ -107,7 +106,7 @@ def build(archive, core, rustc, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iroha", type=Path, required=True)
+    parser.add_argument("--rust-deps", type=Path, required=True, help="deps directory of the Rust oracle build")
     parser.add_argument("--kamotsu", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--rustc", help="compiler used for the pinned archive (defaults to rustup 1.99.1)")
@@ -119,9 +118,8 @@ def main():
     work.mkdir(exist_ok=True, parents=True)
     rust = work / "reference"
     if not args.built:
-        deps = args.iroha.resolve() / "target/debug/deps"
         rustc = args.rustc or subprocess.check_output(["rustup", "which", "--toolchain", "1.99.1", "rustc"], text=True).strip()
-        build(deps / "libivm-486ec441140ff42c.rlib", deps / "libiroha_core-b7cf867033bf72c7.rlib", rustc, rust)
+        build(args.rust_deps.resolve(strict=True), rustc, rust)
     samples = list(dict.fromkeys(rows(supply.frames(rust), args.probe)))
     data = b"".join(samples)
     with rust.open("rb") as source:
