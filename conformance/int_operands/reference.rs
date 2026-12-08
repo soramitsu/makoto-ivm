@@ -92,7 +92,7 @@ fn run(
     assert_eq!(read, memory);
     output.push(vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START);
     output.push(vm.alloc_heap(0).unwrap() - heap);
-    if (0x10104..=0x10106).contains(&number) && output[6] == 1 {
+    if (0x10104..=0x10109).contains(&number) && output[6] == 1 {
         let ptr = vm.register(10);
         let mut header = [0; 7];
         vm.load_bytes(ptr, &mut header).unwrap();

@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import dataclass
 import hashlib
+import random
 from pathlib import Path
 import struct
 import subprocess
@@ -58,6 +59,11 @@ class Row:
 
     def encode(self, image):
         return struct.pack("<10Q", self.number, self.gas, *self.regs, len(self.memory), self.reserve, self.heap) + self.memory + struct.pack("<Q",len(image)) + image
+
+
+def input_fees(value):
+    size = 44 + len(signed(value))
+    return [7, size, size + 32, 4 * ((size + 7) // 8), 4 * ((size - 40 + 7) // 8)]
 
 
 def cases():
@@ -140,10 +146,7 @@ def cases():
         for p in (24, 0x100000):
             add(op, 7, -9 if binary else None, p=p, q=24 if binary else 0)
         a, b = (1<<126), -9
-        n = {-1: 0, 4: -a, 5: a+b, 6: a-b}[op]
-        def input_fees(n):
-            size=44+len(signed(n))
-            return [7,size,size+32,4*((size+7)//8),4*((size-40+7)//8)]
+        n = {4: -a, 5: a+b, 6: a-b}[op]
         costs = [384, *input_fees(a)]
         if binary:
             costs += input_fees(b)
@@ -153,7 +156,53 @@ def cases():
             boundary+=stage
             for gas in [boundary-1, boundary]:
                 add(op, a, b if binary else None, gas=gas)
+    random_words = random.Random(731)
+    for op in (7, 8, 9):
+        for a, b in [(0,0), (1,0), (0,-1), (lo,-1), (lo,1), (hi,lo), (lo,lo), (hi,hi),
+                     (-11,3),(11,-3),(-11,-3),(1<<255,1<<256), (-(1<<255),1<<256),
+                     (1<<510,-2), (-(1<<510),-2)]:
+            for mode in (0, 1):
+                add(op, a, b, mode=mode)
+        for bits in range(1, 512, 16):
+            a = random_words.getrandbits(bits)
+            b = random_words.getrandbits(random_words.randrange(1,512))
+            add(op, a if bits%3 else -a, b if bits%5 else -b)
+        for bits in range(8,512,64):
+            a=1<<(bits-1)
+            for b in (a-1, a, a+1):
+                add(op,(b+19)*31,b)
+        add(op,3,0,mode=2,reserved=1)
+        add(op,3,0,mode=2)
+        add(op,7,3,p=24,q=0x100000+160)
+        for invalid in examples:
+            add(op,good,invalid,raw=True)
+        add(op,11,3,reserve=65536)
+        add(op,-11,3,reserve=65536,heap=320)
+        for a,b in [(1<<124,1<<68),(-13,3)]:
+            lhs=max(1,(abs(a).bit_length()+63)//64)
+            rhs=max(1,(abs(b).bit_length()+63)//64)
+            q=max(1,lhs-rhs+1)
+            work=lhs*rhs+2*(lhs+rhs) if op==7 else 2*lhs+rhs+2*rhs*q+2*(q+min(lhs,rhs))
+            trunc_q = (abs(a)//abs(b)) * (-1 if (a<0) != (b<0) else 1)
+            result = {7:a*b, 8:trunc_q, 9:a-trunc_q*b}[op]
+            costs=[384,*input_fees(a),*input_fees(b),4*work,4*max(1,(abs(result).bit_length()+64)//64),39+3*(44+len(signed(result))),1]
+            boundary=5
+            for stage in [0,*costs]:
+                boundary+=stage
+                for gas in [boundary-1,boundary]:
+                    add(op,a,b,gas=gas)
     return rows
+
+
+def runtime_rows(command, group, images):
+    data = struct.pack("<Q", len(group)) + b"".join(row.encode(images[row.number]) for row in group)
+    process = subprocess.run(command, input=data, capture_output=True)
+    if process.returncode == 0:
+        return process.stdout.splitlines()
+    if len(group) > 1 and b"more than 10000000 execution steps" in process.stderr:
+        middle = len(group) // 2
+        return runtime_rows(command, group[:middle], images) + runtime_rows(command, group[middle:], images)
+    raise RuntimeError(f"{command} failed on {len(group)} rows: {process.stderr.decode()}")
 
 
 def main():
@@ -178,14 +227,14 @@ def main():
                 group=rows[start:start+32]
                 data=struct.pack("<Q",len(group))+b"".join(row.encode(images[row.number]) for row in group)
                 expected=subprocess.check_output([oracle],input=data).splitlines()
-                got=subprocess.run(cmd,input=data,capture_output=True,check=True).stdout.splitlines()
+                got=runtime_rows(cmd,group,images)
                 for i,(a,b) in enumerate(zip(expected,got,strict=True)):
                     if a!=b:
                         row=group[i]
                         raise ValueError((backend,start+i,hex(row.number),row.gas,row.regs,a,b))
                     tag=a.split()[0]
                     statuses[tag]=statuses.get(tag,0)+1
-            assert all(str(code).encode() in statuses for code in (0,1,2,10,11,12,13,14,15,16,18,101,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
+            assert all(str(code).encode() in statuses for code in (0,1,2,10,11,12,13,14,15,16,18,101,103,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
             print(f"{len(rows)} original CoreHost/DefaultHost register, gas, phase, allocation, result-byte and refusal decisions matched {backend}.",flush=True)
 if __name__=="__main__":
     main()

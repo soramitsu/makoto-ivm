@@ -1853,7 +1853,7 @@ pub fn int_narrowing(number: u32) -> bool {
     number == 0x10102 || number == 0x10103
 }
 pub fn int_arithmetic(number: u32) -> bool {
-    number >= 0x10104 && number <= 0x10106
+    number >= 0x10104 && number <= 0x10109
 }
 pub fn int_read_call(number: u32) -> bool {
     int_narrowing(number) || (number >= 0x1010a && number <= 0x1010f)
@@ -2190,7 +2190,16 @@ pub fn calculate_ints(
         return effect(budget - remaining, false, 0);
     }
     let limbs = if lhs.limbs >= rhs.limbs { lhs.limbs } else { rhs.limbs };
-    let fee = match int_domain::additive_fee(limbs) {
+    let division = number == 0x10108 || number == 0x10109;
+    if division && numeric_frame::is_zero_int(&rhs) {
+        return int_fault(3, args[4], budget - remaining, &mut host);
+    }
+    let quote = if number >= 0x10107 {
+        int_domain::mul_div_fee(lhs.limbs, rhs.limbs, division)
+    } else {
+        int_domain::additive_fee(limbs)
+    };
+    let fee = match quote {
         Some(v) => v,
         None => {
             return pointer_failure(&mut host, Failure::Workspace, 0);
@@ -2200,7 +2209,11 @@ pub fn calculate_ints(
     if !funded {
         return effect(budget - remaining, false, 0);
     }
-    let calculated = if binary {
+    let calculated = if division {
+        numeric_frame::divide_int(&lhs, &rhs, number == 0x10109)
+    } else if number == 0x10107 {
+        numeric_frame::multiply_int(&lhs, &rhs)
+    } else if binary {
         numeric_frame::add_int(&lhs, &rhs, number == 0x10106)
     } else {
         numeric_frame::negate_int(&lhs)
