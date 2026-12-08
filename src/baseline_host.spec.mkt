@@ -51,6 +51,12 @@ pub struct StagedGas {
     pub exhausted_phase: u8,
 }
 
+/// EXIT preserves the public status word in r10. ABORT ends the invocation with AssertionFailed.
+/// Both retire after the five-gas instruction and sixteen-gas host charges are funded.
+pub const EXIT: u32 = 1;
+pub const ABORT: u32 = 2;
+pub fn terminates(number: u32) -> bool;
+
 pub const INT_FROM_I64: u32 = 0x010100;
 pub const INT_FROM_U64: u32 = 0x010101;
 /// Return true for the baseline scalar-to-Int constructors that publish r10 and clear r11.

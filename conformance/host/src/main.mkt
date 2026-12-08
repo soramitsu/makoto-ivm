@@ -30,6 +30,9 @@ fn number() -> u64
 }
 
 fn status(s: Stop, host_fault: Failure) -> u64 {
+    if s == Stop::AssertionFailed {
+        return 21;
+    }
     if s == Stop::HostFault && host_fault == Failure::NoritoInvalid {
         return 20;
     }

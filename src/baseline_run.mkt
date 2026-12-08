@@ -7,6 +7,7 @@ pub fn start(gas: u64) -> Machine {
         gas: gas,
         cycles: 0,
         halted: false,
+        assertion_failed: false,
         vector_length: 4,
         fault_vector_length: 0,
     }
@@ -20,6 +21,13 @@ fn store(m: &mut Machine, index: usize, value: u64) {
     if index != 0 {
         m.registers[index] = value;
     }
+}
+
+fn slice_status(machine: &Machine) -> Stop {
+    if machine.assertion_failed {
+        return Stop::AssertionFailed;
+    }
+    if machine.halted { Stop::Halted } else { Stop::SliceComplete }
 }
 
 fn magnitude(v: u64) -> u64 {
@@ -378,7 +386,7 @@ fn execute(
         decreases left
     {
         if machine.halted {
-            return Stop::Halted;
+            return slice_status(&machine);
         }
         if machine.pc == used as u64 {
             return Stop::MissingHalt;
@@ -419,8 +427,10 @@ fn execute(
                 return Stop::OutOfGas;
             }
             let number = if op == 96 { word & 255 } else { word & 0xffffff };
-            let deployed_identity = deployed_entry && baseline_host::has_contract_address(&host)
-                && baseline_host::identity_sysvar(number) && baseline_surface::allows(number, true);
+            let deployed_identity = deployed_entry
+                && baseline_host::has_contract_address(&host)
+                && baseline_host::identity_sysvar(number)
+                && baseline_surface::allows(number, true);
             if !baseline_surface::allows(number, false) && !deployed_identity {
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
@@ -435,7 +445,10 @@ fn execute(
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
-                    && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
+                    && !baseline_host::handles_authority(
+                        number,
+                        baseline_host::has_authority(&host),
+                    )
                     && !baseline_host::handles(number)
                     && !digest_syscall::handles(number)) {
                 return Stop::ExternalInstruction;
@@ -511,7 +524,13 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) { store(&mut machine, 11, 0); }
+                if baseline_host::int_constructor(number) {
+                    store(&mut machine, 11, 0);
+                }
+            }
+            if baseline_host::terminates(number) {
+                machine.halted = true;
+                machine.assertion_failed = number == baseline_host::ABORT;
             }
         }
         let memory = memory_enabled && op >= 48 && op <= 51;
@@ -703,7 +722,9 @@ fn execute(
                 if op == 74 || op == 75 {
                     let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
                     target = pc +% (offset *% 4);
-                    if op == 75 { store(&mut machine, 1, next); }
+                    if op == 75 {
+                        store(&mut machine, 1, next);
+                    }
                 }
                 if op == 97 {
                     let gas = machine.gas;
@@ -715,7 +736,7 @@ fn execute(
         machine.cycles = machine.cycles +% cycles;
         left -= 1;
     }
-    if machine.halted { Stop::Halted } else { Stop::SliceComplete }
+    slice_status(&machine)
 }
 
 #[test]
@@ -725,12 +746,18 @@ fn standalone_jals_publishes_the_link_only_after_the_instruction_is_funded() {
     let mut machine = start(1);
     machine.registers[1] = 91;
     let refused = run(&code, code.len(), &mut machine, 0, 1);
-    assert refused == Stop::OutOfGas && machine.pc == 0 && machine.cycles == 0
-        && machine.gas == 1 && machine.registers[1] == 91;
+    assert refused == Stop::OutOfGas
+        && machine.pc == 0
+        && machine.cycles == 0
+        && machine.gas == 1
+        && machine.registers[1] == 91;
     machine.gas = 6;
     let called = run(&code, code.len(), &mut machine, 0, 1);
-    assert called == Stop::SliceComplete && machine.pc == 8 && machine.registers[1] == 4
-        && machine.gas == 4 && machine.cycles == 1;
+    assert called == Stop::SliceComplete
+        && machine.pc == 8
+        && machine.registers[1] == 4
+        && machine.gas == 4
+        && machine.cycles == 1;
     let returned = run(&code, code.len(), &mut machine, 0, 1);
     assert returned == Stop::SliceComplete && machine.pc == 4 && machine.registers[1] == 4;
     let finished = run(&code, code.len(), &mut machine, 0, 1);
@@ -833,6 +860,40 @@ fn failed_wide_output_store_keeps_both_words_and_the_append_cursor() {
 }
 
 #[test]
+fn abort_on_the_last_step_keeps_its_terminal_fault_when_resumed() {
+    let code = [2u8, 0, 0, 0x62, 0, 0, 0, 0x49];
+    let mut space = baseline_memory::windowed_layout(100, 0, false);
+    let mut host = baseline_host::start(0);
+    let mut backing = [0u8; 0];
+    let mut published = [0u8; 0];
+    let mut vm = start_with_memory(21, &space);
+    let stopped = run_with_host(
+        &code,
+        8,
+        &mut vm,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        1,
+        1,
+    );
+    let resumed = run_with_host(
+        &code,
+        8,
+        &mut vm,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        1,
+        1,
+    );
+    assert stopped == Stop::AssertionFailed && resumed == stopped;
+    assert vm.halted && vm.pc == 4 && vm.cycles == 1 && vm.gas == 0;
+}
+
+#[test]
 fn stock_local_scall_leaves_the_previous_publication_visible_on_an_unfunded_retry() {
     let code = [0u8, 2, 1, 49, 254, 0, 0, 96, 8, 2, 1, 49, 254, 0, 0, 96, 0, 0, 0, 73];
     let mut space = baseline_memory::windowed_layout(100, 64, false);
@@ -893,6 +954,20 @@ fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
     let mut machine = start_with_memory(200, &space);
     let mut backing = [0u8; 1];
     let mut published = [0u8; 1];
-    let stopped = run_with_host(&code, code.len(), &mut machine, &mut space, &mut backing, &mut host, &mut published, 0, 8);
-    assert valid && bound && stopped == Stop::GenericSyscallNotAllowed && machine.gas == 200 && machine.pc == 0;
+    let stopped = run_with_host(
+        &code,
+        code.len(),
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+        0,
+        8,
+    );
+    assert valid
+        && bound
+        && stopped == Stop::GenericSyscallNotAllowed
+        && machine.gas == 200
+        && machine.pc == 0;
 }

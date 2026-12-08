@@ -120,7 +120,12 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             vm.load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap();
             vm.select_entrypoint("run").unwrap();
-            match vm.run() {
+            let result = vm.run();
+            if mutation == 16 && gas == 10_000 {
+                assert!(matches!(result, Err(VMError::Trap(VmTrap::AssertionFailed))));
+                assert!(vm.public_call_result_word(0).is_err());
+            }
+            match result {
                 Ok(()) => {
                     assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
                     if mutation == 10 || mutation == 11 {
@@ -284,6 +289,25 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    if selected.as_deref() == Some("--termination") {
+        run(&original, 10_000, 0)?;
+        for opcode in [0x60000000, 0x62000000] {
+            for call in [ivm::syscalls::SYSCALL_EXIT, ivm::syscalls::SYSCALL_ABORT] {
+                // Prepare none or all of the expected return fields before stopping. Only the
+                // final protected return can make the Unit table available to the caller.
+                for prefix in [0, end.len() - 1] {
+                    let words = [&end[..prefix], &[opcode | call], &end[prefix..]].concat();
+                    let image = workload(&original, &words, None);
+                    for gas in [0, 9, 13, 14, 29, 30, 10_000] {
+                        run(&image, gas, 16)?;
+                    }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--int-words") {
         // Both constructors run on original signed contract entrypoints, including -1 as unsigned.
         for call in [0x62010100, 0x62010101] {

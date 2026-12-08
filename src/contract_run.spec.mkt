@@ -34,6 +34,8 @@ pub struct Outcome {
 /// Authenticate and execute one bounded public contract entry on a fresh invocation. The caller
 /// supplies its selected ledger registration and admitted manifest signer, and retains initial PC,
 /// guest state and host publications if the image or supported authority scope is refused.
+/// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
+/// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
 pub fn run(
     image: &[u8],
     used: usize,

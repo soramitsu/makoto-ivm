@@ -5,7 +5,15 @@ fn outcome(stage: Stage, stop: Stop) -> Outcome {
 // Restrict this owner to one straight-line region with one protected return. No instruction
 // can replace the host-owned result allocation, link, or stack pointer. Other contracts are
 // deferred without touching state until their own call frames or ledger host are supplied.
-fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool, chain_bound: bool, deployed: bool) -> Stage {
+fn body(
+    image: &[u8],
+    used: usize,
+    region: Segment,
+    words: usize,
+    authority: bool,
+    chain_bound: bool,
+    deployed: bool,
+) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
     if at == used {
@@ -221,7 +229,15 @@ fn execute(
     }
     let region = baseline_image::segment(&view);
     let deployed = baseline_host::has_contract_address(&host);
-    let admitted = body(&image, used, region, args.words, baseline_host::has_authority(&host), baseline_host::has_chain_id(&host), deployed);
+    let admitted = body(
+        &image,
+        used,
+        region,
+        args.words,
+        baseline_host::has_authority(&host),
+        baseline_host::has_chain_id(&host),
+        deployed,
+    );
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
     }
@@ -349,7 +365,9 @@ fn execute(
     }
     if deployed {
         let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, selector_size);
-        if !bound { return outcome(Stage::RequiresHost, Stop::HostFault); }
+        if !bound {
+            return outcome(Stage::RequiresHost, Stop::HostFault);
+        }
     }
     let mut initialized = false;
     let mut left = (sentinel - machine.pc) / 4 - 1;
@@ -371,6 +389,10 @@ fn execute(
             &mut host,
             &mut published,
         );
+        if stopped == Stop::Halted {
+            // EXIT retires its instruction, but only a protected return completes the result table.
+            return outcome(Stage::BadReturn, Stop::AssertionFailed);
+        }
         if stopped != Stop::SliceComplete {
             return outcome(Stage::Execution, stopped);
         }
@@ -504,5 +526,8 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
     let deployed = body(&code, code.len(), region, 0, false, false, true);
     let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
     let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);
-    assert !separate && !also_separate && generic == Stage::RequiresHost && deployed == Stage::Execution;
+    assert !separate
+        && !also_separate
+        && generic == Stage::RequiresHost
+        && deployed == Stage::Execution;
 }

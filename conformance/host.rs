@@ -73,6 +73,7 @@ impl<W: Write> Cases<W> {
             Err(VMError::Trap(VmTrap::UnknownSyscall(_))) => 9,
             Ok(()) => 0,
             Err(VMError::Trap(VmTrap::OutOfGas)) => 4,
+            Err(VMError::Trap(VmTrap::AssertionFailed)) => 21,
             Err(VMError::Trap(VmTrap::OutOfMemory)) => 10,
             Err(VMError::Trap(VmTrap::ExceededMaxCycles)) => 3,
             Err(VMError::Trap(VmTrap::MemoryAccessViolation { .. })) => 14,
@@ -116,6 +117,24 @@ fn main() -> io::Result<()> {
         total: 0,
     };
     let out = Memory::OUTPUT_START;
+    // The following ADDI would change r247 if a terminal call fell through.
+    for opcode in [0x60, 0x62] {
+        for number in [1, 2] {
+            for gas in [0, 4, 5, 20, 21, 22, 100] {
+                for arg in [0, u64::MAX] {
+                    c.run(
+                        &[w(opcode, 0, 0, number), w(0x20, 247, 0, 9), HALT],
+                        arg,
+                        out,
+                        gas,
+                        0,
+                        64,
+                        0,
+                    )?;
+                }
+            }
+        }
+    }
     // A standalone VM starts with zero-valued block sysvars. Preserve a
     // nonzero input in r10 so charging and failure can be distinguished.
     for call in [0x6000_00a8, 0x6200_00a8, 0x6201_0021, 0x6201_0022] {

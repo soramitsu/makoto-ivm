@@ -46,6 +46,8 @@ The memory corpus runs 218 admitted programs through the stock Rust baseline. It
 
 The host comparison uses Rust's baseline program loader and the installed `DefaultHost`. It records admission, execution, registers, PC, gas, cycles, allocation cursor, active heap limit, and each byte in the guest and independently committed host outputs. Cases include the full 32 KiB output, successive successful and failed commits, inaccessible and digest-invalid pointers, and denied static calls after HALT.
 
+Standalone `EXIT` preserves the status word in r10 and halts. `ABORT` halts with `AssertionFailed`. For both the 8-bit SCALL and the 24-bit SYSTEM encodings, each call costs five instruction gas plus sixteen host gas. On success the PC advances four bytes, one cycle retires, and the next instruction stays unexecuted. An unfunded host charge leaves the PC and cycle count at the call with only the instruction gas debited.
+
 The literal differential passes original full images through Rust's generic baseline loader and default host. It compares admission, indexed registers, PC, fuel, cycles, allocation cursors and every resident INPUT and HEAP byte after running the same image in Makoto. Cases include an empty blob, an opaque nominal payload, unreachable invalid references, conflicting admission errors, the exact 65,536-byte INPUT capacity, the first oversized envelope and a rejected HEAP spill. The interpreter accepts caller-owned slices through its normal function API, including the full-capacity cases.
 
 ```sh

@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
     selected = parser.add_mutually_exclusive_group()
+    selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
@@ -80,6 +81,8 @@ def main():
             selection = ["--int-words"]
         if args.chain_id:
             selection = ["--chain-id"]
+        if args.termination:
+            selection = ["--termination"]
         stock = subprocess.run([binary, *selection], capture_output=True)
         if stock.returncode:
             raise ValueError(stock.stderr.decode())

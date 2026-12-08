@@ -13,6 +13,8 @@ pub struct Machine {
     pub gas: u64,
     pub cycles: u64,
     pub halted: bool,
+    /// An ABORT that retired in this invocation remains a failed terminal result on resumption.
+    pub assertion_failed: bool,
     /// Effective logical vector width in the current invocation.
     pub vector_length: usize,
     /// Value carried by the last invalid vector length trap.
@@ -37,6 +39,7 @@ pub enum Stop {
     VectorDisabled,
     RegisterOutOfBounds,
     InvalidVectorLength,
+    AssertionFailed,
 }
 
 /// Initialize a public standalone scalar invocation with a gas budget.
