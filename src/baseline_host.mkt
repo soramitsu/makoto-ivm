@@ -9,6 +9,8 @@ pub fn start(heap_ceiling: usize) -> State {
         chain_id_len: 0,
         contract_address: [0u8; 60],
         address_bound: false,
+        contract_subject: [0u8; 32],
+        subject_ready: false,
         selector: [0u8; 64],
         selector_len: 0,
         heap_ceiling: heap_ceiling,
@@ -53,6 +55,17 @@ fn authority_result(budget: u64, host: &mut State, space: &Layout, backing: &mut
         return effect(16, true, 0);
     }
     let key = host.authority;
+    account_result(key, budget, &mut host, &space, &mut backing)
+}
+
+fn account_result(
+    key: [u8; 32],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    host.fault = Failure::Clear;
     // CoreHost charges 16 plus the complete canonical AccountId frame. The bounded
     // controller is the signed Ed25519 key in the stock Single controller variant.
     let charge: u64 = 135;
@@ -90,6 +103,7 @@ pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
 
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.address_bound = false;
+    host.subject_ready = false;
     host.selector_len = 0;
     let hrp = b"irohac";
     let mut bytes = [0u8; 29];
@@ -121,6 +135,44 @@ pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     true
 }
 
+// ContractAddress::subject_id, V1. The authenticated address is its canonical 60-byte
+// Bech32m literal. The public candidate is the marked Iroha Hash of tag, literal and
+// the big-endian counter. Select the first canonical nonidentity prime-order point.
+fn subject_key(address: &[u8; 60]) -> Option<[u8; 32]> {
+    let tag = b"iroha:contract-subject:hash-to-point:v1:";
+    let mut preimage = [0u8; 104];
+    let mut i: usize = 0;
+    while i < tag.len()
+        decreases tag.len() - i
+    {
+        preimage[i] = tag[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 60
+        decreases 60 - i
+    {
+        preimage[tag.len() + i] = address[i];
+        i += 1;
+    }
+    let mut counter: u64 = 0;
+    while counter <= 0xffffffff
+        decreases 0x100000000u64 - counter
+    {
+        let at = tag.len() + 60;
+        preimage[at] = ((counter >> 24) & 255) as u8;
+        preimage[at + 1] = ((counter >> 16) & 255) as u8;
+        preimage[at + 2] = ((counter >> 8) & 255) as u8;
+        preimage[at + 3] = (counter & 255) as u8;
+        let candidate = iroha_hash::hash_bytes(&preimage);
+        if edwards::is_prime_order_key(&candidate) {
+            return Some(candidate);
+        }
+        counter += 1;
+    }
+    None
+}
+
 pub fn has_contract_address(host: &State) -> bool {
     host.address_bound
 }
@@ -142,7 +194,9 @@ pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -
 }
 
 pub fn identity_sysvar(number: u32) -> bool {
-    number == SYSVAR_CONTRACT_ADDRESS || number == SYSVAR_ENTRYPOINT
+    number == SYSVAR_CONTRACT_ADDRESS
+        || number == SYSVAR_ENTRYPOINT
+        || number == SYSVAR_CONTRACT_SUBJECT
 }
 
 pub fn has_chain_id(host: &State) -> bool {
@@ -752,6 +806,23 @@ pub fn invoke_image(
         return chain_id_result(budget, &mut host, &space, &mut backing);
     }
     if identity_sysvar(number) && host.address_bound && host.selector_len != 0 {
+        if number == SYSVAR_CONTRACT_SUBJECT {
+            if budget < 135 {
+                return pointer_failure(&mut host, Failure::OutOfGas, 0);
+            }
+            if !host.subject_ready {
+                let key = match subject_key(&host.contract_address) {
+                    Some(v) => v,
+                    None => {
+                        return pointer_failure(&mut host, Failure::Workspace, 0);
+                    }
+                };
+                host.contract_subject = key;
+                host.subject_ready = true;
+            }
+            let subject = host.contract_subject;
+            return account_result(subject, budget, &mut host, &space, &mut backing);
+        }
         if number == SYSVAR_CONTRACT_ADDRESS {
             let address = host.contract_address;
             return sysvar_blob(&address, 60, budget, &mut host, &space, &mut backing);

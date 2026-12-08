@@ -119,3 +119,9 @@ Run `conformance/int_words/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu 
 A ledger can supply its authenticated contract address with `baseline_host::set_contract_address`. The signed-entry dispatcher binds the selector from the selected manifest. Contracts can then use `SYSVAR_CONTRACT_ADDRESS` and `SYSVAR_ENTRYPOINT`. Each call publishes a fresh pointer-ABI Blob containing the exact text and charges 16 gas plus the byte length. Standalone generic programs retain the Rust generic syscall policy.
 
 Run `conformance/deployed_identity/compare.py` with the four-validator registered-identity corpus to exercise the full returned TLVs, gas boundary and binding checks through both Makoto backends.
+
+### Deployed contract subject
+
+`SYSVAR_CONTRACT_SUBJECT` returns the immutable account derived from the currently bound contract address. The registered entry receives a fresh 158-byte AccountId TLV and pays 135 host gas in addition to the instruction fee. The protected entry requires a deployed address and selected entrypoint. Cached public derivations are scoped to the exact address binding.
+
+The stock comparison in `conformance/contract_subject` checks the complete canonical account bytes across six addresses and repeated calls. It also executes a signed protected entry with its exact funded budget and one unit less. The complete frozen `abi.v1` profile remains under implementation.

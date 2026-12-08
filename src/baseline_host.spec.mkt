@@ -15,6 +15,8 @@ pub struct State {
     chain_id_len: usize,
     contract_address: [u8; 60],
     address_bound: bool,
+    contract_subject: [u8; 32],
+    subject_ready: bool,
     selector: [u8; 64],
     selector_len: usize,
     heap_ceiling: usize,
@@ -82,6 +84,13 @@ pub fn has_chain_id(host: &State) -> bool;
 /// Identity sysvars allowed in a deployed contract, under the original Rust v1 policy.
 pub const SYSVAR_CONTRACT_ADDRESS: u32 = 0x010024;
 pub const SYSVAR_ENTRYPOINT: u32 = 0x010025;
+/// The canonical single-key AccountId of the executing deployed contract. V1 selects
+/// the first canonical nonidentity prime-order Ed25519 point from the marked Iroha
+/// Hash of its domain, the 60-byte canonical Bech32m address and a big-endian u32
+/// counter beginning at zero. The call reserves and charges 16 plus the 119-byte
+/// canonical AccountId frame and publishes it in a fresh authenticated AccountId TLV.
+/// Rebinding or invalidating the deployed address clears the cached public subject.
+pub const SYSVAR_CONTRACT_SUBJECT: u32 = 0x010027;
 
 /// Supply the canonical contract address already bound to this code by the invoking ledger.
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool;

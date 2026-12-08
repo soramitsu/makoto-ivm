@@ -1,0 +1,311 @@
+use baseline_host::Failure;
+use byteorder::Endian;
+use baseline_run::Stop;
+use contract_run::Stage;
+use pointer_abi::Kind;
+
+fn read(out: &mut [u8]) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        decreases out.len() - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        out[i] = byte;
+        i += 1;
+    }
+    true
+}
+
+fn prefix(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        out[i] = byte;
+        i += 1;
+    }
+    true
+}
+
+fn guest(
+    image: &[u8],
+    size: usize,
+    manifest: &[u8],
+    n: usize,
+    key: [u8; 32],
+    signature: [u8; 64],
+    registered: [u8; 32],
+    address: [u8; 60],
+    payload: &[u8; 119],
+    gas: u64,
+    short: bool,
+) -> bool {
+    let mut host = baseline_host::start(256);
+    let bound = baseline_host::set_contract_address(&mut host, &address);
+    let mut space = baseline_memory::windowed_layout(gas, 256, false);
+    let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut space, 0x200000, 160);
+    if !bound || !heap || !input {
+        return false;
+    }
+    let mut vm = baseline_run::start_with_memory(gas, &space);
+    let mut backing = [0u8; 176];
+    let mut publications = [0u8; 1];
+    let entrypoint = b"run";
+    let invocation = contract_run::run(
+        &image,
+        size,
+        &manifest,
+        n,
+        &key,
+        &signature,
+        &registered,
+        &entrypoint,
+        3,
+        &mut vm,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut publications,
+    );
+    if short {
+        return invocation.stage == Stage::Execution && invocation.stop == Stop::OutOfGas;
+    }
+    if invocation.stage != Stage::Returned
+        || !vm.halted
+        || vm.gas != 0
+        || vm.registers[5] != 0x200000 {
+        return false;
+    }
+    let mut expected = [0u8; 158];
+    let encoded = pointer_abi::encode(Kind::AccountId, &payload, 119, &mut expected);
+    if encoded != Some(158) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < expected.len()
+        decreases expected.len() - i
+    {
+        if expected[i] != backing[16 + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn signed_guest() -> bool
+    uses io
+{
+    let mut header = [0u8; 24];
+    let mut image = [0u8; 16384];
+    let mut manifest = [0u8; 16384];
+    let mut key = [0u8; 32];
+    let mut signature = [0u8; 64];
+    let mut registered = [0u8; 32];
+    let mut address = [0u8; 60];
+    let mut expected = [0u8; 119];
+    let got = read(&mut header);
+    if !got {
+        return false;
+    }
+    let size = match byteorder::read_uint(&header, 0, 24, 8, Endian::Little) {
+        Some(v) => v as usize,
+        None => {
+            return false;
+        }
+    };
+    let n = match byteorder::read_uint(&header, 8, 24, 8, Endian::Little) {
+        Some(v) => v as usize,
+        None => {
+            return false;
+        }
+    };
+    let gas = match byteorder::read_uint(&header, 16, 24, 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let image_ok = prefix(&mut image, size);
+    let frame_ok = prefix(&mut manifest, n);
+    let key_ok = read(&mut key);
+    let sig_ok = read(&mut signature);
+    let reg_ok = read(&mut registered);
+    let addr_ok = read(&mut address);
+    let exp_ok = read(&mut expected);
+    if !image_ok || !frame_ok || !key_ok || !sig_ok || !reg_ok || !addr_ok || !exp_ok || gas == 0 {
+        return false;
+    }
+    guest(&image, size, &manifest, n, key, signature, registered, address, &expected, gas, false)
+        && guest(
+            &image,
+            size,
+            &manifest,
+            n,
+            key,
+            signature,
+            registered,
+            address,
+            &expected,
+            gas - 1,
+            true,
+        )
+}
+
+fn run() -> bool
+    uses io
+{
+    let mut host = baseline_host::start(256);
+    let mut layout = baseline_memory::windowed_layout(100000, 256, false);
+    let mapped = baseline_memory::add_window(&mut layout, 0x200000, 2048);
+    if !mapped {
+        return false;
+    }
+    let mut memory = [0u8; 2048];
+    let mut published = [0u8; 1];
+    let image = [0u8; 1];
+    let view = baseline_image::raw(0);
+    let selector = b"run";
+    let call = baseline_host::SYSVAR_CONTRACT_SUBJECT;
+    let mut arg = [0u8; 60];
+    let mut fee = [0u8; 8];
+    let mut expected = [0u8; 158];
+    let mut last = [0u8; 60];
+    let invoker = [42u8; 32];
+    baseline_host::set_ed25519_authority(&mut host, invoker);
+    let denied = baseline_host::invoke_image(
+        call,
+        0,
+        100000,
+        &mut host,
+        &mut layout,
+        &mut memory,
+        &mut published,
+        &image,
+        &view,
+    );
+    if denied.write_register || host.fault != Failure::Unavailable {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        let address = read(&mut arg);
+        let gas = read(&mut fee);
+        let reference = read(&mut expected);
+        if !address || !gas || !reference {
+            return false;
+        }
+        let amount = match byteorder::read_uint(&fee, 0, 8, 8, Endian::Little) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if i % 2 == 0 {
+            let bound = baseline_host::set_contract_address(&mut host, &arg);
+            let selected = baseline_host::set_selected_entrypoint(&mut host, &selector, 3);
+            if !bound || !selected || last == arg {
+                return false;
+            }
+            last = arg;
+        } else if arg != last {
+            return false;
+        }
+        let before = baseline_host::input_used(&host);
+        let low = baseline_host::invoke_image(
+            call,
+            0,
+            amount - 1,
+            &mut host,
+            &mut layout,
+            &mut memory,
+            &mut published,
+            &image,
+            &view,
+        );
+        if low.write_register
+            || host.fault != Failure::OutOfGas
+            || before != baseline_host::input_used(&host) {
+            return false;
+        }
+        let actual = baseline_host::invoke_image(
+            call,
+            0,
+            amount,
+            &mut host,
+            &mut layout,
+            &mut memory,
+            &mut published,
+            &image,
+            &view,
+        );
+        if !actual.write_register
+            || actual.charge != amount
+            || actual.value < 0x200000
+            || host.fault != Failure::Clear {
+            return false;
+        }
+        let at = (actual.value - 0x200000) as usize;
+        if at > memory.len() || memory.len() - at < expected.len() {
+            return false;
+        }
+        let mut j: usize = 0;
+        while j < expected.len()
+            decreases expected.len() - j
+        {
+            if memory[at + j] != expected[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let invalid = [0u8; 60];
+    let rebound = baseline_host::set_contract_address(&mut host, &invalid);
+    let after = baseline_host::invoke_image(
+        call,
+        0,
+        100000,
+        &mut host,
+        &mut layout,
+        &mut memory,
+        &mut published,
+        &image,
+        &view,
+    );
+    let registered = signed_guest();
+    let extra = read_byte();
+    registered
+        && !rebound
+        && !after.write_register
+        && host.fault == Failure::Unavailable
+        && extra == None
+}
+
+fn main() -> u8
+    uses io
+{
+    let matches = run();
+    if matches { 0 } else { 1 }
+}
