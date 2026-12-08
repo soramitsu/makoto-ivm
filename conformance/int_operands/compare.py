@@ -1,0 +1,154 @@
+"""Compare CoreHost, DefaultHost and the checked/interpreted Makoto ABI v1 integer calls."""
+import argparse
+from dataclasses import dataclass
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+BASE = 0x200000
+SCHEMA = bytes.fromhex("07c039457363b9e1d36bbd31d93dec4a")
+MASK = (1 << 64) - 1
+
+
+def crc64(data):
+    result = MASK
+    for byte in data:
+        result ^= byte
+        for _ in range(8):
+            result = (result >> 1) ^ (0xC96C5795D7870F42 if result & 1 else 0)
+    return result ^ MASK
+
+
+def signed(n):
+    if n == 0:
+        return b""
+    width = (n.bit_length() + 8) // 8
+    data = n.to_bytes(width, "little", signed=True)
+    while len(data) > 1 and int.from_bytes(data[:-1], "little", signed=True) == n:
+        data = data[:-1]
+    return data
+
+
+def frame(body, schema=SCHEMA):
+    return b"NRT0\0\0" + schema + b"\0" + struct.pack("<QQB", len(body), crc64(body), 0) + body
+
+
+def envelope(payload, kind=17, version=1, size=None):
+    digest = bytearray(hashlib.blake2b(payload, digest_size=32).digest())
+    digest[-1] |= 1
+    return struct.pack(">HBI", kind, version, len(payload) if size is None else size) + payload + digest
+
+
+def integer(n):
+    data = signed(n)
+    return envelope(frame(struct.pack("<I", len(data)) + data))
+
+
+@dataclass(frozen=True)
+class Row:
+    number: int
+    gas: int
+    regs: tuple
+    memory: bytes
+
+    def encode(self, image):
+        return struct.pack("<8Q", self.number, self.gas, *self.regs, len(self.memory)) + self.memory + struct.pack("<Q",len(image)) + image
+
+
+def cases():
+    rows = []
+    def add(op, left, right=None, *, gas=10_000, mode=0, reserved=0, p=BASE, q=None, raw=False):
+        a = left if raw else integer(left)
+        b = b"" if right is None else (right if raw else integer(right))
+        memory = a.ljust(160, b"\0") + b if b else a
+        rows.append(Row(0x10100 + op, gas, (p, q if q is not None else (BASE+160 if b else 0), reserved, 0, mode), memory))
+    values = [0, -1, 1, 127, -128, 128, -129, -(1<<63)-1, -(1<<63), (1<<63)-1, 1<<63,
+              MASK, MASK+1, (1<<511)-1, -(1<<511), (1<<503)-1, -(1<<503)]
+    for op in (2,3):
+        for n in values:
+            for mode in (0,1):
+                add(op, n, mode=mode)
+    pairs = [(0,0),(0,1),(1,-1),(-1,1),(-129,-128),(-128,-129),(MASK,MASK+1),
+             (1<<63,1<<63),(-(1<<511),(1<<511)-1),(-(1<<511),-(1<<511)+1)]
+    for i in range(1,8):
+        a=1<<(i*64)
+        pairs.extend([(a-1,a),(-a,-a-1)])
+    for op in range(10,16):
+        for a,b in pairs:
+            add(op,a,b,mode=197,reserved=42)
+    for op in (2,3):
+        for mode,reserved in ((2,0),(1,1),(2,1)):
+            add(op,0,mode=mode,reserved=reserved)
+    good=integer(0)
+    body=struct.pack("<I",1)+b"\x01"
+    normal=frame(body)
+    checksum=bytearray(normal);checksum[31]^=1
+    bad_digest=bytearray(good);bad_digest[-2]^=1
+    examples=[envelope(normal,kind=0xffff),envelope(normal,kind=6),envelope(normal,version=2),
+              envelope(normal,size=109),bytes(bad_digest),envelope(b""),envelope(bytes(checksum)),
+              envelope(frame(body,b"z"*16)),envelope(frame(b"\0")),envelope(frame(struct.pack("<I",65))),
+              envelope(frame(struct.pack("<I",1)+b"\0")),envelope(frame(struct.pack("<I",2)+b"\x01\x00")),
+              envelope(frame(struct.pack("<I",2)+b"\xff\xff")),envelope(frame(struct.pack("<I",0)+b"x"))]
+    for invalid in examples:
+        add(2,invalid,raw=True)
+        add(10,good,invalid,raw=True)
+    for address in (0, BASE-1, BASE+65536-6, (1<<64)-1):
+        add(2,good,p=address,raw=True)
+    for op in (2,10):
+        n=(1<<120)+4
+        size=44+len(signed(n))
+        costs=[384,7,size,size+32,4*((size+7)//8),4*((size-40+7)//8)]
+        if op==10:costs+=costs[1:]
+        costs.extend((8,1))
+        boundary=5
+        for stage in [0,*costs]:
+            boundary+=stage
+            for gas in [boundary-1,boundary]:
+                add(op,n,n if op==10 else None,gas=gas)
+    for op in (2,3):
+        for p in (24,25,0x100000):
+            add(op,5,p=p)
+    for op in range(10,16):
+        for p,q in [(24,BASE+160),(0x100000,0x100000+160),(24,24)]:
+            add(op,-4,3,p=p,q=q)
+    tail=bytes(313)+integer(0)[:7]
+    add(2,tail,p=0x100000+313,raw=True)
+    return rows
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kamotsu",required=True,type=Path)
+    parser.add_argument("--ivm-rlib",required=True,type=Path)
+    parser.add_argument("--native-only",action="store_true")
+    args=parser.parse_args()
+    k=args.kamotsu.resolve();lib=args.ivm_rlib.resolve(strict=True)
+    rows=cases()
+    with tempfile.TemporaryDirectory(prefix="integer-operands-") as tmp:
+        oracle=Path(tmp)/"oracle"
+        subprocess.run(["rustc","--edition=2024","-L",f"dependency={lib.parent}","--extern",f"ivm={lib}",HERE/"reference.rs","-o",oracle],check=True)
+        subprocess.run([k,"--package",HERE,"build"],check=True)
+        images={op:subprocess.check_output([oracle,str(op)],input=integer(-1)) for op in set(r.number for r in rows)}
+        commands=[("checked native",[HERE/"target/debug/int_operand_cases"])]
+        if not args.native_only:
+            commands.append(("interpreter",[k,"--package",HERE,"run"]))
+        for backend,cmd in commands:
+            statuses={}
+            for start in range(0,len(rows),32):
+                group=rows[start:start+32]
+                data=struct.pack("<Q",len(group))+b"".join(row.encode(images[row.number]) for row in group)
+                expected=subprocess.check_output([oracle],input=data).splitlines()
+                got=subprocess.run(cmd,input=data,capture_output=True,check=True).stdout.splitlines()
+                for i,(a,b) in enumerate(zip(expected,got,strict=True)):
+                    if a!=b:
+                        row=group[i]
+                        raise ValueError((backend,start+i,hex(row.number),row.gas,row.regs,a,b))
+                    tag=a.split()[0]
+                    statuses[tag]=statuses.get(tag,0)+1
+            assert all(str(code).encode() in statuses for code in (0,1,10,11,12,13,14,15,16,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
+            print(f"{len(rows)} original CoreHost/DefaultHost register, gas, phase and refusal decisions matched {backend}.",flush=True)
+if __name__=="__main__":
+    main()

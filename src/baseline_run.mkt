@@ -443,6 +443,7 @@ fn execute(
                     && !deployed_identity
                     && number != baseline_host::SYSVAR_CHAIN_ID
                     && !baseline_host::int_constructor(number)
+                    && !baseline_host::int_read_call(number)
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
                     && !baseline_host::handles_authority(
@@ -454,7 +455,26 @@ fn execute(
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if value_syscall::handles(number) {
+            let change = if baseline_host::int_read_call(number) {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                ];
+                let read = baseline_host::read_ints(
+                    number,
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                );
+                read
+            } else if value_syscall::handles(number) {
                 let value = baseline_host::value_call(
                     number,
                     argument,
@@ -524,8 +544,12 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) {
-                    store(&mut machine, 11, 0);
+                if baseline_host::int_constructor(number) || baseline_host::int_narrowing(number) {
+                    store(
+                        &mut machine,
+                        11,
+                        if host.staged.recovered { host.staged.fault_tag as u64 } else { 0 },
+                    );
                 }
             }
             if baseline_host::terminates(number) {

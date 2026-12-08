@@ -1,0 +1,212 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+
+fn field(value: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(value);
+}
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut word: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        word = word | ((b as u64) << ((i * 8) as u32));
+        i += 1;
+    }
+    Some(word)
+}
+
+fn one() -> bool
+    uses io
+{
+    let mut input = [0u64; 8];
+    let mut i = 0usize;
+    while i < 8
+        decreases 8 - i
+    {
+        let value = read_word();
+        input[i] = match value {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let number = input[0] as u32;
+    let size = input[7] as usize;
+    if size > 320 || !baseline_host::int_read_call(number) {
+        return false;
+    }
+    let mut bytes = [0u8; 640];
+    i = 0;
+    while i < size
+        decreases size - i
+    {
+        let byte = read_byte();
+        bytes[i] = match byte {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let length = read_word();
+    let used = match length {
+        Some(v) => v as usize,
+        None => {
+            return false;
+        }
+    };
+    let mut image = [0u8; 512];
+    if used > image.len() {
+        return false;
+    }
+    i = 0;
+    while i < used
+        decreases used - i
+    {
+        let byte = read_byte();
+        image[i] = match byte {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let mut layout = baseline_memory::windowed_layout(512, 320, false);
+    let window = baseline_memory::add_window(&mut layout, 0x200000, 320);
+    let heap = baseline_memory::add_window(&mut layout, 0x100000, 320);
+    if !heap {
+        return false;
+    }
+    let mut host = baseline_host::start(320);
+    let mut empty = [0u8; 0];
+    let allocated = baseline_host::invoke(
+        0xf0,
+        320,
+        10000,
+        &mut host,
+        &mut layout,
+        &bytes,
+        &mut empty,
+    );
+    if allocated.value != 0x100000 {
+        return false;
+    }
+    i = 0;
+    while i < size
+        decreases size - i
+    {
+        bytes[320 + i] = bytes[i];
+        i += 1;
+    }
+    let ready = baseline_host::reserve_input(&mut host, size);
+    if !window || !ready {
+        return false;
+    }
+    let mut vm = baseline_run::start_with_memory(input[1], &layout);
+    i = 0;
+    while i < 5
+        decreases 5 - i
+    {
+        vm.registers[10 + i] = input[2 + i];
+        i += 1;
+    }
+    let mut stdout = [0u8; 0];
+    let before = bytes;
+    let execution = baseline_run::run_image(
+        &image,
+        used,
+        &mut vm,
+        &mut layout,
+        &mut bytes,
+        &mut host,
+        &mut stdout,
+        8,
+    );
+    if !execution.loaded {
+        return false;
+    }
+    let stop = execution.stop;
+    if bytes != before || baseline_host::input_used(&host) != size {
+        return false;
+    }
+    let status = if stop == Stop::Halted {
+        0u64
+    } else if stop == Stop::OutOfGas {
+        1u64
+    } else if stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
+        10 + host.staged.exhausted_phase as u64
+    } else if stop == Stop::HostFault && host.fault == Failure::NumericFault {
+        100 + host.staged.fault_tag as u64
+    } else if stop == Stop::HostFault && host.fault == Failure::PointerAbiFault {
+        200 + host.staged.fault_tag as u64
+    } else {
+        return false;
+    };
+    print_uint(status);
+    field(vm.pc);
+    field(vm.gas);
+    field(vm.cycles);
+    field(vm.registers[10]);
+    field(vm.registers[11]);
+    let completion = if host.staged.number == 0 {
+        0u64
+    } else if host.fault != Failure::Clear {
+        3u64
+    } else if host.staged.recovered {
+        2u64
+    } else {
+        1u64
+    };
+    field(completion);
+    field(host.staged.number as u64);
+    field(host.staged.entry);
+    i = 0;
+    while i < 5
+        decreases 5 - i
+    {
+        field(host.staged.input[i]);
+        i += 1;
+    }
+    field(host.staged.arithmetic);
+    field(0);
+    field(host.staged.output_serialization);
+    println();
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let count = read_word();
+    let mut n = match count {
+        Some(value) => value,
+        None => {
+            return 1;
+        }
+    };
+    while n > 0
+        decreases n
+    {
+        let ok = one();
+        if !ok {
+            return 2;
+        }
+        n -= 1;
+    }
+    0
+}

@@ -41,6 +41,8 @@ pub enum Failure {
     Workspace,
     QuoteExceeded,
     StagedOutOfGas,
+    NumericFault,
+    PointerAbiFault,
 }
 
 /// Completed stage debits, with the stable Rust phase tag for an unfunded stage.
@@ -48,9 +50,14 @@ pub enum Failure {
 pub struct StagedGas {
     pub number: u32,
     pub entry: u64,
+    /// Aggregate charges for pointer header, envelope, payload authentication, Norito decoding and canonical validation, in phase order.
+    pub input: [u64; 5],
     pub arithmetic: u64,
     pub output_serialization: u64,
     pub exhausted_phase: u8,
+    /// Consensus fault tag for a trapped or recovered operand call.
+    pub fault_tag: u8,
+    pub recovered: bool,
 }
 
 /// EXIT preserves the public status word in r10. ABORT ends the invocation with AssertionFailed.
@@ -225,6 +232,24 @@ pub fn sm4_aead_call(
     host: &mut State,
     space: &Layout,
     backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// ABI v1 INT_TO_I64, INT_TO_U64 and the six signed comparisons. Charge
+/// each bounded operand stage before reading it. Narrowing checks reserved
+/// r11-r13 and the r14 failure mode after the first canonical integer. Status
+/// mode returns an inexact conversion in r11; comparisons preserve r11 and
+/// ignore r12-r14. Terminal traps preserve operand registers.
+pub fn int_read_call(number: u32) -> bool;
+pub fn int_narrowing(number: u32) -> bool;
+pub fn read_ints(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
     image: &[u8],
     view: &View,
 ) -> Effect;

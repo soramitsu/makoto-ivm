@@ -1,3 +1,7 @@
+use numeric_frame::IntBody;
+use int_domain::IntOrdering;
+use numeric_frame::IntStructure;
+use numeric_frame::IntValue;
 use bech32_checksum::Variant;
 pub fn start(heap_ceiling: usize) -> State {
     State {
@@ -21,6 +25,9 @@ pub fn start(heap_ceiling: usize) -> State {
         staged: StagedGas {
             number: 0,
             entry: 0,
+            input: [0u64; 5],
+            fault_tag: 0,
+            recovered: false,
             arithmetic: 0,
             output_serialization: 0,
             exhausted_phase: 255,
@@ -1742,6 +1749,9 @@ fn int_from_word(
     let mut meter = StagedGas {
         number: number,
         entry: 0,
+        input: [0u64; 5],
+        fault_tag: 0,
+        recovered: false,
         arithmetic: 0,
         output_serialization: 0,
         exhausted_phase: 255,
@@ -1837,4 +1847,276 @@ fn deployed_context_requires_a_canonical_address_and_a_selected_name() {
         && !invalid
         && !bound
         && host.selector_len == 0;
+}
+
+pub fn int_narrowing(number: u32) -> bool {
+    number == 0x10102 || number == 0x10103
+}
+pub fn int_read_call(number: u32) -> bool {
+    int_narrowing(number) || (number >= 0x1010a && number <= 0x1010f)
+}
+
+fn debit_read(host: &mut State, phase: u8, fee: u64, remaining: &mut u64) -> bool {
+    if fee > remaining {
+        host.fault = Failure::StagedOutOfGas;
+        host.staged.exhausted_phase = phase;
+        return false;
+    }
+    remaining -= fee;
+    if phase == 0 {
+        host.staged.entry += fee;
+    } else if phase >= 1 && phase <= 5 {
+        host.staged.input[(phase - 1) as usize] += fee;
+    } else {
+        host.staged.arithmetic += fee;
+    }
+    true
+}
+fn operand_fault(host: &mut State, tag: u8) -> Option<IntValue> {
+    host.fault = Failure::PointerAbiFault;
+    host.staged.fault_tag = tag;
+    None
+}
+fn checked_int(
+    pointer: u64,
+    remaining: &mut u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<IntValue> {
+    let paid = debit_read(&mut host, 1, 7, &mut remaining);
+    if !paid {
+        return None;
+    }
+    let literal = pointer < 0x100000;
+    let first: usize = if literal {
+        match baseline_image::pointer(&image, &view, pointer) {
+            Some(v) => v.start,
+            None => {
+                return operand_fault(&mut host, 1);
+            }
+        }
+    } else {
+        if !owned(&host, pointer, 7) {
+            return operand_fault(&mut host, 1);
+        }
+        match baseline_memory::offset(&space, pointer, 7) {
+            Some(v) => v,
+            None => {
+                host.fault = Failure::Workspace;
+                return None;
+            }
+        }
+    };
+    if literal {
+        let value = read_int_frame(pointer, first, true, &mut remaining, &mut host, &space, &image);
+        value
+    } else {
+        let value = read_int_frame(
+            pointer,
+            first,
+            false,
+            &mut remaining,
+            &mut host,
+            &space,
+            &backing,
+        );
+        value
+    }
+}
+
+fn read_int_frame(
+    pointer: u64,
+    first: usize,
+    literal: bool,
+    remaining: &mut u64,
+    host: &mut State,
+    space: &Layout,
+    data: &[u8],
+) -> Option<IntValue> {
+    if first > data.len() || data.len() - first < 7 {
+        host.fault = Failure::Workspace;
+        return None;
+    }
+    let id = (data[first] as u16) << 8 | data[first + 1] as u16;
+    let kind = match pointer_abi::from_id(id) {
+        Some(v) => v,
+        None => {
+            return operand_fault(&mut host, 2);
+        }
+    };
+    if !pointer_abi::allowed(Profile::BaselineAbiV1, kind) {
+        return operand_fault(&mut host, 3);
+    }
+    if kind != Kind::Int {
+        return operand_fault(&mut host, 4);
+    }
+    if data[first + 2] != 1 {
+        return operand_fault(&mut host, 5);
+    }
+    let size = (data[first + 3] as usize) << 24
+        | (data[first + 4] as usize) << 16
+        | (data[first + 5] as usize) << 8
+        | data[first + 6] as usize;
+    if size > 108 {
+        return operand_fault(&mut host, 6);
+    }
+    let paid = debit_read(&mut host, 2, size as u64, &mut remaining);
+    if !paid {
+        return None;
+    }
+    let paid = debit_read(&mut host, 3, 32 + size as u64, &mut remaining);
+    if !paid {
+        return None;
+    }
+    let total = size + 39;
+    if !literal {
+        if !owned(&host, pointer, total) {
+            return operand_fault(&mut host, 7);
+        }
+        if baseline_memory::offset(&space, pointer, total) != Some(first) {
+            host.fault = Failure::Workspace;
+            return None;
+        }
+    }
+    if total > data.len() - first {
+        host.fault = Failure::Workspace;
+        return None;
+    }
+    let opened = pointer_abi::open_range(&data, first, first + total);
+    if opened == None {
+        return operand_fault(&mut host, 8);
+    }
+    let words = if size == 0 { 1usize } else { (size + 7) / 8 };
+    let paid = debit_read(&mut host, 4, 4 * words as u64, &mut remaining);
+    if !paid {
+        return None;
+    }
+    let mut frame_bytes = [0u8; 108];
+    let mut i = 0usize;
+    while i < size
+        decreases size - i
+    {
+        frame_bytes[i] = data[first + 7 + i];
+        i += 1;
+    }
+    match numeric_frame::int_structure(&frame_bytes, size) {
+        IntStructure::SchemaMismatch => {
+            return operand_fault(&mut host, 10);
+        }
+        IntStructure::Malformed => {
+            return operand_fault(&mut host, 9);
+        }
+        IntStructure::Valid => {}
+    }
+    let body_words = if size <= 40 { 1usize } else { (size - 40 + 7) / 8 };
+    let paid = debit_read(&mut host, 5, 4 * body_words as u64, &mut remaining);
+    if !paid {
+        return None;
+    }
+    let mut integer: Option<IntValue> = None;
+    let status = numeric_frame::int_body(&frame_bytes, size, &mut integer);
+    match status {
+        IntBody::Noncanonical => operand_fault(&mut host, 11),
+        IntBody::Malformed => operand_fault(&mut host, 9),
+        IntBody::Valid => integer,
+    }
+}
+
+pub fn read_ints(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !int_read_call(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    host.fault = Failure::Clear;
+    host.staged = StagedGas {
+        number: number,
+        entry: 0,
+        input: [0u64; 5],
+        arithmetic: 0,
+        output_serialization: 0,
+        exhausted_phase: 255,
+        fault_tag: 0,
+        recovered: false,
+    };
+    let mut remaining = budget;
+    let entered = debit_read(&mut host, 0, 384, &mut remaining);
+    if !entered {
+        return effect(0, false, 0);
+    }
+    let first = checked_int(args[0], &mut remaining, &mut host, &space, &backing, &image, &view);
+    let lhs = match first {
+        Some(v) => v,
+        None => {
+            return effect(budget - remaining, false, 0);
+        }
+    };
+    if int_narrowing(number) {
+        let reserved = args[1] != 0 || args[2] != 0 || args[3] != 0;
+        if reserved || args[4] > 1 {
+            host.fault = Failure::NumericFault;
+            host.staged.fault_tag = if reserved { 12u8 } else { 11u8 };
+            return effect(budget - remaining, false, 0);
+        }
+        let funded = debit_read(&mut host, 6, 4 * lhs.limbs, &mut remaining);
+        if !funded {
+            return effect(budget - remaining, false, 0);
+        }
+        match numeric_frame::narrow_int(&lhs, number == 0x10102) {
+            Some(value) => effect(budget - remaining, true, value),
+            None => {
+                host.staged.fault_tag = 7;
+                host.staged.recovered = args[4] == 1;
+                if args[4] == 0 {
+                    host.fault = Failure::NumericFault;
+                }
+                effect(budget - remaining, args[4] == 1, 0)
+            }
+        }
+    } else {
+        let other = checked_int(
+            args[1],
+            &mut remaining,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        let rhs = match other {
+            Some(v) => v,
+            None => {
+                return effect(budget - remaining, false, 0);
+            }
+        };
+        let limbs = if lhs.limbs > rhs.limbs { lhs.limbs } else { rhs.limbs };
+        let funded = debit_read(&mut host, 6, 4 * limbs, &mut remaining);
+        if !funded {
+            return effect(budget - remaining, false, 0);
+        }
+        let cmp = numeric_frame::compare_int(&lhs, &rhs);
+        let answer = match number {
+            0x1010a => cmp == IntOrdering::Equal,
+            0x1010b => cmp != IntOrdering::Equal,
+            0x1010c => cmp == IntOrdering::Less,
+            0x1010d => cmp != IntOrdering::Greater,
+            0x1010e => cmp == IntOrdering::Greater,
+            0x1010f => cmp != IntOrdering::Less,
+            _ => {
+                host.fault = Failure::Unavailable;
+                return effect(budget - remaining, false, 0);
+            }
+        };
+        effect(budget - remaining, true, if answer { 1 } else { 0 })
+    }
 }
