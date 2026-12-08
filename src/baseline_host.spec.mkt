@@ -253,3 +253,19 @@ pub fn read_ints(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+/// Checked signed 512-bit NEG, ADD and SUB. Both operands are authenticated before
+/// checking reserved registers. Charge bounded arithmetic before reporting overflow;
+/// r14 selects a trapping or recoverable numeric error. Successful calls charge a
+/// size probe and serialization before atomically publishing the canonical Int pointer.
+pub fn int_arithmetic(number: u32) -> bool;
+pub fn calculate_ints(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

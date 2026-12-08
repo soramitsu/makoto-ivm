@@ -1852,6 +1852,9 @@ fn deployed_context_requires_a_canonical_address_and_a_selected_name() {
 pub fn int_narrowing(number: u32) -> bool {
     number == 0x10102 || number == 0x10103
 }
+pub fn int_arithmetic(number: u32) -> bool {
+    number >= 0x10104 && number <= 0x10106
+}
 pub fn int_read_call(number: u32) -> bool {
     int_narrowing(number) || (number >= 0x1010a && number <= 0x1010f)
 }
@@ -1867,6 +1870,8 @@ fn debit_read(host: &mut State, phase: u8, fee: u64, remaining: &mut u64) -> boo
         host.staged.entry += fee;
     } else if phase >= 1 && phase <= 5 {
         host.staged.input[(phase - 1) as usize] += fee;
+    } else if phase == 8 {
+        host.staged.output_serialization += fee;
     } else {
         host.staged.arithmetic += fee;
     }
@@ -2025,6 +2030,40 @@ fn read_int_frame(
     }
 }
 
+fn begin_int(number: u32, remaining: &mut u64, host: &mut State) -> bool {
+    host.fault = Failure::Clear;
+    host.staged = StagedGas {
+        number: number,
+        entry: 0,
+        input: [0u64; 5],
+        arithmetic: 0,
+        output_serialization: 0,
+        exhausted_phase: 255,
+        fault_tag: 0,
+        recovered: false,
+    };
+    debit_read(&mut host, 0, 384, &mut remaining)
+}
+
+fn checked_int_mode(args: [u64; 5], binary: bool, host: &mut State) -> bool {
+    let reserved = (!binary && args[1] != 0) || args[2] != 0 || args[3] != 0;
+    if reserved || args[4] > 1 {
+        host.fault = Failure::NumericFault;
+        host.staged.fault_tag = if reserved { 12u8 } else { 11u8 };
+        return false;
+    }
+    true
+}
+
+fn int_fault(tag: u8, mode: u64, charge: u64, host: &mut State) -> Effect {
+    host.staged.fault_tag = tag;
+    host.staged.recovered = mode == 1;
+    if mode == 0 {
+        host.fault = Failure::NumericFault;
+    }
+    effect(charge, mode == 1, 0)
+}
+
 pub fn read_ints(
     number: u32,
     args: [u64; 5],
@@ -2038,19 +2077,8 @@ pub fn read_ints(
     if !int_read_call(number) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
-    host.fault = Failure::Clear;
-    host.staged = StagedGas {
-        number: number,
-        entry: 0,
-        input: [0u64; 5],
-        arithmetic: 0,
-        output_serialization: 0,
-        exhausted_phase: 255,
-        fault_tag: 0,
-        recovered: false,
-    };
     let mut remaining = budget;
-    let entered = debit_read(&mut host, 0, 384, &mut remaining);
+    let entered = begin_int(number, &mut remaining, &mut host);
     if !entered {
         return effect(0, false, 0);
     }
@@ -2062,10 +2090,8 @@ pub fn read_ints(
         }
     };
     if int_narrowing(number) {
-        let reserved = args[1] != 0 || args[2] != 0 || args[3] != 0;
-        if reserved || args[4] > 1 {
-            host.fault = Failure::NumericFault;
-            host.staged.fault_tag = if reserved { 12u8 } else { 11u8 };
+        let valid = checked_int_mode(args, false, &mut host);
+        if !valid {
             return effect(budget - remaining, false, 0);
         }
         let funded = debit_read(&mut host, 6, 4 * lhs.limbs, &mut remaining);
@@ -2074,14 +2100,7 @@ pub fn read_ints(
         }
         match numeric_frame::narrow_int(&lhs, number == 0x10102) {
             Some(value) => effect(budget - remaining, true, value),
-            None => {
-                host.staged.fault_tag = 7;
-                host.staged.recovered = args[4] == 1;
-                if args[4] == 0 {
-                    host.fault = Failure::NumericFault;
-                }
-                effect(budget - remaining, args[4] == 1, 0)
-            }
+            None => int_fault(7, args[4], budget - remaining, &mut host),
         }
     } else {
         let other = checked_int(
@@ -2119,4 +2138,102 @@ pub fn read_ints(
         };
         effect(budget - remaining, true, if answer { 1 } else { 0 })
     }
+}
+
+pub fn calculate_ints(
+    number: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !int_arithmetic(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut remaining = budget;
+    let entered = begin_int(number, &mut remaining, &mut host);
+    if !entered {
+        return effect(0, false, 0);
+    }
+    let first = checked_int(args[0], &mut remaining, &mut host, &space, &backing, &image, &view);
+    let lhs = match first {
+        Some(v) => v,
+        None => {
+            return effect(budget - remaining, false, 0);
+        }
+    };
+    let binary = number != 0x10104;
+    let rhs = if binary {
+        let other = checked_int(
+            args[1],
+            &mut remaining,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        match other {
+            Some(v) => v,
+            None => {
+                return effect(budget - remaining, false, 0);
+            }
+        }
+    } else {
+        lhs
+    };
+    let valid = checked_int_mode(args, binary, &mut host);
+    if !valid {
+        return effect(budget - remaining, false, 0);
+    }
+    let limbs = if lhs.limbs >= rhs.limbs { lhs.limbs } else { rhs.limbs };
+    let fee = match int_domain::additive_fee(limbs) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let funded = debit_read(&mut host, 6, fee, &mut remaining);
+    if !funded {
+        return effect(budget - remaining, false, 0);
+    }
+    let calculated = if binary {
+        numeric_frame::add_int(&lhs, &rhs, number == 0x10106)
+    } else {
+        numeric_frame::negate_int(&lhs)
+    };
+    let value = match calculated {
+        Some(v) => v,
+        None => {
+            return int_fault(1, args[4], budget - remaining, &mut host);
+        }
+    };
+    let probe = debit_read(
+        &mut host,
+        8,
+        4 * numeric_frame::int_probe_limbs(&value),
+        &mut remaining,
+    );
+    if !probe {
+        return effect(budget - remaining, false, 0);
+    }
+    let size = numeric_frame::int_size(&value);
+    let serialized = debit_read(&mut host, 8, 39 + 3 * size as u64, &mut remaining);
+    if !serialized {
+        return effect(budget - remaining, false, 0);
+    }
+    let mut inner = [0u8; 108];
+    let mut envelope = [0u8; 147];
+    let frame_size = numeric_frame::write_int(&value, &mut inner);
+    if frame_size != Some(size) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let encoded = pointer_abi::encode(Kind::Int, &inner, size, &mut envelope);
+    if encoded != Some(size + 39) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    publish_bytes(&envelope, 0, 39 + size, budget - remaining, &mut host, &space, &mut backing)
 }

@@ -33,6 +33,8 @@ fn run(
     registers: [u64; 5],
     memory: &[u8],
     image: &[u8],
+    reserve: usize,
+    heap_limit: u64,
 ) -> Vec<u64> {
     let mut vm = IVM::new(100);
     if core {
@@ -41,8 +43,11 @@ fn run(
     vm.set_gas_limit(gas);
     vm.load_program_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
         .unwrap();
-    vm.alloc_input_tlv(memory).unwrap();
-    vm.memory.set_heap_limit(320).unwrap();
+    let mut initial = memory.to_vec();
+    initial.resize(reserve, 0);
+    vm.alloc_input_tlv(&initial).unwrap();
+    vm.memory.set_heap_max_limit(heap_limit).unwrap();
+    vm.memory.set_heap_limit(heap_limit).unwrap();
     let heap = vm.alloc_heap(320).unwrap();
     vm.memory.store_bytes(heap, memory).unwrap();
     for (r, v) in registers.into_iter().enumerate() {
@@ -51,6 +56,7 @@ fn run(
     let result = match vm.run() {
         Ok(()) => 0,
         Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+        Err(VMError::Trap(VmTrap::OutOfMemory)) => 2,
         Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall, phase })) => {
             assert_eq!(syscall, number);
             10 + phase as u64
@@ -82,10 +88,21 @@ fn run(
     let mut read = vec![0; memory.len()];
     vm.load_bytes(Memory::INPUT_START, &mut read).unwrap();
     assert_eq!(read, memory);
-    assert_eq!(
-        vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START,
-        ((memory.len() + 7) & !7) as u64
-    );
+    vm.load_bytes(heap, &mut read).unwrap();
+    assert_eq!(read, memory);
+    output.push(vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START);
+    output.push(vm.alloc_heap(0).unwrap() - heap);
+    if (0x10104..=0x10106).contains(&number) && output[6] == 1 {
+        let ptr = vm.register(10);
+        let mut header = [0; 7];
+        vm.load_bytes(ptr, &mut header).unwrap();
+        let length = u32::from_be_bytes(header[3..].try_into().unwrap()) as usize;
+        assert!(length <= 108);
+        let mut encoded = vec![0; 39 + length];
+        vm.load_bytes(ptr, &mut encoded).unwrap();
+        ivm::numeric_tlv::decode_int_bytes(&encoded).unwrap();
+        output.extend(encoded.into_iter().map(u64::from));
+    }
     output
 }
 fn main() {
@@ -103,13 +120,19 @@ fn main() {
         let gas = word(&mut input);
         let registers = std::array::from_fn(|_| word(&mut input));
         let mut bytes = vec![0; word(&mut input) as usize];
+        let reserve = word(&mut input) as usize;
+        let heap_limit = word(&mut input);
         input.read_exact(&mut bytes).unwrap();
         let mut image = vec![0; word(&mut input) as usize];
         input.read_exact(&mut image).unwrap();
-        let reference = run(true, number, gas, registers, &bytes, &image);
+        let reference = run(
+            true, number, gas, registers, &bytes, &image, reserve, heap_limit,
+        );
         assert_eq!(
             reference,
-            run(false, number, gas, registers, &bytes, &image)
+            run(
+                false, number, gas, registers, &bytes, &image, reserve, heap_limit
+            )
         );
         println!(
             "{}",

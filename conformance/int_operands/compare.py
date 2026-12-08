@@ -53,18 +53,20 @@ class Row:
     gas: int
     regs: tuple
     memory: bytes
+    reserve: int
+    heap: int
 
     def encode(self, image):
-        return struct.pack("<8Q", self.number, self.gas, *self.regs, len(self.memory)) + self.memory + struct.pack("<Q",len(image)) + image
+        return struct.pack("<10Q", self.number, self.gas, *self.regs, len(self.memory), self.reserve, self.heap) + self.memory + struct.pack("<Q",len(image)) + image
 
 
 def cases():
     rows = []
-    def add(op, left, right=None, *, gas=10_000, mode=0, reserved=0, p=BASE, q=None, raw=False):
+    def add(op, left, right=None, *, gas=10_000, mode=0, reserved=0, p=BASE, q=None, raw=False, reserve=None, heap=640):
         a = left if raw else integer(left)
         b = b"" if right is None else (right if raw else integer(right))
         memory = a.ljust(160, b"\0") + b if b else a
-        rows.append(Row(0x10100 + op, gas, (p, q if q is not None else (BASE+160 if b else 0), reserved, 0, mode), memory))
+        rows.append(Row(0x10100 + op, gas, (p, q if q is not None else (BASE+160 if b else 0), reserved, 0, mode), memory, len(memory) if reserve is None else reserve, heap))
     values = [0, -1, 1, 127, -128, 128, -129, -(1<<63)-1, -(1<<63), (1<<63)-1, 1<<63,
               MASK, MASK+1, (1<<511)-1, -(1<<511), (1<<503)-1, -(1<<503)]
     for op in (2,3):
@@ -116,6 +118,41 @@ def cases():
             add(op,-4,3,p=p,q=q)
     tail=bytes(313)+integer(0)[:7]
     add(2,tail,p=0x100000+313,raw=True)
+    lo, hi = -(1<<511), (1<<511)-1
+    for op in (4, 5, 6):
+        binary = op != 4
+        for a in values:
+            for b in ((0, -1, 1, hi, lo) if binary else (None,)):
+                for mode in (0, 1):
+                    add(op, a, b, mode=mode)
+        if binary:
+            for limb in range(1, 8):
+                edge = 1 << (64 * limb)
+                for a, b in [(edge-1, 1), (-edge, -1), (-edge+1, edge), (edge-1, edge)]:
+                    add(op, a, b)
+        for a, b in [(1, -3), (0, 0), (hi, 1), (lo, 1)]:
+            add(op, a, b if binary else None, reserve=65536)
+            add(op, a, b if binary else None, reserve=65536, heap=320)
+        for mode, reserved in [(2,0),(1,1),(2,1)]:
+            add(op, 1, -1 if binary else None, mode=mode, reserved=reserved)
+        for invalid in examples:
+            add(op, good if binary else invalid, invalid if binary else None, raw=True, mode=1)
+        for p in (24, 0x100000):
+            add(op, 7, -9 if binary else None, p=p, q=24 if binary else 0)
+        a, b = (1<<126), -9
+        n = {-1: 0, 4: -a, 5: a+b, 6: a-b}[op]
+        def input_fees(n):
+            size=44+len(signed(n))
+            return [7,size,size+32,4*((size+7)//8),4*((size-40+7)//8)]
+        costs = [384, *input_fees(a)]
+        if binary:
+            costs += input_fees(b)
+        costs += [4*(3*2+2), 4*((abs(n).bit_length()+1+63)//64), 39+3*(44+len(signed(n))), 1]
+        boundary=5
+        for stage in [0,*costs]:
+            boundary+=stage
+            for gas in [boundary-1, boundary]:
+                add(op, a, b if binary else None, gas=gas)
     return rows
 
 
@@ -148,7 +185,7 @@ def main():
                         raise ValueError((backend,start+i,hex(row.number),row.gas,row.regs,a,b))
                     tag=a.split()[0]
                     statuses[tag]=statuses.get(tag,0)+1
-            assert all(str(code).encode() in statuses for code in (0,1,10,11,12,13,14,15,16,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
-            print(f"{len(rows)} original CoreHost/DefaultHost register, gas, phase and refusal decisions matched {backend}.",flush=True)
+            assert all(str(code).encode() in statuses for code in (0,1,2,10,11,12,13,14,15,16,18,101,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
+            print(f"{len(rows)} original CoreHost/DefaultHost register, gas, phase, allocation, result-byte and refusal decisions matched {backend}.",flush=True)
 if __name__=="__main__":
     main()

@@ -444,6 +444,7 @@ fn execute(
                     && number != baseline_host::SYSVAR_CHAIN_ID
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::int_read_call(number)
+                    && !baseline_host::int_arithmetic(number)
                     && !baseline_host::handles_sm4_aead(number)
                     && !value_syscall::handles(number)
                     && !baseline_host::handles_authority(
@@ -455,7 +456,8 @@ fn execute(
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if baseline_host::int_read_call(number) {
+            let change = if baseline_host::int_read_call(number)
+                || baseline_host::int_arithmetic(number) {
                 let args = [
                     argument,
                     reg(&machine, 11),
@@ -463,17 +465,31 @@ fn execute(
                     reg(&machine, 13),
                     reg(&machine, 14),
                 ];
-                let read = baseline_host::read_ints(
-                    number,
-                    args,
-                    machine.gas - price,
-                    &mut host,
-                    &space,
-                    &backing,
-                    &code,
-                    &view,
-                );
-                read
+                if baseline_host::int_arithmetic(number) {
+                    let changed = baseline_host::calculate_ints(
+                        number,
+                        args,
+                        machine.gas - price,
+                        &mut host,
+                        &space,
+                        &mut backing,
+                        &code,
+                        &view,
+                    );
+                    changed
+                } else {
+                    let read = baseline_host::read_ints(
+                        number,
+                        args,
+                        machine.gas - price,
+                        &mut host,
+                        &space,
+                        &backing,
+                        &code,
+                        &view,
+                    );
+                    read
+                }
             } else if value_syscall::handles(number) {
                 let value = baseline_host::value_call(
                     number,
@@ -544,7 +560,9 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) || baseline_host::int_narrowing(number) {
+                if baseline_host::int_constructor(number)
+                    || baseline_host::int_narrowing(number)
+                    || baseline_host::int_arithmetic(number) {
                     store(
                         &mut machine,
                         11,

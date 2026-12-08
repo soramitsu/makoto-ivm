@@ -30,10 +30,10 @@ fn read_word() -> Option<u64>
 fn one() -> bool
     uses io
 {
-    let mut input = [0u64; 8];
+    let mut input = [0u64; 10];
     let mut i = 0usize;
-    while i < 8
-        decreases 8 - i
+    while i < 10
+        decreases 10 - i
     {
         let value = read_word();
         input[i] = match value {
@@ -46,10 +46,17 @@ fn one() -> bool
     }
     let number = input[0] as u32;
     let size = input[7] as usize;
-    if size > 320 || !baseline_host::int_read_call(number) {
+    let reserve = input[8] as usize;
+    let heap_limit = input[9] as usize;
+    if size > 320
+        || reserve < size
+        || reserve > 65536
+        || heap_limit < 320
+        || heap_limit > 640
+        || (!baseline_host::int_read_call(number) && !baseline_host::int_arithmetic(number)) {
         return false;
     }
-    let mut bytes = [0u8; 640];
+    let mut bytes = [0u8; 1280];
     i = 0;
     while i < size
         decreases size - i
@@ -87,13 +94,13 @@ fn one() -> bool
         };
         i += 1;
     }
-    let mut layout = baseline_memory::windowed_layout(512, 320, false);
-    let window = baseline_memory::add_window(&mut layout, 0x200000, 320);
-    let heap = baseline_memory::add_window(&mut layout, 0x100000, 320);
+    let mut layout = baseline_memory::windowed_layout(512, heap_limit, false);
+    let window = baseline_memory::add_window(&mut layout, 0x200000, 640);
+    let heap = baseline_memory::add_window(&mut layout, 0x100000, heap_limit);
     if !heap {
         return false;
     }
-    let mut host = baseline_host::start(320);
+    let mut host = baseline_host::start(heap_limit);
     let mut empty = [0u8; 0];
     let allocated = baseline_host::invoke(
         0xf0,
@@ -111,10 +118,10 @@ fn one() -> bool
     while i < size
         decreases size - i
     {
-        bytes[320 + i] = bytes[i];
+        bytes[640 + i] = bytes[i];
         i += 1;
     }
-    let ready = baseline_host::reserve_input(&mut host, size);
+    let ready = baseline_host::reserve_input(&mut host, reserve);
     if !window || !ready {
         return false;
     }
@@ -142,13 +149,21 @@ fn one() -> bool
         return false;
     }
     let stop = execution.stop;
-    if bytes != before || baseline_host::input_used(&host) != size {
-        return false;
+    i = 0;
+    while i < size
+        decreases size - i
+    {
+        if bytes[i] != before[i] || bytes[640 + i] != before[640 + i] {
+            return false;
+        }
+        i += 1;
     }
     let status = if stop == Stop::Halted {
         0u64
     } else if stop == Stop::OutOfGas {
         1u64
+    } else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory {
+        2u64
     } else if stop == Stop::HostFault && host.fault == Failure::StagedOutOfGas {
         10 + host.staged.exhausted_phase as u64
     } else if stop == Stop::HostFault && host.fault == Failure::NumericFault {
@@ -186,6 +201,33 @@ fn one() -> bool
     field(host.staged.arithmetic);
     field(0);
     field(host.staged.output_serialization);
+    field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
+    field(baseline_host::heap_used(&host) as u64);
+    if completion == 1 && baseline_host::int_arithmetic(number) {
+        let first = match baseline_memory::offset(&layout, vm.registers[10], 7) {
+            Some(value) => value,
+            None => {
+                return false;
+            }
+        };
+        let length = (bytes[first + 3] as usize) << 24
+            | (bytes[first + 4] as usize) << 16
+            | (bytes[first + 5] as usize) << 8
+            | bytes[first + 6] as usize;
+        if length > 108
+            || baseline_memory::offset(&layout, vm.registers[10], 39 + length) != Some(first) {
+            return false;
+        }
+        i = 0;
+        while i < 39 + length
+            decreases 39 + length - i
+        {
+            field(bytes[first + i] as u64);
+            i += 1;
+        }
+    } else if bytes != before {
+        return false;
+    }
     println();
     true
 }
