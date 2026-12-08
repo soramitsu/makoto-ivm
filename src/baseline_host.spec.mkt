@@ -36,6 +36,7 @@ pub enum Failure {
     Unavailable,
     OutOfMemory,
     NoritoInvalid,
+    DecodeError,
     AbiTypeNotAllowed,
     OutOfGas,
     Workspace,
@@ -268,6 +269,20 @@ pub fn int_arithmetic(number: u32) -> bool;
 pub fn calculate_ints(
     number: u32,
     args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Convert a canonical nominal Name to a distinct framed StatePath. Preparation
+/// reserves 16 + the input frame length + 310. Success refunds unused output
+/// capacity. The guest receives a NoritoBytes pointer only after full encoding.
+pub const STATE_PATH_FROM_NAME: u32 = 0x010037;
+pub fn path_from_name(
+    pointer: u64,
     budget: u64,
     host: &mut State,
     space: &Layout,

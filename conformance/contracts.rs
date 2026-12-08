@@ -4,22 +4,23 @@ use ivm::{IvmProfileId, Memory, VMError, VmTrap};
 use std::io::{self, Write};
 
 fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Result<()> {
-    let verified = if mutation == 9 {
+    let verified = if mutation == 9 || mutation == 20 {
         let reason =
             ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap_err();
-        assert!(
-            reason
-                .to_string()
-                .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
-        );
+        if mutation == 9 {
+            assert!(reason.to_string().contains("under-reports transitively reachable Dynamic syscall 0x0000fe"));
+        } else {
+            assert!(reason.to_string().contains("literal index validation failed"));
+        }
         ivm::verify_contract_artifact_for_profile(
             &contract_artifact(),
             IvmProfileId::BASELINE_ABI_V1,
         )
         .unwrap()
     } else {
-        ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1).unwrap()
+        ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
+            .unwrap_or_else(|error| panic!("case {ordinal}: {error:?}"))
     };
     let keys = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
     let budget = iroha_allocation::AllocationBudget::new(10_485_760);
@@ -30,7 +31,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     )
     .unwrap();
     let mut manifest = verified.manifest.clone();
-    if mutation == 9 {
+    if mutation == 9 || mutation == 20 {
         manifest.code_hash = Some(ivm::contract_code_hash(image));
     }
     if mutation == 6 {
@@ -65,7 +66,11 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
-    vm.set_host(host);
+    if mutation == 19 {
+        vm.set_host(ivm::CoreHost::new());
+    } else {
+        vm.set_host(host);
+    }
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
     vm.set_gas_limit(gas);
@@ -104,7 +109,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             assert!(selected.select_entrypoint("absent").is_err());
             6
         }
-        9 => 9,
+        9 | 20 => 9,
         8 => {
             // Standalone Rust lacks live verifier authority. It first validates its call pointer.
             let mut standalone = ivm::IVM::new(10_000);
@@ -324,6 +329,63 @@ fn main() -> io::Result<()> {
                     for gas in [0, 9, 13, 14, 29, 30, 10_000] {
                         run(&image, gas, 16)?;
                     }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--state-path") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        let good = ivm_abi::codec::encode_canonical_norito(
+            &"balance".parse::<iroha_model_base::name::Name>().unwrap(),
+        )
+        .unwrap();
+        let unicode = ivm_abi::codec::encode_canonical_norito(
+            &"預金".parse::<iroha_model_base::name::Name>().unwrap(),
+        )
+        .unwrap();
+        let mut bad_crc = good.clone();
+        bad_crc[31] ^= 1;
+        let mut wrong_schema = good.clone();
+        wrong_schema[6] ^= 1;
+        let mut decomposed =
+            ivm_abi::codec::encode_canonical_norito(&"e\u{301}".to_owned()).unwrap();
+        decomposed[6..22].copy_from_slice(&good[6..22]);
+        let fixtures = [
+            (PointerType::Name, good.clone()),
+            (PointerType::Name, unicode),
+            (PointerType::Name, bad_crc),
+            (PointerType::Name, wrong_schema),
+            (PointerType::Name, decomposed),
+            (PointerType::Blob, good),
+            (PointerType::Name, vec![0; 311]),
+        ];
+        for (index, (kind, frame)) in fixtures.into_iter().enumerate() {
+            let mut words = vec![0x340a0000, 0x62010037, 0x20050a00];
+            words.extend_from_slice(&end);
+            let image = literal_workload(&original, &words, &[encode_tlv(kind, &frame).unwrap()]);
+            if matches!(index, 2..=4 | 6) {
+                run(&image, 10_000, 20)?;
+                continue;
+            }
+            // Root setup, LTL load and dispatch are priced before the fixed host reservation.
+            let bound =
+                16 + frame.len() as u64 + ivm::syscalls::STATE_MAP_MAX_BASE_FRAME_BYTES as u64;
+            for gas in [
+                0,
+                10,
+                bound,
+                bound + 10,
+                bound + 11,
+                bound + 12,
+                bound + 13,
+                bound + 14,
+                10_000,
+            ] {
+                for host in [0, 19] {
+                    run(&image, gas, host)?;
                 }
             }
         }

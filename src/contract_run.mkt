@@ -60,6 +60,7 @@ fn body(
                 return Stage::Bytecode;
             }
             if n != signature_syscall::NUMBER
+                && n != baseline_host::STATE_PATH_FROM_NAME
                 && !(deployed && baseline_host::identity_sysvar(n))
                 && !(n == baseline_host::SYSVAR_CHAIN_ID && chain_bound)
                 && !baseline_host::int_constructor(n)

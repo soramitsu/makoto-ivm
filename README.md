@@ -139,3 +139,15 @@ Checked `INT_NEG`, `INT_ADD` and `INT_SUB` operate on the signed 512-bit domain.
 The integer syscall range `0x10100`–`0x1011a` includes all 27 frozen ABI v1 integer calls. `INT_ISQRT`, `INT_ABS`, `INT_MIN`, `INT_MAX`, `INT_DIV_CEIL`, `INT_GCD` and `INT_MEAN` debit their individual logical arithmetic steps before computing. GCD takes absolute values before Euclidean division, square root uses the original Newton iteration, and mean divides the unreduced sum toward zero. The signed final range check follows all intermediate work.
 
 Registered signed entries with complete empty access declarations run the same 27 integer calls through the protected dispatcher. `conformance/compare_contracts.py --int-family` checks the original manifest, literal pointer table, result registers, cycles, gas and memory on success and refused execution.
+
+`STATE_PATH_FROM_NAME` (0x010037) converts a canonical `Name` literal or guest
+pointer to `NoritoBytes` containing the complete canonical `StatePath` frame.
+Preparation reserves 16 plus the input length plus 310 gas. A successful call
+pays 16 plus both actual frame lengths. Both standalone and signed protected
+invocations use the same implementation. The generic differential also checks
+guest-published inputs, heap spill and refusal before publication.
+
+Run `conformance/compare_literals.py --state-path` and
+`conformance/compare_contracts.py --state-path` with the original Rust and
+compiler paths documented above. `lean conformance/StatePathGas.lean` checks the
+frame and escrow bounds at the compact length transition.

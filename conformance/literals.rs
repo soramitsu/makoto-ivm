@@ -53,6 +53,7 @@ fn image_with_literals(words: &[u32], data: &[(u8, Vec<u8>)]) -> Vec<u8> {
 struct Oracle<W> {
     out: W,
     cases: usize,
+    core: bool,
 }
 impl<W: Write> Oracle<W> {
     fn run(
@@ -63,6 +64,9 @@ impl<W: Write> Oracle<W> {
         heap: u64,
     ) -> io::Result<(u64, u64)> {
         let mut vm = IVM::new(100);
+        if self.core {
+            vm.set_host(ivm::CoreHost::new());
+        }
         vm.memory.set_heap_max_limit(heap.max(256)).unwrap();
         vm.memory.set_heap_limit(heap).unwrap();
         vm.set_gas_limit(gas);
@@ -77,6 +81,7 @@ impl<W: Write> Oracle<W> {
             Err(VMError::Trap(VmTrap::OutOfGas)) => 4,
             Err(VMError::Trap(VmTrap::OutOfMemory)) => 10,
             Err(VMError::Trap(VmTrap::NoritoInvalid)) => 20,
+            Err(VMError::Trap(VmTrap::DecodeError)) => 22,
             Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { .. })) => 17,
             Err(VMError::Trap(VmTrap::UnknownSyscall(_))) => 9,
             Err(VMError::Trap(VmTrap::InvalidOpcode(_))) => 5,
@@ -130,8 +135,63 @@ fn main() -> io::Result<()> {
     let mut o = Oracle {
         out: io::stdout().lock(),
         cases: 0,
+        core: false,
     };
     let selection = std::env::args().nth(1);
+    if selection.as_deref() == Some("--state-path") {
+        use iroha_model_base::name::Name;
+        use ivm_abi::codec::encode_canonical_norito;
+        let original = encode_canonical_norito(&"預金".parse::<Name>().unwrap()).unwrap();
+        let mut damaged = original.clone();
+        damaged[31] ^= 1;
+        let mut wrong_schema = original.clone();
+        wrong_schema[6] ^= 1;
+        let mut decomposed = encode_canonical_norito(&"e\u{301}".to_owned()).unwrap();
+        decomposed[6..22].copy_from_slice(&original[6..22]);
+        for (kind, payload) in [
+            (PointerType::Name, original.clone()),
+            (PointerType::Name, damaged),
+            (PointerType::Name, wrong_schema),
+            (PointerType::Name, decomposed),
+            (PointerType::Blob, original),
+            (PointerType::Name, vec![0; 311]),
+        ] {
+            let gross =
+                16 + payload.len() as u64 + ivm::syscalls::STATE_MAP_MAX_BASE_FRAME_BYTES as u64;
+            let literal = [(0, encode_tlv(kind, &payload).unwrap())];
+            for publish in [false, true] {
+                let mut words = vec![op(0x34, 10, 0, 0)];
+                if publish {
+                    words.push(PUBLISH);
+                }
+                words.extend_from_slice(&[0x62010037, HALT]);
+                let artifact = image_with_literals(&words, &literal);
+                let before = if publish {
+                    5 + 16 + payload.len() as u64 + 39
+                } else {
+                    0
+                };
+                for budget in [
+                    0,
+                    gross + before,
+                    gross + before + 4,
+                    gross + before + 5,
+                    gross + before + 6,
+                    gross + before + 7,
+                    gross + before + 8,
+                    gross + before + 9,
+                    10_000,
+                ] {
+                    for core in [false, true] {
+                        o.core = core;
+                        o.run(&artifact, budget, if publish { 65_408 } else { 0 }, 192)?;
+                    }
+                }
+            }
+        }
+        eprintln!("{}", o.cases);
+        return Ok(());
+    }
     if matches!(selection.as_deref(), Some("--sm4-gcm" | "--sm4-ccm")) {
         if selection.as_deref()==Some("--sm4-gcm") { sm4_cases::run_gcm(&mut o)?; } else { sm4_cases::run(&mut o)?; }
         eprintln!("{}", o.cases);

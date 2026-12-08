@@ -441,6 +441,7 @@ fn execute(
             if !host_enabled
                 || (number != signature_syscall::NUMBER
                     && !deployed_identity
+                    && number != baseline_host::STATE_PATH_FROM_NAME
                     && number != baseline_host::SYSVAR_CHAIN_ID
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::int_read_call(number)
@@ -490,6 +491,16 @@ fn execute(
                     );
                     read
                 }
+            } else if number == baseline_host::STATE_PATH_FROM_NAME {
+                baseline_host::path_from_name(
+                    argument,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
             } else if value_syscall::handles(number) {
                 let value = baseline_host::value_call(
                     number,

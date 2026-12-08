@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--makoto-rustc", default="rustc")
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--signature-opcodes", action="store_true", help="exercise the direct signature instructions")
+    selected.add_argument("--state-path", action="store_true", help="exercise Name conversion and its host gas escrow")
     selected.add_argument("--signatures", action="store_true", help="exercise the three VERIFY_SIGNATURE schemes")
     selected.add_argument("--sm4-ccm", action="store_true", help="exercise SM4 CCM seal and open")
     selected.add_argument("--sm4-gcm", action="store_true", help="exercise SM4 GCM seal and open")
@@ -30,8 +31,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         oracle = Path(tmp) / "stock-ivm"
         interpreted = Path(tmp) / "literal-interpreter"
+        models=dependency_graph(rust_ivm)
         subprocess.run([args.iroha_rustc, "--edition=2024", "-L", f"dependency={rust_ivm.parent}",
-                        "--extern", f"ivm={rust_ivm}", "--extern", f"iroha_crypto={dependency_graph(rust_ivm)['iroha_crypto']}", HERE / "literals.rs", "-o", oracle], check=True)
+                        "--extern", f"ivm={rust_ivm}", "--extern", f"iroha_crypto={models['iroha_crypto']}",
+                        "--extern", f"ivm_abi={models['ivm_abi']}", "--extern", f"iroha_model_base={models['iroha_model_base']}", HERE / "literals.rs", "-o", oracle], check=True)
         build = [args.makoto_rustc, "--edition=2024", "-O", "-L", f"dependency={deps}"]
         for crate in ["kamotsu", "makoto_core", "makoto_interp"]:
             libs = list(deps.glob(f"lib{crate}-*.rlib"))
@@ -40,6 +43,8 @@ def main():
             build.extend(["--extern", f"{crate}={libs[0]}"])
         subprocess.run([*build, HERE / "literal_interpreter.rs", "-o", interpreted], check=True, cwd=deps)
         selection = ["--signature-opcodes"] if args.signature_opcodes else ["--signatures"] if args.signatures else []
+        if args.state_path:
+            selection = ["--state-path"]
         if args.sm4_ccm:
             selection = ["--sm4-ccm"]
         if args.sm4_gcm:

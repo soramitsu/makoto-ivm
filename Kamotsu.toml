@@ -12,6 +12,7 @@ modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_ru
 [dependencies]
 bech32 = { path = "../bech32" }
 aes = { path = "../aes" }
+iroha_model_base = { path = "../iroha_model_base" }
 iroha_primitives = { path = "../iroha_primitives" }
 byteorder = { path = "../byteorder" }
 ivm_abi = { path = "../ivm_abi" }

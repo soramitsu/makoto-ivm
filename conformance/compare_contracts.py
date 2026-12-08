@@ -25,7 +25,7 @@ def dependency_graph(root):
         if not record.is_file():
             continue
         for _, crate, _, stamp in json.loads(record.read_bytes())["deps"]:
-            if crate not in {"ivm_abi", "iroha_data_model", "iroha_crypto", "norito", "iroha_allocation"}:
+            if crate not in {"iroha_model_base", "ivm_abi", "iroha_data_model", "iroha_crypto", "norito", "iroha_allocation"}:
                 continue
             stamp_hex = stamp.to_bytes(8, "little").hex()
             for candidate in fingerprints.glob("*/lib-" + crate):
@@ -46,6 +46,7 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
     selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
@@ -78,6 +79,8 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.state_path:
+            selection = ["--state-path"]
         if args.int_family:
             selection = ["--int-family"]
         if args.int_words:

@@ -2321,3 +2321,67 @@ pub fn calculate_ints(
     }
     publish_bytes(&envelope, 0, 39 + size, budget - remaining, &mut host, &space, &mut backing)
 }
+
+pub fn path_from_name(
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    // Rust's quote accepts the largest representation under any first-release
+    // layout: 255 name bytes, 40 frame bytes, seven alignment bytes and eight length bytes.
+    let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut name = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if name.type_id != pointer_abi::type_id(Kind::Name) || name.length > 310 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 16 + name.length as u64 + 310;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let failure = authenticate_value(&mut name, pointer, &space, &backing);
+    if failure != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            failure,
+            if failure == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let mut framed = [0u8; 310];
+    copy_blob(&mut framed, name, &backing, &image);
+    let span = match state_path::open_name(&framed, name.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let mut path = [0u8; 310];
+    let encoded = state_path::encode(&framed, span.start, span.end, &mut path);
+    let size = match encoded {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let mut envelope = [0u8; 349];
+    let tlv = pointer_abi::encode(Kind::NoritoBytes, &path, size, &mut envelope);
+    let used = match tlv {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&envelope, 0, used, quote, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(16 + name.length as u64 + size as u64, true, published.value);
+    }
+    published
+}

@@ -34,6 +34,7 @@ fn status(s: Stop, host_fault: Failure) -> u64 {
     if s == Stop::HostFault && host_fault == Failure::NoritoInvalid {
         return 20;
     }
+    if s == Stop::HostFault && host_fault == Failure::DecodeError { return 22; }
     if s == Stop::Halted {
         return 0;
     }

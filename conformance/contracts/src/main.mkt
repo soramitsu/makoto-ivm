@@ -111,6 +111,10 @@ fn check_machine(
         && host.fault == Failure::QuoteExceeded
         && host.actual == 32 {
         12 + host.quoted
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::DecodeError {
+        10
     } else if invocation.stage == Stage::InvalidResult {
         10
     } else if invocation.binding == Binding::BadSignature {
