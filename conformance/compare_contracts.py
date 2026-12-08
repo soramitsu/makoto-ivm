@@ -46,6 +46,7 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
@@ -77,6 +78,8 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.int_family:
+            selection = ["--int-family"]
         if args.int_words:
             selection = ["--int-words"]
         if args.chain_id:

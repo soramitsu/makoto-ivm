@@ -95,6 +95,10 @@ fn check_machine(
         && invocation.stop == Stop::HostFault
         && host.fault == Failure::StagedOutOfGas {
         100 + host.staged.exhausted_phase as u64
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::NumericFault {
+        300 + host.staged.fault_tag as u64
     } else if invocation.stage == Stage::BadReturn
         || (invocation.stage == Stage::Execution && invocation.stop == Stop::AssertionFailed) {
         2

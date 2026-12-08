@@ -157,7 +157,8 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     assert_eq!(actual, 32);
                     12 + quoted
                 }
-                other => panic!("case {ordinal}, unexpected result {other:?}"),
+                Err(VMError::Trap(VmTrap::NumericFault(fault))) => 300 + fault.tag(),
+        other => panic!("case {ordinal}, unexpected result {other:?}"),
             }
         }
     };
@@ -228,6 +229,28 @@ fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>])
     }
     bytes
 }
+fn int_literal(word: i64) -> Vec<u8> {
+    let mut image =
+        ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::BASELINE_ABI_V1, 0);
+    for instruction in [0x62010100u32, 0x49000000] {
+        image.extend(instruction.to_le_bytes());
+    }
+    let mut vm = ivm::IVM::new(100);
+    vm.set_host(ivm::CoreHost::new());
+    vm.set_gas_limit(20_000);
+    vm.load_program_for_profile(&image, IvmProfileId::BASELINE_ABI_V1)
+        .unwrap();
+    vm.set_register(10, word as u64);
+    vm.run().unwrap();
+    let pointer = vm.register(10);
+    let mut header = [0; 7];
+    vm.load_bytes(pointer, &mut header).unwrap();
+    let mut tlv = vec![0; 39 + u32::from_be_bytes(header[3..].try_into().unwrap()) as usize];
+    vm.load_bytes(pointer, &mut tlv).unwrap();
+    ivm::numeric_tlv::decode_int_bytes(&tlv).unwrap();
+    tlv
+}
+
 fn signed_aead(
     gcm: bool,
     original: &[u8],
@@ -301,6 +324,41 @@ fn main() -> io::Result<()> {
                     for gas in [0, 9, 13, 14, 29, 30, 10_000] {
                         run(&image, gas, 16)?;
                     }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--int-family") {
+        for number in 0x10100..=0x1011au32 {
+            let constructor = number <= 0x10101;
+            let unary = matches!(number, 0x10102..=0x10104 | 0x10110 | 0x10114 | 0x10115);
+            for (left, right, mode) in [(13, 3, 0), (-13, 0, 0), (-13, -3, 1), (7, -2, 3)] {
+                let literals = if constructor {
+                    vec![]
+                } else if unary {
+                    vec![int_literal(left)]
+                } else {
+                    vec![int_literal(left), int_literal(right)]
+                };
+                let mut words = vec![0x20080c00, 0x200c0000, 0x200d0000, 0x200e0000 | mode];
+                if constructor {
+                    words.push(0x200a0000 | u32::from(left as u8));
+                } else {
+                    words.push(0x340a0000);
+                }
+                words.push(if constructor || unary {
+                    0x200b0000
+                } else {
+                    0x340b0001
+                });
+                words.extend([0x62000000 | number, 0x20050a00, 0x200c0800]);
+                words.extend_from_slice(&end);
+                let image = literal_workload(&original, &words, &literals);
+                for gas in [10, 420, 850, 100_000] {
+                    run(&image, gas, 0)?;
                 }
             }
         }
