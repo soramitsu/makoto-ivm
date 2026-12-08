@@ -191,6 +191,32 @@ def cases():
                 boundary+=stage
                 for gas in [boundary-1,boundary]:
                     add(op,a,b,gas=gas)
+    for op in (16,17,18,19):
+        binary = op != 16
+        for a in (0, 1, -1, lo, lo+1, hi, hi-1, 1<<255, -(1<<255), 1<<510):
+            for b in ((lo,hi,0,1,-1,1<<256) if binary else (None,)):
+                add(op,a,b,mode=255,reserved=42)
+        for invalid in examples:
+            add(op,good if binary else invalid,invalid if binary else None,raw=True)
+        add(op, -11, 3 if binary else None, reserve=65536)
+        add(op, -11, 3 if binary else None, reserve=65536, heap=320)
+        add(op, 9, -3 if binary else None, p=24, q=0x100000+160 if binary else 7)
+        for a,b in [(lo,-1),(hi,hi),(7,-3),(1<<63,1<<64),(0,0)]:
+            lhs=max(1,(abs(a).bit_length()+63)//64)
+            rhs=max(1,(abs(b).bit_length()+63)//64) if binary else lhs
+            exact={16:-a,17:a+b,18:a-b,19:a*b}[op]
+            source=max(1,(abs(exact).bit_length()+64)//64)
+            wrapped=((exact-lo)%(1<<512))+lo
+            arithmetic=lhs*rhs+lhs+rhs if op==19 else 2*max(lhs,rhs)+1
+            stages=[384,*input_fees(a)]
+            if binary:
+                stages.extend(input_fees(b))
+            stages += [4*arithmetic, 4*(source+24+min(source,8)), 4*max(1,(abs(wrapped).bit_length()+64)//64), 39+3*(44+len(signed(wrapped))), 1]
+            remaining=5
+            for fee in [0,*stages]:
+                remaining+=fee
+                for gas in [remaining-1,remaining]:
+                    add(op,a,b if binary else None,gas=gas,mode=196,reserved=119)
     return rows
 
 
