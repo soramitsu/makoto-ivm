@@ -151,3 +151,24 @@ Run `conformance/compare_literals.py --state-path` and
 `conformance/compare_contracts.py --state-path` with the original Rust and
 compiler paths documented above. `lean conformance/StatePathGas.lean` checks the
 frame and escrow bounds at the compact length transition.
+
+### Read-only durable scalars
+
+A deployed public Unit entry can query `STATE_HAS` and `STATE_LEN` for one
+declared scalar. The ledger owner authenticates its address, row and original
+value length against the predecessor World before installing them with
+`baseline_host::bind_scalar`. The guest must supply a canonical StatePath for
+that exact declaration. A wildcard hint does not widen the installed scope.
+A present row can satisfy HAS from its commitment alone. LEN needs the original
+payload length and sets r11 to distinguish an empty value from absence. Changing
+the address or failing to bind the row clears prior observations. These calls
+do not enable writes, maps, enumeration or unrestricted ledger execution.
+
+Run `conformance/compare_contracts.py --state-reads` with the same paths as
+the other protected-entry comparisons. It exercises the stock signed projection
+and WsvHost on absent, empty and nonempty values, including type and name
+disagreement, path errors and gas exhaustion. The peer's certified Worker
+comparison supplies a separate end-to-end check of the deployed gas receipt.
+`kamotsu --package . prove --item baseline_host::scalar_word` checks the word
+projection and size bound. The World opening and scoped key live in
+`iroha_core::contract_state_rows`.

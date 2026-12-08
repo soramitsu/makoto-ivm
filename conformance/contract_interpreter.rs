@@ -18,6 +18,7 @@ fn main() {
     let memory_bytes = std::env::args()
         .nth(2)
         .map_or(176, |s| s.parse().expect("comparison RAM size"));
+    let field_count = std::env::args().nth(3).map_or(17, |n| n.parse::<usize>().unwrap());
     let checked =
         kamotsu::load(std::path::Path::new(&package)).expect("check contract conformance");
     let program = checked.program();
@@ -41,7 +42,7 @@ fn main() {
             assert!(tail.is_empty());
             break;
         }
-        let (head, mut body) = orig.split_at(16 * 8);
+        let (head, mut body) = orig.split_at(field_count * 8);
         let fields: Vec<_> = head
             .chunks_exact(8)
             .map(|s| u64::from_le_bytes(s.try_into().unwrap()))

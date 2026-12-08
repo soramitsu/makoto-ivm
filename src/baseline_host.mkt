@@ -15,6 +15,13 @@ pub fn start(heap_ceiling: usize) -> State {
         chain_id_len: 0,
         contract_address: [0u8; 60],
         address_bound: false,
+        state_name: [0u8; 32],
+        state_present: false,
+        state_length: 0,
+        state_length_known: false,
+        state_read_denied: false,
+        queried_has: false,
+        queried_len: false,
         contract_subject: [0u8; 32],
         subject_ready: false,
         selector: [0u8; 64],
@@ -112,6 +119,13 @@ pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
 
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.address_bound = false;
+    host.state_name = [0u8; 32];
+    host.state_present = false;
+    host.state_length = 0;
+    host.state_length_known = false;
+    host.state_read_denied = false;
+    host.queried_has = false;
+    host.queried_len = false;
     host.subject_ready = false;
     host.selector_len = 0;
     let hrp = b"irohac";
@@ -147,7 +161,7 @@ pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
 // ContractAddress::subject_id, V1. The authenticated address is its canonical 60-byte
 // Bech32m literal. The public candidate is the marked Iroha Hash of tag, literal and
 // the big-endian counter. Select the first canonical nonidentity prime-order point.
-fn subject_key(address: &[u8; 60]) -> Option<[u8; 32]> {
+pub fn subject_key(address: &[u8; 60]) -> Option<[u8; 32]> {
     let tag = b"iroha:contract-subject:hash-to-point:v1:";
     let mut preimage = [0u8; 104];
     let mut i: usize = 0;
@@ -2384,4 +2398,233 @@ pub fn path_from_name(
         return effect(16 + name.length as u64 + size as u64, true, published.value);
     }
     published
+}
+
+// Scalar declarations are identifiers, so slash-delimited reservations can only
+// match at the exact root. Underscore-delimited native namespaces include descendants.
+fn reserved_name(text: &[u8], start: usize, end: usize, roots: &[u8], descendants: bool) -> bool {
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < roots.len()
+        decreases roots.len() - i
+    {
+        if roots[i] == 124 {
+            let n = i - at;
+            if end - start == n || (descendants && end - start > n && text[start + n] == 95) {
+                let mut j = 0usize;
+                while j < n && roots[at + j] == text[start + j]
+                    decreases n - j
+                {
+                    j += 1;
+                }
+                if j == n {
+                    return true;
+                }
+            }
+            at = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+fn opaque_scalar(text: &[u8], start: usize, end: usize) -> bool {
+    let exact = b"multisig|asset_lock_control_v1|retail_day_policy_v1|asset_fi_v1|asset_fi_link_attestation_v1|asset_fi_link_v1|asset_uid_enrollment_v1|asset_uid_system_v1|asset_uid_reader_v1|asset_uid_policy_v1|asset_uid_binding_v1|asset_uid_usage_v1|retail_day_activation_v1|retail_day_identity_v1|retail_day_usage_v1|retail_day_monetary_operation_v1|sc|da_ingest_quota_v1|faucet_claim_consumed_v1|";
+    let descendants = b"sorafs_final_promotion_authority_v1|sorafs_final_promotion_account_custody_v1|sorafs_stream_token_custody_v1|sorafs_stream_token_operation_v1|sorafs_stream_token_gateway_v1|merge_execution_batch_applied|merge_execution_lane_applied|merge_lane_frontier_v1|queue_plan_admission_v2|queue_plan_pending_obligation_v1|queue_plan_pending_route_member_v1|queue_plan_pending_signed_alias_member_v1|queue_plan_signed_alias_terminal_v1|nexus_fee_receipt_settled|nexus_fee_settlement_settled|sealed_tx_commitment|";
+    reserved_name(&text, start, end, &exact, false)
+        || reserved_name(&text, start, end, &descendants, true)
+}
+pub fn bind_scalar(
+    host: &mut State,
+    scope: [u8; 32],
+    logical: &[u8],
+    start: usize,
+    end: usize,
+    present: bool,
+    length: Option<usize>,
+) -> bool {
+    host.state_name = [0u8; 32];
+    host.state_present = false;
+    host.state_length = 0;
+    host.state_length_known = false;
+    host.state_read_denied = false;
+    host.queried_has = false;
+    host.queried_len = false;
+    if !host.address_bound
+        || iroha_hash::hash_bytes(&host.contract_address) != scope
+        || !state_path::valid(&logical, start, end)
+        || end - start > 16384 - 68 {
+        return false;
+    }
+    if match length {
+        Some(n) => !present || n > 524288,
+        None => false,
+    } {
+        return false;
+    }
+    host.state_name = match iroha_hash::hash_range(&logical, start, end - start) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    host.state_present = present;
+    host.state_length = match length {
+        Some(v) => v,
+        None => 0usize,
+    };
+    host.state_length_known = length != None;
+    host.state_read_denied = opaque_scalar(&logical, start, end);
+    host.state_name != [0u8; 32]
+}
+pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool {
+    let slot = match contract_binding::scalar_name(&image, after_interface) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    host.address_bound
+        && host.state_name != [0u8; 32]
+        && Some(host.state_name)
+            == iroha_hash::hash_range(&image, slot.start, slot.end - slot.start)
+}
+pub fn scalar_query(number: u32) -> bool {
+    number == STATE_HAS || number == STATE_LEN
+}
+pub fn has_scalar_length(host: &State) -> bool {
+    host.state_name != [0u8; 32] && (!host.state_present || host.state_length_known)
+}
+pub fn scalar_present(host: &State) -> bool {
+    host.state_present
+}
+pub fn observed_scalar(host: &State) -> bool {
+    host.queried_has && host.queried_len
+}
+pub fn scalar_word(length_query: bool, present: bool, size: Option<usize>) -> Option<u64> {
+    match size {
+        Some(n) => {
+            if !present || n > 524288 {
+                return None;
+            }
+            if length_query { Some(n as u64) } else { Some(1u64) }
+        }
+        None => {
+            if !present {
+                return Some(0u64);
+            }
+            if length_query { None } else { Some(1u64) }
+        }
+    }
+}
+pub fn read_scalar(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !scalar_query(number)
+        || host.state_name == [0u8; 32]
+        || (number == STATE_LEN && !has_scalar_length(&host)) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut path = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if path.type_id != pointer_abi::type_id(Kind::NoritoBytes) || path.length > 16439 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = 16 + path.length as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let fault = authenticate_value(&mut path, pointer, &space, &backing);
+    if fault != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            fault,
+            if fault == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let mut framed = [0u8; 16439];
+    copy_blob(&mut framed, path, &backing, &image);
+    let text = match state_path::open(&framed, path.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(host.state_name) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    if host.state_read_denied {
+        return pointer_failure(&mut host, Failure::PermissionDenied, quote);
+    }
+    let size = if host.state_length_known { Some(host.state_length) } else { None };
+    let value = match scalar_word(number == STATE_LEN, host.state_present, size) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Unavailable, 0);
+        }
+    };
+    if number == STATE_HAS {
+        host.queried_has = true;
+    } else {
+        host.queried_len = true;
+    }
+    effect(quote, true, value)
+}
+
+#[test]
+fn absence_and_empty_have_different_presence() {
+    let value0 = scalar_word(false, false, None);
+    assert value0 == Some(0u64);
+    let value1 = scalar_word(true, false, None);
+    assert value1 == Some(0u64);
+    let value2 = scalar_word(false, true, Some(0));
+    assert value2 == Some(1u64);
+    let value3 = scalar_word(true, true, Some(0));
+    assert value3 == Some(0u64);
+    let value4 = scalar_word(true, true, None);
+    assert value4 == None;
+    let value5 = scalar_word(false, true, None);
+    assert value5 == Some(1u64);
+    let value6 = scalar_word(true, false, Some(0));
+    assert value6 == None;
+    let value7 = scalar_word(true, true, Some(524288));
+    assert value7 == Some(524288u64);
+    let value8 = scalar_word(true, true, Some(524289));
+    assert value8 == None;
+}
+
+#[test]
+fn rebinding_discards_the_prior_scope_and_observations() {
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let scope = iroha_hash::hash_bytes(&address);
+    let name = b"balance";
+    let mut host = start(0);
+    let deployed = set_contract_address(&mut host, &address);
+    let presence = bind_scalar(&mut host, scope, &name, 0, 7, true, None);
+    let no_size = has_scalar_length(&host);
+    assert deployed && presence && !no_size;
+    let complete = bind_scalar(&mut host, scope, &name, 0, 7, true, Some(0));
+    let size = has_scalar_length(&host);
+    assert complete && size;
+    host.queried_has = true;
+    host.queried_len = true;
+    let wrong = bind_scalar(&mut host, [0u8; 32], &name, 0, 7, true, Some(0));
+    let observed = observed_scalar(&host);
+    assert !wrong && !observed && !host.state_present && host.state_name == [0u8; 32];
+    let absent = bind_scalar(&mut host, scope, &name, 0, 7, false, None);
+    let known = has_scalar_length(&host);
+    assert absent && known;
+    let reset = set_contract_address(&mut host, &address);
+    assert reset && host.state_name == [0u8; 32];
 }

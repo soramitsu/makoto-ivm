@@ -51,7 +51,7 @@ fn check_machine(
     key: &[u8; 32],
     signature: &[u8; 64],
     hash: &[u8; 32],
-    fields: &[u64; 16],
+    fields: &[u64; 17],
     memory: &mut [u8],
 ) -> bool
     uses io
@@ -68,6 +68,31 @@ fn check_machine(
     let bound = baseline_host::set_chain_id(&mut host, &label, label.len());
     if !bound {
         return false;
+    }
+    if fields[16] != 0 {
+        let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        let named = baseline_host::set_contract_address(&mut host, &address);
+        let scope = iroha_hash::hash_bytes(&address);
+        let slot = b"balance";
+        let size = if fields[16] == 1 {
+            None
+        } else if fields[16] == 2 {
+            Some(0usize)
+        } else {
+            Some(3usize)
+        };
+        let installed = baseline_host::bind_scalar(
+            &mut host,
+            scope,
+            &slot,
+            0,
+            slot.len(),
+            fields[16] != 1,
+            size,
+        );
+        if !named || !installed {
+            return false;
+        }
     }
     let mut output = [0u8; 1];
     let mut vm = baseline_run::start_with_memory(fields[3], &space);
@@ -180,11 +205,11 @@ fn main() -> u8
         if length > 8192 {
             return 1;
         }
-        let mut fields = [0u64; 16];
+        let mut fields = [0u64; 17];
         fields[0] = length;
         let mut i: usize = 1;
-        while i < 16
-            decreases 16 - i
+        while i < 17
+            decreases 17 - i
         {
             fields[i] = number();
             i += 1;

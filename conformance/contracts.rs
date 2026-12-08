@@ -37,6 +37,12 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     if mutation == 6 {
         manifest.compiler_fingerprint = Some("another compiler".to_owned());
     }
+    match mutation {
+        33 => manifest.states.as_mut().unwrap()[0].name = "another".into(),
+        34 => manifest.states.as_mut().unwrap()[0].type_name = "Int".into(),
+        35 => manifest.states = None,
+        _ => {}
+    }
     let signed = manifest.try_signed(&ctx, 1_048_576, &keys).unwrap();
     let mut frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
     let prov = signed.provenance.as_ref().unwrap();
@@ -66,7 +72,32 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
-    if mutation == 19 {
+    if (30..=32).contains(&mutation) {
+        use ivm::mock_wsv::{MockWorldStateView, WsvHost, contract_state_path};
+        let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
+        let address = "irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut"
+            .parse()
+            .unwrap();
+        let key = contract_state_path(&address, &"balance".parse().unwrap()).unwrap();
+        let mut world = MockWorldStateView::new();
+        if mutation != 30 {
+            world
+                .sc_set(
+                    key.as_ref(),
+                    if mutation == 31 {
+                        vec![]
+                    } else {
+                        vec![13, 37, 42]
+                    },
+                )
+                .unwrap();
+        }
+        let mut ledger = WsvHost::new_with_subject(world, authority.clone());
+        ledger
+            .bind_contract_runtime_context(authority, address, "run".into())
+            .unwrap();
+        vm.set_host(ledger);
+    } else if mutation == 19 {
         vm.set_host(ivm::CoreHost::new());
     } else {
         vm.set_host(host);
@@ -92,6 +123,11 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         }
         5 => {
             assert!(prov.signature.verify(&prov.signer, &frame).is_err());
+            5
+        }
+        33..=35 => {
+            // The frame is genuinely re-signed, but differs from the stock projection.
+            assert_ne!(verified.manifest.states, signed.states);
             5
         }
         6 => {
@@ -188,6 +224,11 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         reg(13),
         heap,
         input,
+        if (30..=32).contains(&mutation) {
+            mutation - 29
+        } else {
+            0
+        },
     ] {
         out.write_all(&f.to_le_bytes())?;
     }
@@ -328,6 +369,93 @@ fn main() -> io::Result<()> {
                     let image = workload(&original, &words, None);
                     for gas in [0, 9, 13, 14, 29, 30, 10_000] {
                         run(&image, gas, 16)?;
+                    }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--state-reads") {
+        use ivm::EmbeddedStateType::*;
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        let meta =
+            ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+        let mut cntr = meta.contract_interface.unwrap();
+        let states = [
+            Unit,
+            Int,
+            Decimal,
+            Quantity,
+            Bool,
+            String,
+            Bytes,
+            DataSpaceId,
+            AccountId,
+            AssetDefinitionId,
+            AssetId,
+            NftId,
+            DomainId,
+            Name,
+            Json,
+        ];
+        for (i, ty) in states.into_iter().enumerate() {
+            cntr.states = vec![ivm::EmbeddedStateDescriptor {
+                name: "balance".into(),
+                ty,
+            }];
+            cntr.entrypoints[0].read_keys = vec![if i % 2 == 0 {
+                "state:balance".into()
+            } else {
+                "*".into()
+            }];
+            let mut base = original[..meta.header_len].to_vec();
+            base.extend(cntr.encode_section());
+            base.extend(&original[meta.code_offset..]);
+            let count = if i == 4 { 4 } else { 1 };
+            for probe in 0..count {
+                let path: iroha_model_base::state_path::StatePath = if probe == 1 {
+                    "other"
+                } else if probe == 2 {
+                    "balance/00"
+                } else {
+                    "balance"
+                }
+                .parse()
+                .unwrap();
+                let mut encoded = ivm_abi::codec::encode_canonical_norito(&path).unwrap();
+                if probe == 3 {
+                    encoded[31] ^= 1;
+                }
+                let literal = encode_tlv(PointerType::NoritoBytes, &encoded).unwrap();
+                for call in [
+                    ivm::syscalls::SYSCALL_STATE_HAS,
+                    ivm::syscalls::SYSCALL_STATE_LEN,
+                ] {
+                    let mut words = vec![
+                        0x340a0000,
+                        0x200b002a,
+                        0x62000000 | call,
+                        0x20050a00,
+                        0x200d0b00,
+                    ];
+                    words.extend_from_slice(&end);
+                    let image = literal_workload(&base, &words, std::slice::from_ref(&literal));
+                    if i == 4 && probe == 0 {
+                        for mismatch in 33..=35 {
+                            run(&image, 10_000, mismatch)?;
+                        }
+                    }
+                    for mode in 30..=32 {
+                        run(&image, 10_000, mode)?;
+                        if i == 4 && probe == 0 {
+                            let quote = 16 + encoded.len() as u64;
+                            for gas in quote..=quote + 25 {
+                                run(&image, gas, mode)?;
+                            }
+                        }
                     }
                 }
             }

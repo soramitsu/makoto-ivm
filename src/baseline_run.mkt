@@ -431,7 +431,8 @@ fn execute(
                 && baseline_host::has_contract_address(&host)
                 && baseline_host::identity_sysvar(number)
                 && baseline_surface::allows(number, true);
-            if !baseline_surface::allows(number, false) && !deployed_identity {
+            let state_query = deployed_entry && baseline_host::scalar_query(number);
+            if !baseline_surface::allows(number, false) && !deployed_identity && !state_query {
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
                     return Stop::GenericSyscallNotAllowed;
@@ -441,6 +442,7 @@ fn execute(
             if !host_enabled
                 || (number != signature_syscall::NUMBER
                     && !deployed_identity
+                    && !state_query
                     && number != baseline_host::STATE_PATH_FROM_NAME
                     && number != baseline_host::SYSVAR_CHAIN_ID
                     && !baseline_host::int_constructor(number)
@@ -491,6 +493,17 @@ fn execute(
                     );
                     read
                 }
+            } else if state_query {
+                baseline_host::read_scalar(
+                    number,
+                    argument,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                )
             } else if number == baseline_host::STATE_PATH_FROM_NAME {
                 baseline_host::path_from_name(
                     argument,
@@ -571,6 +584,13 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
+                if number == baseline_host::STATE_LEN {
+                    store(
+                        &mut machine,
+                        11,
+                        if baseline_host::scalar_present(&host) { 1u64 } else { 0u64 },
+                    );
+                }
                 if baseline_host::int_constructor(number)
                     || baseline_host::int_narrowing(number)
                     || baseline_host::int_arithmetic(number) {

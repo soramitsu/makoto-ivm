@@ -46,6 +46,7 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--state-reads", action="store_true", help="compare protected scalar state presence and length")
     selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
     selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
@@ -79,6 +80,8 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.state_reads:
+            selection = ["--state-reads"]
         if args.state_path:
             selection = ["--state-path"]
         if args.int_family:
@@ -108,7 +111,7 @@ def main():
                 rlib, = deps.glob(f"lib{crate}-*.rlib")
                 cmd += ["--extern", f"{crate}={rlib}"]
             subprocess.run([*cmd, HERE / "contract_interpreter.rs", "-o", binary], check=True)
-            result = subprocess.run([binary, package, str(memory_bytes)], input=stock.stdout, capture_output=True)
+            result = subprocess.run([binary, package, str(memory_bytes), "16" if args.arguments else "17"], input=stock.stdout, capture_output=True)
             if result.returncode or result.stdout.strip() != str(wanted).encode():
                 raise ValueError((result.returncode, result.stdout, result.stderr))
             print(f"{wanted} Rust signed contract executions and controls matched the Makoto reference interpreter.")

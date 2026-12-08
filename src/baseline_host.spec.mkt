@@ -15,6 +15,13 @@ pub struct State {
     chain_id_len: usize,
     contract_address: [u8; 60],
     address_bound: bool,
+    state_name: [u8; 32],
+    state_present: bool,
+    state_length: usize,
+    state_length_known: bool,
+    state_read_denied: bool,
+    queried_has: bool,
+    queried_len: bool,
     contract_subject: [u8; 32],
     subject_ready: bool,
     selector: [u8; 64],
@@ -37,6 +44,7 @@ pub enum Failure {
     OutOfMemory,
     NoritoInvalid,
     DecodeError,
+    PermissionDenied,
     AbiTypeNotAllowed,
     OutOfGas,
     Workspace,
@@ -290,3 +298,63 @@ pub fn path_from_name(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+pub const STATE_HAS: u32 = 0x010031;
+pub const STATE_LEN: u32 = 0x010032;
+/// Bind a single certified World row to the selected deployed address. The caller
+/// supplies the exact authenticated address hash and logical name, proven existence,
+/// and the original payload length when its authenticated preimage is available.
+/// Changing the address or a failed rebind invalidates the row.
+pub fn bind_scalar(
+    host: &mut State,
+    scope: [u8; 32],
+    logical: &[u8],
+    start: usize,
+    end: usize,
+    present: bool,
+    length: Option<usize>,
+) -> bool;
+/// Check the authenticated CNTR declaration against the installed row.
+pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool;
+/// True for state presence and length reads.
+pub fn scalar_query(number: u32) -> bool;
+/// A present value needs its authenticated payload before STATE_LEN can execute.
+pub fn has_scalar_length(host: &State) -> bool;
+/// The found bit written to r11 on a successful STATE_LEN.
+pub fn scalar_present(host: &State) -> bool;
+/// Exact r10 projection. A missing row returns zero for either call. Presence-only
+/// evidence cannot supply the length of a present row. The paired r11 bit on LEN
+/// distinguishes absent from present-empty.
+pub fn scalar_word(length_query: bool, present: bool, size: Option<usize>) -> Option<u64>
+    ensures match result {
+        Some(v) => v <= 524288
+            && (present || v == 0)
+            && (length_query || v == if present { 1u64 } else { 0u64 })
+            && (!length_query
+                || !present
+                || match size {
+                    Some(n) => v == n as u64,
+                    None => false,
+                }),
+        None => present && length_query
+            || match size {
+                Some(n) => !present || n > 524288,
+                None => false,
+            },
+    };
+/// Both observations were successful since the current address and row were bound.
+pub fn observed_scalar(host: &State) -> bool;
+/// Protected contract execution validates the bound declaration before dispatch.
+pub fn read_scalar(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+/// Derive the runtime subject key from an already validated canonical deployed
+/// address, using the same public hash-to-point rule as SYSVAR_CONTRACT_SUBJECT.
+pub fn subject_key(address: &[u8; 60]) -> Option<[u8; 32]>;
