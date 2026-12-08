@@ -260,7 +260,9 @@ pub fn read_ints(
 /// size probe and serialization before atomically publishing the canonical Int pointer.
 /// Wrapping NEG, ADD, SUB and MUL ignore r12-r14, charge arithmetic and reduction in order,
 /// and publish a canonical residue even when the full mathematical result overflows.
-/// Division by zero is resolved before arithmetic. Truncating division checks both paired
+/// ABS, ISQRT, MIN, MAX, DIV_CEIL, GCD and MEAN observe each original arithmetic step
+/// and validate the exact result before serialization.
+/// For the primitive DIV and REM, division by zero is resolved before arithmetic. Truncating division checks both paired
 /// outputs so an overflowing quotient also rejects its remainder.
 pub fn int_arithmetic(number: u32) -> bool;
 pub fn calculate_ints(

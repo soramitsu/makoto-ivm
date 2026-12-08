@@ -217,6 +217,80 @@ def cases():
                 remaining+=fee
                 for gas in [remaining-1,remaining]:
                     add(op,a,b if binary else None,gas=gas,mode=196,reserved=119)
+    for op in range(20,27):
+        unary = op in (20,21)
+        for a in (0,1,-1,2,-9,lo,lo+1,hi,1<<255,(1<<253)-1):
+            for b in ((None,) if unary else (-1,0,1,3,hi,lo)):
+                add(op, a, b, gas=1_000_000, mode=0)
+                add(op, a, b, gas=1_000_000, mode=1)
+        for invalid in examples:
+            add(op, invalid if unary else good, None if unary else invalid, raw=True)
+        for a,b in [(13,-3),(-13,3),(0,0),(lo,-1)]:
+            # Exact observations are generated from the integer helper definitions.
+            def limbs(value):
+                return max(1, (abs(value).bit_length()+63)//64)
+            def divide(x,y):
+                q=min(max(1,limbs(x)-limbs(y)+1),limbs(x))
+                units.append(2*limbs(x)+limbs(y)+2*limbs(y)*q)
+                return (abs(x)//abs(y))*(-1 if (x<0)!=(y<0) else 1)
+            units=[limbs(a)]
+            if not unary: units.append(limbs(b))
+            result=None
+            if op==20 and a>=0:
+                if a==0:
+                    units.append(1)
+                    result=0
+                else:
+                    estimate=1<<((a.bit_length()+1)//2)
+                    units.append(limbs(estimate))
+                    while True:
+                        d=divide(a,estimate)
+                        units.append(max(limbs(d),limbs(estimate)))
+                        next_estimate=divide(estimate+d,2)
+                        units.append(max(limbs(estimate),limbs(next_estimate)))
+                        if next_estimate>=estimate:break
+                        estimate=next_estimate
+                    result=estimate
+            if op==21:
+                units.append(limbs(a))
+                result=abs(a)
+            if op in (22,23):
+                result=(min if op==22 else max)(a,b)
+                units.extend((max(limbs(a),limbs(b)),limbs(result)))
+            if op==24 and b!=0:
+                result=divide(a,b)
+                if a-result*b and (a<0)==(b<0):
+                    units.append(limbs(result))
+                    result+=1
+            if op==25:
+                left,right=abs(a),abs(b)
+                units.extend((limbs(left),limbs(right)))
+                while right:
+                    quo=divide(left,right)
+                    left,right=right,left-quo*right
+                result=left
+            if op==26:
+                units.append(max(limbs(a),limbs(b)))
+                result=divide(a+b,2)
+            if result is not None:
+                units.append(limbs(result))
+            prefix=5+384+sum(input_fees(a))
+            if not unary:prefix+=sum(input_fees(b))
+            for unit in units:
+                prefix+=4*unit
+                for gas in (prefix-1,prefix):
+                    add(op,a,None if unary else b,gas=gas,mode=1)
+        for mode,reserved in ((2,0),(1,3)):
+            add(op,0,None if unary else 1,mode=mode,reserved=reserved)
+        add(op,11,None if unary else 3,reserve=65536)
+        add(op,11,None if unary else 3,reserve=65536,heap=320)
+    add(20,(1<<250)**2-1,gas=1_000_000)
+    add(20,(1<<250)**2,gas=1_000_000)
+    add(20,(1<<250)**2+1,gas=1_000_000)
+    fib, prior=1,1
+    for _ in range(90):
+        fib,prior=fib+prior,fib
+    add(25,fib,prior,gas=1_000_000)
     return rows
 
 
@@ -260,7 +334,7 @@ def main():
                         raise ValueError((backend,start+i,hex(row.number),row.gas,row.regs,a,b))
                     tag=a.split()[0]
                     statuses[tag]=statuses.get(tag,0)+1
-            assert all(str(code).encode() in statuses for code in (0,1,2,10,11,12,13,14,15,16,18,101,103,107,111,112,201,202,204,205,206,207,208,209,210,211)),statuses
+            assert all(str(code).encode() in statuses for code in (0,1,2,10,11,12,13,14,15,16,18,101,103,107,111,112,113,201,202,204,205,206,207,208,209,210,211)),statuses
             print(f"{len(rows)} original CoreHost/DefaultHost register, gas, phase, allocation, result-byte and refusal decisions matched {backend}.",flush=True)
 if __name__=="__main__":
     main()

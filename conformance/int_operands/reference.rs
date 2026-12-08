@@ -92,7 +92,7 @@ fn run(
     assert_eq!(read, memory);
     output.push(vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START);
     output.push(vm.alloc_heap(0).unwrap() - heap);
-    if ((0x10104..=0x10109).contains(&number) || (0x10110..=0x10113).contains(&number))
+    if ((0x10104..=0x10109).contains(&number) || (0x10110..=0x1011a).contains(&number))
         && output[6] == 1
     {
         let ptr = vm.register(10);

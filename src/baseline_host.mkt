@@ -2,6 +2,7 @@ use numeric_frame::IntBody;
 use int_domain::IntOrdering;
 use numeric_frame::IntStructure;
 use numeric_frame::IntValue;
+use int_work::Operation;
 use numeric_frame::WrappingOperation;
 use bech32_checksum::Variant;
 pub fn start(heap_ceiling: usize) -> State {
@@ -1857,7 +1858,7 @@ fn wrapping_call(number: u32) -> bool {
     number >= 0x10110 && number <= 0x10113
 }
 pub fn int_arithmetic(number: u32) -> bool {
-    (number >= 0x10104 && number <= 0x10109) || wrapping_call(number)
+    (number >= 0x10104 && number <= 0x10109) || (number >= 0x10110 && number <= 0x1011a)
 }
 pub fn int_read_call(number: u32) -> bool {
     int_narrowing(number) || (number >= 0x1010a && number <= 0x1010f)
@@ -2170,7 +2171,7 @@ pub fn calculate_ints(
         }
     };
     let wrapping = wrapping_call(number);
-    let binary = number != 0x10104 && number != 0x10110;
+    let binary = number != 0x10104 && number != 0x10110 && number != 0x10114 && number != 0x10115;
     let rhs = if binary {
         let other = checked_int(
             args[1],
@@ -2196,67 +2197,97 @@ pub fn calculate_ints(
             return effect(budget - remaining, false, 0);
         }
     }
-    let limbs = if lhs.limbs >= rhs.limbs { lhs.limbs } else { rhs.limbs };
-    let division = number == 0x10108 || number == 0x10109;
-    if division && numeric_frame::is_zero_int(&rhs) {
-        return int_fault(3, args[4], budget - remaining, &mut host);
-    }
-    let quote = if wrapping {
-        let work = if number == 0x10113 {
-            lhs.limbs * rhs.limbs + lhs.limbs + rhs.limbs
-        } else {
-            2 * limbs + 1
+    let calculated = if number >= 0x10114 {
+        let operation = match number {
+            0x10114 => Operation::SquareRoot,
+            0x10115 => Operation::Absolute,
+            0x10116 => Operation::Minimum,
+            0x10117 => Operation::Maximum,
+            0x10118 => Operation::CeilingDivision,
+            0x10119 => Operation::Gcd,
+            _ => Operation::Mean,
         };
-        Some(4 * work)
-    } else if number >= 0x10107 {
-        int_domain::mul_div_fee(lhs.limbs, rhs.limbs, division)
-    } else {
-        int_domain::additive_fee(limbs)
-    };
-    let fee = match quote {
-        Some(v) => v,
-        None => {
+        let mut output: Option<IntValue> = None;
+        let work = int_work::calculate(operation, &lhs, &rhs, remaining, &mut output);
+        let paid = debit_read(&mut host, 6, work.charge, &mut remaining);
+        if !paid {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
-    };
-    let funded = debit_read(&mut host, 6, fee, &mut remaining);
-    if !funded {
-        return effect(budget - remaining, false, 0);
-    }
-    let calculated = if wrapping {
-        let operation = match number {
-            0x10110 => WrappingOperation::Neg,
-            0x10111 => WrappingOperation::Add,
-            0x10112 => WrappingOperation::Sub,
-            _ => WrappingOperation::Mul,
-        };
-        let intermediate = match numeric_frame::wrapping_source(&lhs, &rhs, operation) {
-            Some(v) => v,
-            None => {
-                return pointer_failure(&mut host, Failure::Workspace, 0);
-            }
-        };
-        let reduction = match int_domain::reduction_fee(
-            numeric_frame::source_probe_limbs(&intermediate),
-        ) {
-            Some(v) => v,
-            None => {
-                return pointer_failure(&mut host, Failure::Workspace, 0);
-            }
-        };
-        let paid = debit_read(&mut host, 6, reduction, &mut remaining);
-        if !paid {
+        if work.exhausted {
+            host.fault = Failure::StagedOutOfGas;
+            host.staged.exhausted_phase = 6;
             return effect(budget - remaining, false, 0);
         }
-        numeric_frame::reduce_int(&intermediate)
-    } else if division {
-        numeric_frame::divide_int(&lhs, &rhs, number == 0x10109)
-    } else if number == 0x10107 {
-        numeric_frame::multiply_int(&lhs, &rhs)
-    } else if binary {
-        numeric_frame::add_int(&lhs, &rhs, number == 0x10106)
+        if work.fault != 0 {
+            return int_fault(work.fault, args[4], budget - remaining, &mut host);
+        }
+        if output == None {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        output
     } else {
-        numeric_frame::negate_int(&lhs)
+        let limbs = if lhs.limbs >= rhs.limbs { lhs.limbs } else { rhs.limbs };
+        let division = number == 0x10108 || number == 0x10109;
+        if division && numeric_frame::is_zero_int(&rhs) {
+            return int_fault(3, args[4], budget - remaining, &mut host);
+        }
+        let quote = if wrapping {
+            let work = if number == 0x10113 {
+                lhs.limbs * rhs.limbs + lhs.limbs + rhs.limbs
+            } else {
+                2 * limbs + 1
+            };
+            Some(4 * work)
+        } else if number >= 0x10107 {
+            int_domain::mul_div_fee(lhs.limbs, rhs.limbs, division)
+        } else {
+            int_domain::additive_fee(limbs)
+        };
+        let fee = match quote {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+        let funded = debit_read(&mut host, 6, fee, &mut remaining);
+        if !funded {
+            return effect(budget - remaining, false, 0);
+        }
+        if wrapping {
+            let operation = match number {
+                0x10110 => WrappingOperation::Neg,
+                0x10111 => WrappingOperation::Add,
+                0x10112 => WrappingOperation::Sub,
+                _ => WrappingOperation::Mul,
+            };
+            let intermediate = match numeric_frame::wrapping_source(&lhs, &rhs, operation) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            let reduction = match int_domain::reduction_fee(
+                numeric_frame::source_probe_limbs(&intermediate),
+            ) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            let paid = debit_read(&mut host, 6, reduction, &mut remaining);
+            if !paid {
+                return effect(budget - remaining, false, 0);
+            }
+            numeric_frame::reduce_int(&intermediate)
+        } else if division {
+            numeric_frame::divide_int(&lhs, &rhs, number == 0x10109)
+        } else if number == 0x10107 {
+            numeric_frame::multiply_int(&lhs, &rhs)
+        } else if binary {
+            numeric_frame::add_int(&lhs, &rhs, number == 0x10106)
+        } else {
+            numeric_frame::negate_int(&lhs)
+        }
     };
     let value = match calculated {
         Some(v) => v,
