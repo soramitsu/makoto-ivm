@@ -1,0 +1,15 @@
+use pointer_abi::Kind;
+
+/// Decimal and Quantity use the same exact signed arithmetic. The ABI selects
+/// nominal input/output frames independently. Quantity operands reject a
+/// negative canonical mantissa as a pointer fault. A negative computed result
+/// is arithmetic tag 8 (tag 9 for subtraction), after rounding and normalization.
+/// Ratios return Decimal. Conversions debit the magnitude limb count once.
+/// The original syscall number remains in the staged gas receipt throughout.
+pub fn handles(n: u32) -> bool;
+pub fn comparison(n: u32) -> bool;
+pub fn conversion(n: u32) -> bool;
+pub fn arithmetic(n: u32) -> u32;
+pub fn left(n: u32) -> Kind;
+pub fn right(n: u32) -> Kind;
+pub fn result_kind(n: u32) -> Kind;

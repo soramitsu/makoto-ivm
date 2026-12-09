@@ -1,0 +1,17 @@
+use payload::Span;
+pub fn empty(out: &mut [u8]) -> bool;
+
+/// A found member spans its raw value. When absent,
+/// start equals end and points before the first greater key or closing brace.
+#[derive(Copy)]
+pub struct Member {
+    pub start: usize,
+    pub end: usize,
+}
+pub fn member(data: &[u8], object: Span, key: &[u8], first: usize, end: usize) -> Option<Member>;
+pub fn unquote(data: &[u8], first: usize, end: usize, out: &mut [u8]) -> Option<usize>;
+
+/// Length of the canonical JSON header and two compact string lengths.
+/// Seal a selected canonical subtree directly inside its reserved TLV.
+pub fn header_size(size: usize) -> usize;
+pub fn seal(out: &mut [u8], first: usize, size: usize) -> bool;

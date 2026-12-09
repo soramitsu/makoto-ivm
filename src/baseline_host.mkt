@@ -1,3 +1,9 @@
+use json_build::BuildStatus;
+use json_fields::Form;
+use account_text::AddressStatus;
+use account_text::Address;
+use byteorder::Endian;
+use host_output::Decision;
 use decimal_frame::Decimal;
 use decimal_math::Work;
 use scalar_overlay::Cell;
@@ -16,6 +22,7 @@ pub fn start(heap_ceiling: usize) -> State {
     State {
         authority: [0u8; 32],
         authority_bound: false,
+        account_network: 65536,
         block_height: 0,
         block_time_ms: 0,
         chain_id: [0u8; 128],
@@ -23,6 +30,11 @@ pub fn start(heap_ceiling: usize) -> State {
         contract_address: [0u8; 60],
         address_bound: false,
         state_name: [0u8; 32],
+        physical_size: 0,
+        balance: balance_read::empty(),
+        registration_owner: false,
+        queue: ledger_effects::start(false),
+        retained: host_output::start(4096, 8388608),
         state_present: false,
         prefix: state_candidates::unavailable(),
         map: state_page::empty(),
@@ -60,9 +72,18 @@ pub fn start(heap_ceiling: usize) -> State {
             output_serialization: 0,
             exhausted_phase: 255,
         },
-        quoted: 0,
-        actual: 0,
+        result_word: 0,
     }
+}
+
+pub fn set_output_limits(host: &mut State, max_items: u64, max_bytes: u64) {
+    host.retained = host_output::start(max_items, max_bytes);
+}
+pub fn retained_output_items(host: &State) -> u64 {
+    host.retained.items
+}
+pub fn retained_output_bytes(host: &State) -> u64 {
+    host.retained.bytes
 }
 
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64) {
@@ -1127,6 +1148,7 @@ pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64> {
     }
     let address = 0x100000 + host.heap_used as u64;
     host.heap_used += 8;
+    host.result_word = address;
     Some(address)
 }
 
@@ -1155,14 +1177,9 @@ fn signature_quote_separates_missing_bytes_from_a_corrupt_guest_blob() {
     assert corrupt.charge == 67 && !corrupt.write_register && host.fault == Failure::NoritoInvalid;
 }
 
-fn header_failure(host: &mut State, dynamic: bool, budget: u64) -> Effect {
+fn header_failure(host: &mut State, dynamic: bool) -> Effect {
     if host.fault == Failure::Workspace {
         return effect(0, false, 0);
-    }
-    if dynamic && budget < 32 {
-        host.quoted = budget;
-        host.actual = 32;
-        return pointer_failure(&mut host, Failure::QuoteExceeded, budget);
     }
     pointer_failure(&mut host, Failure::NoritoInvalid, if dynamic { 32u64 } else { 0u64 })
 }
@@ -1280,15 +1297,18 @@ fn codec_call(
     host.codec_fault_tag = 0;
     let wrap = number == value_syscall::WRAP;
     let name = number == value_syscall::NAME_DECODE;
-    let base = if name { 65552u64 } else { 16u64 };
+    let encode = number == value_syscall::JSON_ENCODE;
+    let json = encode || number == value_syscall::JSON_DECODE;
+    let framed = name || json;
+    let base = if framed { 65552u64 } else { 16u64 };
     if pointer == 0 {
-        if wrap {
+        if wrap || encode {
             return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
         }
         if budget < base {
             return pointer_failure(&mut host, Failure::OutOfGas, 0);
         }
-        if !name && !nullable_selector(selector) {
+        if !framed && !nullable_selector(selector) {
             return pointer_failure(&mut host, Failure::NoritoInvalid, base);
         }
         return effect(16, true, 0);
@@ -1300,8 +1320,8 @@ fn codec_call(
             return effect(0, false, 0);
         }
     };
-    if (!wrap && v.type_id != pointer_abi::type_id(Kind::NoritoBytes))
-        || (name && v.length > 32768) {
+    let expected = if encode { Kind::Json } else { Kind::NoritoBytes };
+    if (!wrap && v.type_id != pointer_abi::type_id(expected)) || (framed && v.length > 32768) {
         return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
     }
     let size = if wrap { v.length + 39 } else { v.length };
@@ -1320,6 +1340,37 @@ fn codec_call(
     if name {
         let decoded = codec_name(v, quote, &mut host, &space, &mut backing, &image);
         return decoded;
+    }
+    if json {
+        let first = v.first + 7;
+        let valid = if v.literal {
+            json_document::open(&image, first, first + size) != None
+        } else {
+            json_document::open(&backing, first, first + size) != None
+        };
+        if !valid {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+        let candidate = slot(size + 39, &mut host, &space, &backing);
+        let place = match candidate {
+            Some(x) => x,
+            None => {
+                return effect(
+                    if host.fault == Failure::Workspace { 0u64 } else { quote },
+                    false,
+                    0,
+                );
+            }
+        };
+        // The authenticated payload and its digest are identical in both nominal types.
+        if v.literal {
+            pointer_transport::copy_literal(&mut backing, &image, v.first, place.dest, size + 39);
+        } else {
+            pointer_transport::relocate(&mut backing, v.first, place.dest, size + 39);
+        }
+        let kind = if encode { Kind::NoritoBytes } else { Kind::Json };
+        backing[place.dest + 1] = pointer_abi::type_id(kind) as u8;
+        return commit_slot(place, 16 + 2 * size as u64, &mut host);
     }
     // Exactly one authenticated envelope moves between the outer payload
     // and the output. The guest may already have supplied bytes at that address.
@@ -1395,7 +1446,26 @@ pub fn value_call(
     if !value_syscall::handles(number) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
-    if number == value_syscall::NAME_DECODE
+    if number == value_syscall::JSON_OBJECT {
+        if budget < 65552 {
+            return pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        let mut data = [0u8; 44];
+        let made = json_value::empty(&mut data);
+        let mut out = [0u8; 83];
+        let written = pointer_abi::encode(Kind::Json, &data, data.len(), &mut out);
+        if !made || written != Some(out.len()) {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        let published = publish_bytes(&out, 0, out.len(), 65552, &mut host, &space, &mut backing);
+        if host.fault != Failure::Clear {
+            return published;
+        }
+        return effect(60, true, published.value);
+    }
+    if number == value_syscall::JSON_ENCODE
+        || number == value_syscall::JSON_DECODE
+        || number == value_syscall::NAME_DECODE
         || number == value_syscall::WRAP
         || number == value_syscall::UNWRAP {
         let decoded = codec_call(
@@ -1412,8 +1482,8 @@ pub fn value_call(
         return decoded;
     }
     let dynamic = number == value_syscall::CONCAT || number == value_syscall::UTF8;
-    if dynamic && budget == 0 {
-        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    if dynamic && budget < 32 {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
     let base = if dynamic { 32u64 } else { 16u64 };
     // The utilities reserve the remaining gas before reading either header.
@@ -1431,7 +1501,7 @@ pub fn value_call(
         a = match inspected {
             Some(v) => v,
             None => {
-                return header_failure(&mut host, dynamic, budget);
+                return header_failure(&mut host, dynamic);
             }
         };
         if (dynamic
@@ -1440,7 +1510,7 @@ pub fn value_call(
             || (number == value_syscall::NORMALIZE
                 && a.type_id != pointer_abi::type_id(Kind::Blob)
                 && a.type_id != pointer_abi::type_id(Kind::NoritoBytes)) {
-            return header_failure(&mut host, dynamic, budget);
+            return header_failure(&mut host, dynamic);
         }
     }
     let same = number == value_syscall::EQUAL && left == right;
@@ -1449,13 +1519,13 @@ pub fn value_call(
         b = match inspected {
             Some(v) => v,
             None => {
-                return header_failure(&mut host, dynamic, budget);
+                return header_failure(&mut host, dynamic);
             }
         };
         if number == value_syscall::CONCAT
             && (b.type_id != pointer_abi::type_id(Kind::Blob)
                 || b.length > value_syscall::MAX_PAYLOAD - a.length) {
-            return header_failure(&mut host, dynamic, budget);
+            return header_failure(&mut host, dynamic);
         }
     }
     let length = a.length + b.length;
@@ -1642,7 +1712,7 @@ fn value_quotes_preserve_corrupt_envelopes_and_distinguish_fixed_and_reserved_ga
         &view,
     );
     assert host.fault == Failure::NoritoInvalid && corrupt.charge == 35;
-    let deferred = value_call(
+    let unfunded = value_call(
         value_syscall::CONCAT,
         0,
         0,
@@ -1653,10 +1723,8 @@ fn value_quotes_preserve_corrupt_envelopes_and_distinguish_fixed_and_reserved_ga
         &image,
         &view,
     );
-    assert host.fault == Failure::QuoteExceeded
-        && host.quoted == 7
-        && host.actual == 32
-        && deferred.charge == 7
+    assert host.fault == Failure::OutOfGas
+        && unfunded.charge == 7
         && backing == original
         && host.input_used == 0;
 }
@@ -2242,7 +2310,7 @@ fn checked_int(
 ) -> Option<IntValue> {
     let decoded = checked_number(
         pointer,
-        false,
+        Kind::Int,
         &mut remaining,
         &mut host,
         &space,
@@ -2262,7 +2330,7 @@ fn operand_fault(host: &mut State, tag: u8) -> Option<Decimal> {
 }
 fn checked_number(
     pointer: u64,
-    decimal: bool,
+    expected: Kind,
     remaining: &mut u64,
     host: &mut State,
     space: &Layout,
@@ -2297,7 +2365,7 @@ fn checked_number(
     if literal {
         let value = read_number_frame(
             pointer,
-            decimal,
+            expected,
             first,
             true,
             &mut remaining,
@@ -2309,7 +2377,7 @@ fn checked_number(
     } else {
         let value = read_number_frame(
             pointer,
-            decimal,
+            expected,
             first,
             false,
             &mut remaining,
@@ -2323,7 +2391,7 @@ fn checked_number(
 
 fn read_number_frame(
     pointer: u64,
-    decimal: bool,
+    expected: Kind,
     first: usize,
     literal: bool,
     remaining: &mut u64,
@@ -2345,7 +2413,7 @@ fn read_number_frame(
     if !pointer_abi::allowed(Profile::BaselineAbiV1, kind) {
         return operand_fault(&mut host, 3);
     }
-    let expected = if decimal { Kind::Decimal } else { Kind::Int };
+    let decimal = expected != Kind::Int;
     if kind != expected {
         return operand_fault(&mut host, 4);
     }
@@ -2400,7 +2468,7 @@ fn read_number_frame(
         i += 1;
     }
     let structure = if decimal {
-        decimal_frame::structure(&frame_bytes, size)
+        decimal_frame::check_schema(&frame_bytes, size, expected == Kind::Quantity)
     } else {
         numeric_frame::int_structure(&frame_bytes, size)
     };
@@ -2446,6 +2514,9 @@ fn read_number_frame(
         }
         if size != 45 + frame_bytes[40] as usize {
             return operand_fault(&mut host, 9);
+        }
+        if expected == Kind::Quantity && numeric_frame::is_negative(&d.value) {
+            return operand_fault(&mut host, 11);
         }
         return Some(d);
     }
@@ -2724,7 +2795,7 @@ pub fn calculate_ints(
     };
     publish_number(
         Decimal { value: value, scale: 0 },
-        false,
+        Kind::Int,
         budget,
         remaining,
         &mut host,
@@ -2734,7 +2805,7 @@ pub fn calculate_ints(
 }
 fn publish_number(
     d: Decimal,
-    decimal: bool,
+    kind: Kind,
     budget: u64,
     available: u64,
     host: &mut State,
@@ -2752,21 +2823,23 @@ fn publish_number(
     if !probe {
         return effect(budget - remaining, false, 0);
     }
-    let size = numeric_frame::int_size(&value) + (if decimal { 1usize } else { 0usize });
+    let size = numeric_frame::int_size(&value) + (if kind != Kind::Int { 1usize } else { 0usize });
     let serialized = debit_read(&mut host, 8, 39 + 3 * size as u64, &mut remaining);
     if !serialized {
         return effect(budget - remaining, false, 0);
     }
     let mut inner = [0u8; 109];
     let mut envelope = [0u8; 148];
-    let frame_size = if decimal {
+    let frame_size = if kind == Kind::Quantity {
+        let n = decimal_frame::write_quantity(&d, &mut inner);
+        n
+    } else if kind == Kind::Decimal {
         let n = decimal_frame::write(&d, &mut inner);
         n
     } else {
         let n = numeric_frame::write_int(&value, &mut inner);
         n
     };
-    let kind = if decimal { Kind::Decimal } else { Kind::Int };
     if frame_size != Some(size) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
@@ -2915,6 +2988,7 @@ pub fn bind_scalar(
             return false;
         }
     };
+    host.physical_size = 68 + (end - start);
     host.state_present = present;
     host.state_length = match length {
         Some(v) => v,
@@ -3184,6 +3258,10 @@ pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: us
 }
 
 pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
+    host.queue = ledger_effects::start(
+        host.registration_owner && contract_binding::ledger_write(&image, after_interface),
+    );
+    host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     host.record_access = BoolAccess::Unavailable;
     if host.record_bound && bound_scalar(&host, &image, after_interface) {
         host.record_access = contract_binding::record_access(
@@ -3206,6 +3284,13 @@ fn refresh_scalar(host: &mut State) {
 }
 
 pub fn finish_scalar(host: &mut State, returned: bool) {
+    host.result_word = 0;
+    host.balance = balance_read::empty();
+    ledger_effects::seal(&mut host.queue);
+    if !returned {
+        host.queue = ledger_effects::start(false);
+        host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
+    }
     host.map_ready = false;
     let active = host.record_access != BoolAccess::Unavailable;
     host.record_access = BoolAccess::Unavailable;
@@ -3349,6 +3434,13 @@ pub fn record_call(
                 if fault == Failure::Workspace { 0u64 } else { cost },
             );
         }
+        // Unit and Boolean have a single fixed encoded length. Even a
+        // fully funded half-MiB payload cannot be a valid record of either
+        // type. Classify it before consulting local variable-record storage.
+        if (host.record_tag == 3 && data.length != 88)
+            || (host.record_tag == 20 && data.length != 87) {
+            return pointer_failure(&mut host, Failure::DecodeError, cost);
+        }
         if data.length > record.bytes.len() {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
@@ -3381,6 +3473,19 @@ pub fn record_call(
             return pointer_failure(&mut host, fault, cost);
         }
         next = record.cell;
+    }
+    let header = 64 + host.physical_size as u64;
+    let added = if host.journal.touched { 0u64 } else { 1u64 };
+    let prior = if host.journal.touched { header + host.current.size as u64 } else { 0u64 };
+    let decision = reserve_output(&mut host.retained, added, prior, header + record.size as u64);
+    match decision {
+        Decision::Items => {
+            return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, cost);
+        }
+        Decision::Bytes => {
+            return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, cost);
+        }
+        Decision::Accepted => {}
     }
     host.current = record;
     host.journal = scalar_overlay::stage(host.journal, permitted, next);
@@ -3643,7 +3748,7 @@ pub fn calculate_decimals(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    if !decimal_math::handles(number) {
+    if !scaled_call::handles(number) {
         return effect(0, false, 0);
     }
     let mut remaining = budget;
@@ -3651,13 +3756,16 @@ pub fn calculate_decimals(
     if !started {
         return effect(0, false, 0);
     }
-    let fused = number == 0x10130;
+    let original = number;
+    let op = scaled_call::arithmetic(number);
+    let kind = scaled_call::result_kind(number);
+    let fused = op == 0x10130;
     if fused && args[5] != 0 {
         return numeric_fault(12, 0, budget - remaining, &mut host);
     }
     let first = checked_number(
         args[0],
-        number != 0x10120,
+        scaled_call::left(original),
         &mut remaining,
         &mut host,
         &space,
@@ -3671,13 +3779,33 @@ pub fn calculate_decimals(
             return effect(budget - remaining, false, 0);
         }
     };
-    let binary = (number >= 0x10122 && number <= 0x1012c) || fused;
+    if scaled_call::conversion(original) {
+        let mut mode = 0u64;
+        if original != 0x10142 {
+            if args[1] != 0 || args[2] != 0 || args[3] != 0 {
+                return numeric_fault(12, 0, budget - remaining, &mut host);
+            }
+            if args[4] > 1 {
+                return numeric_fault(11, 0, budget - remaining, &mut host);
+            }
+            mode = args[4];
+        }
+        let paid = debit_read(&mut host, 6, 4 * lhs.value.limbs, &mut remaining);
+        if !paid {
+            return effect(budget - remaining, false, 0);
+        }
+        if kind == Kind::Quantity && numeric_frame::is_negative(&lhs.value) {
+            return numeric_fault(8, mode, budget - remaining, &mut host);
+        }
+        return publish_number(lhs, kind, budget, remaining, &mut host, &space, &mut backing);
+    }
+    let binary = (op >= 0x10122 && op <= 0x1012c) || fused;
     let mut rhs = lhs;
     let mut divisor = lhs;
     if binary {
         let second = checked_number(
             args[1],
-            true,
+            scaled_call::right(original),
             &mut remaining,
             &mut host,
             &space,
@@ -3695,7 +3823,7 @@ pub fn calculate_decimals(
     if fused {
         let third = checked_number(
             args[2],
-            true,
+            Kind::Decimal,
             &mut remaining,
             &mut host,
             &space,
@@ -3711,7 +3839,7 @@ pub fn calculate_decimals(
         };
     }
     let mut scale = 0u64;
-    if number == 0x10126 || fused {
+    if op == 0x10126 || fused {
         let ptr = if fused { args[3] } else { args[2] };
         let operand = checked_int(ptr, &mut remaining, &mut host, &space, &backing, &image, &view);
         let value = match operand {
@@ -3729,15 +3857,15 @@ pub fn calculate_decimals(
         }
     }
     let rounding = if fused { args[4] } else { args[3] };
-    if number == 0x1012f && (args[1] != 0 || args[2] != 0) {
+    if op == 0x1012f && (args[1] != 0 || args[2] != 0) {
         return numeric_fault(12, 0, budget - remaining, &mut host);
     }
-    if (fused || number == 0x10126 || number == 0x1012f) && rounding > 6 {
+    if (fused || op == 0x10126 || op == 0x1012f) && rounding > 6 {
         return numeric_fault(10, 0, budget - remaining, &mut host);
     }
     let mut mode = 0u64;
-    if (number >= 0x10121 && number <= 0x10126) || number == 0x1012d {
-        if number != 0x10126 && ((!binary && args[1] != 0) || args[2] != 0 || args[3] != 0) {
+    if (op >= 0x10121 && op <= 0x10126) || op == 0x1012d {
+        if op != 0x10126 && ((!binary && args[1] != 0) || args[2] != 0 || args[3] != 0) {
             return numeric_fault(12, 0, budget - remaining, &mut host);
         }
         if args[4] > 1 {
@@ -3756,15 +3884,7 @@ pub fn calculate_decimals(
         fault: 0,
         predicate: false,
     };
-    let answer = decimal_math::calculate(
-        number,
-        lhs,
-        rhs,
-        divisor,
-        scale as u8,
-        rounding,
-        &mut work,
-    );
+    let answer = decimal_math::calculate(op, lhs, rhs, divisor, scale as u8, rounding, &mut work);
     host.staged.input[4] += work.validation;
     host.staged.normalization = work.normalization;
     host.staged.arithmetic = remaining - work.remaining - work.validation - work.normalization;
@@ -3776,7 +3896,7 @@ pub fn calculate_decimals(
     if work.fault != 0 {
         return numeric_fault(work.fault, mode, budget - remaining, &mut host);
     }
-    if decimal_math::comparison(number) {
+    if decimal_math::comparison(op) {
         return effect(budget - remaining, true, if work.predicate { 1u64 } else { 0u64 });
     }
     let d = match answer {
@@ -3785,6 +3905,1160 @@ pub fn calculate_decimals(
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
-    let integer = number >= 0x1012d && number <= 0x1012f;
-    publish_number(d, !integer, budget, remaining, &mut host, &space, &mut backing)
+    if kind == Kind::Quantity && numeric_frame::is_negative(&d.value) {
+        return numeric_fault(
+            if original == 0x10144 { 9u8 } else { 8u8 },
+            mode,
+            budget - remaining,
+            &mut host,
+        );
+    }
+    publish_number(d, kind, budget, remaining, &mut host, &space, &mut backing)
+}
+
+fn saturating_sum(a: u64, b: u64) -> u64 {
+    if b > u64::MAX - a { u64::MAX } else { a + b }
+}
+fn reserve_output(
+    budget: &mut host_output::Budget,
+    items: u64,
+    released: u64,
+    bytes: u64,
+) -> Decision {
+    assert released <= budget.bytes;
+    let next_items = saturating_sum(budget.items, items);
+    let next_bytes = saturating_sum(budget.bytes - released, bytes);
+    let decision = host_output::decide(next_items, next_bytes, budget.max_items, budget.max_bytes);
+    let next = host_output::publish(budget, next_items, next_bytes, decision);
+    budget.items = next.items;
+    budget.bytes = next.bytes;
+    decision
+}
+#[test]
+fn replacing_a_charged_record_releases_only_its_own_bytes() {
+    let mut budget = host_output::start(2, 237);
+    let first = reserve_output(&mut budget, 1, 0, 10);
+    let set = reserve_output(&mut budget, 1, 0, 227);
+    let both = reserve_output(&mut budget, 1, 0, 1);
+    let full = reserve_output(&mut budget, 0, 227, 228);
+    assert first == Decision::Accepted
+        && set == Decision::Accepted
+        && both == Decision::Items
+        && full == Decision::Bytes
+        && budget.items == 2
+        && budget.bytes == 237;
+    let del = reserve_output(&mut budget, 0, 227, 139);
+    let again = reserve_output(&mut budget, 0, 139, 227);
+    assert del == Decision::Accepted
+        && again == Decision::Accepted
+        && budget.items == 2
+        && budget.bytes == 237;
+}
+
+fn json_option(
+    active: bool,
+    word: u64,
+    quote: u64,
+    charge: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    if host.heap_used > space.heap_bytes || space.heap_bytes - host.heap_used < 16 {
+        return pointer_failure(&mut host, Failure::OutOfMemory, quote);
+    }
+    let address = 0x100000 + host.heap_used as u64;
+    let at = match baseline_memory::offset(&space, address, 16) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if at > backing.len() || backing.len() - at < 16 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let tag = if active { 1u64 } else { 0u64 };
+    let a = byteorder::write_uint(&mut backing, at, at + 16, 8, Endian::Little, tag);
+    let b = byteorder::write_uint(&mut backing, at + 8, at + 16, 8, Endian::Little, word);
+    assert a && b;
+    host.heap_used += 16;
+    effect(charge, true, address)
+}
+pub fn json_field(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !json_fields::handles(number) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let object_read = quoted_value(args[0], &mut host, &space, &backing, &image, &view);
+    let mut object = match object_read {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let subtree = number == json_fields::GET_JSON;
+    let limit = if subtree { 1048537usize } else { 32768usize };
+    if object.type_id != pointer_abi::type_id(Kind::Json) || object.length > limit {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let key_read = quoted_value(args[1], &mut host, &space, &backing, &image, &view);
+    let mut key = match key_read {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if key.type_id != pointer_abi::type_id(Kind::Name) || key.length > 32768 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let account = number == json_fields::SET_ACCOUNT;
+    if (account || number == json_fields::GET_ACCOUNT) && host.account_network > 65535 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let setter = account || number == json_fields::SET_I64;
+    let mut third: Option<Value> = None;
+    let mut extra = if setter { 8u64 } else { 16u64 };
+    if account {
+        let read = quoted_value(args[2], &mut host, &space, &backing, &image, &view);
+        let value = match read {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        if value.type_id != pointer_abi::type_id(Kind::AccountId) || value.length > 32768 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        extra = value.length as u64;
+        third = Some(value);
+    }
+    let base = 16 + object.length as u64 + key.length as u64 + extra;
+    let quote = base + if subtree { 1048537u64 } else { 65536u64 };
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let first = authenticate_value(&mut object, args[0], &space, &backing);
+    if first != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            first,
+            if first == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let second = authenticate_value(&mut key, args[1], &space, &backing);
+    if second != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            second,
+            if second == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    if key.length > 310 {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let mut key_bytes = [0u8; 310];
+    copy_blob(&mut key_bytes, key, &backing, &image);
+    let name = match state_path::open_name(&key_bytes, key.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    let network = host.account_network as u16;
+    let mut address = account_text::empty();
+    match third {
+        Some(v) => {
+            let converted = account_argument(v, args[2], network, &space, &backing, &image);
+            address = converted;
+        }
+        None => {}
+    }
+    let start = object.first + 7;
+    let mut payload_bytes = [0u8; 33792];
+    let selected = if object.literal {
+        let value = json_fields::select(
+            number,
+            &image,
+            start,
+            start + object.length,
+            &key_bytes,
+            name,
+            args[2],
+            network,
+            &address,
+            &mut payload_bytes,
+        );
+        value
+    } else {
+        let value = json_fields::select(
+            number,
+            &backing,
+            start,
+            start + object.length,
+            &key_bytes,
+            name,
+            args[2],
+            network,
+            &address,
+            &mut payload_bytes,
+        );
+        value
+    };
+    let mut word = selected.word;
+    let mut charge = base;
+    match selected.form {
+        Form::Corrupt => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+        Form::Deferred => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        Form::Invalid => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+        Form::Missing => {}
+        Form::Word => {
+            charge += 8;
+        }
+        Form::Subtree => {
+            // A subtree of an authenticated canonical document has the same
+            // canonical text. Rebuild its two lengths and checksum at the
+            // final destination, even when the value exceeds the INPUT window.
+            let head = json_value::header_size(selected.size);
+            let n = head + selected.size;
+            let candidate = slot(n + 39, &mut host, &space, &backing);
+            let place = match candidate {
+                Some(x) => x,
+                None => {
+                    return effect(
+                        if host.fault == Failure::Workspace { 0u64 } else { quote },
+                        false,
+                        0,
+                    );
+                }
+            };
+            let dest = place.dest + 7;
+            if object.literal {
+                pointer_transport::copy_literal(
+                    &mut backing,
+                    &image,
+                    word as usize,
+                    dest + head,
+                    selected.size,
+                );
+            } else {
+                pointer_transport::relocate(
+                    &mut backing,
+                    word as usize,
+                    dest + head,
+                    selected.size,
+                );
+            }
+            let sealed = json_value::seal(&mut backing, dest, selected.size);
+            let wrapped = value_syscall::finish_envelope(Kind::Json, &mut backing, place.dest, n);
+            if !sealed || !wrapped {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            let published = commit_slot(place, quote, &mut host);
+            word = published.value;
+            charge += n as u64;
+        }
+        Form::Pointer => {
+            let mut envelope = [0u8; 33831];
+            let encoded = pointer_abi::encode(
+                selected.kind,
+                &payload_bytes,
+                selected.size,
+                &mut envelope,
+            );
+            let used = match encoded {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            let published = publish_bytes(
+                &envelope,
+                0,
+                used,
+                quote,
+                &mut host,
+                &space,
+                &mut backing,
+            );
+            if host.fault != Failure::Clear {
+                return published;
+            }
+            charge += selected.size as u64;
+            word = published.value;
+        }
+    }
+    if setter {
+        return effect(charge, true, word);
+    }
+    let sum = json_option(
+        selected.form != Form::Missing,
+        word,
+        quote,
+        charge,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    sum
+}
+
+pub fn map_path(
+    base: u64,
+    key: u64,
+    deployed: bool,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let read = raw_value(base, &mut host, &space, &backing, &image, &view);
+    let mut name = match read {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if name.type_id != pointer_abi::type_id(Kind::Name) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let other = raw_value(key, &mut host, &space, &backing, &image, &view);
+    let mut record = match other {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if record.type_id != pointer_abi::type_id(Kind::NoritoBytes)
+        || name.length > 310
+        || record.length == 0
+        || record.length > 4096 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let input = 16 + (name.length + record.length) as u64;
+    let quote = input + 311 + 2 * record.length as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let first = authenticate_value(&mut name, base, &space, &backing);
+    if first != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            first,
+            if first == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let second = authenticate_value(&mut record, key, &space, &backing);
+    if second != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            second,
+            if second == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let mut framed = [0u8; 310];
+    copy_blob(&mut framed, name, &backing, &image);
+    let span = match state_path::open_name(&framed, name.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+    };
+    if !deployed || !host.map_ready || record.length != 88 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    let mut bytes = [0u8; 88];
+    copy_blob(&mut bytes, record, &backing, &image);
+    let mut path = [0u8; 474];
+    let encoded = state_page::encode_path(
+        &host.map,
+        &framed,
+        span.start,
+        span.end,
+        &bytes,
+        &mut path,
+    );
+    let size = match encoded {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+    };
+    let mut envelope = [0u8; 513];
+    let tlv = pointer_abi::encode(Kind::NoritoBytes, &path, size, &mut envelope);
+    let used = match tlv {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&envelope, 0, used, quote, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(input + size as u64, true, published.value);
+    }
+    published
+}
+
+pub fn enable_registrations(host: &mut State, enabled: bool) {
+    host.registration_owner = enabled;
+    host.queue = ledger_effects::start(false);
+}
+pub fn registrations_enabled(host: &State) -> bool {
+    ledger_effects::enabled(&host.queue)
+}
+pub fn instruction_count(host: &State) -> usize {
+    if registrations_enabled(&host) {
+        return 0;
+    }
+    ledger_effects::count(&host.queue)
+}
+pub fn write_instruction(host: &State, index: usize, out: &mut [u8]) -> Option<usize> {
+    if registrations_enabled(&host) {
+        return None;
+    }
+    let n = ledger_effects::instruction(&host.queue, index, &mut out);
+    n
+}
+pub fn register_account(
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !registrations_enabled(&host) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    // ConservativeEnvelope reserves both response regions and charges only
+    // a structurally readable operand in the public argument register.
+    let raw = quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let minimum = 4096u64 + 4 * (65536 + 32768);
+    let mut value = match raw {
+        Some(v) => v,
+        None => {
+            if host.fault == Failure::Workspace {
+                return effect(0, false, 0);
+            }
+            if budget < minimum {
+                return pointer_failure(&mut host, Failure::OutOfGas, 0);
+            }
+            return pointer_failure(&mut host, Failure::NoritoInvalid, minimum);
+        }
+    };
+    let quote = minimum + 64 * value.length as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let valid = authenticate_value(&mut value, pointer, &space, &backing);
+    if valid != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            valid,
+            if valid == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    if value.type_id != pointer_abi::type_id(Kind::AccountId) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    // Other controller families require a different typed instruction owner.
+    if value.length != 119 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut original = [0u8; 119];
+    copy_blob(&mut original, value, &backing, &image);
+    let key = match peer_id::ed25519_key(&original, 44, 119) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let mut canonical = [0u8; 119];
+    let written = authority_account::encode(key, &mut canonical);
+    if written != Some(119) || canonical != original || !edwards::is_prime_order_key(&key) {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    // CoreHost first serializes into a sink bounded by the remaining
+    // payload allowance. A full sink fails before the shared item check.
+    let size = 64 + ledger_effects::INSTRUCTION_BYTES;
+    if size > host.retained.max_bytes - host.retained.bytes {
+        return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, quote);
+    }
+    let decision = reserve_output(&mut host.retained, 1, 0, size);
+    match decision {
+        Decision::Items => {
+            return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, quote);
+        }
+        Decision::Bytes => {
+            return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, quote);
+        }
+        Decision::Accepted => {}
+    }
+    let staged = ledger_effects::push(&mut host.queue, key);
+    if !staged {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    effect(account_registration::gas(), false, 0)
+}
+
+pub fn bind_global_balance(
+    host: &mut State,
+    key: [u8; 32],
+    id: [u8; 16],
+    status: balance_read::Status,
+    value: &[u8],
+    used: usize,
+) -> bool {
+    host.balance = balance_read::bind(key, id, status, &value, used);
+    balance_bound(&host)
+}
+pub fn balance_bound(host: &State) -> bool {
+    host.balance.status != Status::Unbound
+}
+pub fn read_balance(
+    account: u64,
+    definition: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if budget < 1000 {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let a = quoted_value(account, &mut host, &space, &backing, &image, &view);
+    let mut first = match a {
+        Some(v) => v,
+        None => {
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { budget }, false, 0);
+        }
+    };
+    if first.type_id != pointer_abi::type_id(Kind::AccountId) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+    }
+    let auth = authenticate_value(&mut first, account, &space, &backing);
+    if auth != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { budget },
+        );
+    }
+    if first.length != 119 {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut who = [0u8; 119];
+    copy_blob(&mut who, first, &backing, &image);
+    if host.balance.status == Status::Unbound || who != host.balance.account {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let b = quoted_value(definition, &mut host, &space, &backing, &image, &view);
+    let mut second = match b {
+        Some(v) => v,
+        None => {
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { budget }, false, 0);
+        }
+    };
+    if second.type_id != pointer_abi::type_id(Kind::AssetDefinitionId) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+    }
+    let check = authenticate_value(&mut second, definition, &space, &backing);
+    if check != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            check,
+            if check == Failure::Workspace { 0u64 } else { budget },
+        );
+    }
+    if second.length != 72 {
+        return pointer_failure(&mut host, Failure::DecodeError, budget);
+    }
+    let mut what = [0u8; 72];
+    copy_blob(&mut what, second, &backing, &image);
+    if what != host.balance.definition {
+        if asset_frame::decode(&what, 0, 72) == None {
+            return pointer_failure(&mut host, Failure::DecodeError, budget);
+        }
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if budget < 1250 {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    if host.balance.status == Status::Denied {
+        return pointer_failure(&mut host, Failure::PermissionDenied, budget);
+    }
+    let gas = balance_read::gas(&host.balance);
+    if budget < gas {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut bytes = [0u8; 148];
+    let wrote = pointer_abi::encode(
+        Kind::Quantity,
+        &host.balance.quantity,
+        host.balance.size,
+        &mut bytes,
+    );
+    let n = match wrote {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&bytes, 0, n, budget, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(gas, true, published.value);
+    }
+    published
+}
+
+// The protected result allocation is write-only during a call. A read
+// there requires the protected memory-fault path, outside this handler.
+fn private_read(host: &State, at: u64, n: usize) -> bool {
+    host.result_word != 0
+        && at < host.result_word + 8
+        && (at >= host.result_word || host.result_word - at < n as u64)
+}
+pub fn render_entry(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if budget < 32 {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    if private_read(&host, args[0], 7) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let original = quoted_value(args[0], &mut host, &space, &backing, &image, &view);
+    let mut ty = match original {
+        Some(v) => v,
+        None => {
+            return header_failure(&mut host, true);
+        }
+    };
+    if ty.type_id != pointer_abi::type_id(Kind::NoritoBytes) || ty.length > 65536 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 32);
+    }
+    let first = 32 + ty.length as u64;
+    if budget < first {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    if private_read(&host, args[0], ty.length + 39) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let auth = authenticate_value(&mut ty, args[0], &space, &backing);
+    if auth != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            auth,
+            if auth == Failure::Workspace { 0u64 } else { first },
+        );
+    }
+    let text = number == entry_value::TEXT;
+    let mut schema = [0u8; 59];
+    copy_blob(&mut schema, ty, &backing, &image);
+    if ty.length != 59 {
+        // Other schema shapes require the recursive decoder before a
+        // deterministic guest verdict. Reject impossible framing here.
+        let mut other = [0u8; 2048];
+        if ty.length > other.len() {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        copy_blob(&mut other, ty, &backing, &image);
+        if !entry_value::framed(&other, ty.length) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, first);
+        }
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let tag = match entry_value::leaf(&schema) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, first);
+        }
+    };
+    if tag != 3 && entry_value::pointer(tag) == None {
+        if text {
+            return pointer_failure(&mut host, Failure::DecodeError, first);
+        }
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let table = first + 32;
+    if budget < table {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let base = args[1];
+    if args[2] != 1
+        || base % 8 != 0
+        || base < 0x100000
+        || base >= 0x200000
+        || !owned(&host, base, 8) {
+        return pointer_failure(&mut host, Failure::DecodeError, table);
+    }
+    if private_read(&host, base, 8) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let at = match baseline_memory::offset(&space, base, 8) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let word = match byteorder::read_uint(&backing, at, backing.len(), 8, Endian::Little) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let mut charged = table + ty.length as u64 + 32;
+    let visited = if charged > budget { budget } else { charged };
+    let mut bytes = [0u8; 32768];
+    let mut size = 0usize;
+    if tag != 3 {
+        if private_read(&host, word, 7) {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        let operand = quoted_value(word, &mut host, &space, &backing, &image, &view);
+        let mut value = match operand {
+            Some(v) => v,
+            None => {
+                return effect(
+                    if host.fault == Failure::Workspace { 0u64 } else { visited },
+                    false,
+                    0,
+                );
+            }
+        };
+        if pointer_abi::from_id(value.type_id) != entry_value::pointer(tag) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, visited);
+        }
+        size = value.length;
+        if private_read(&host, word, size + 39) {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        charged += 39 + size as u64;
+        if budget < charged {
+            return pointer_failure(&mut host, Failure::OutOfGas, budget);
+        }
+        let valid = authenticate_value(&mut value, word, &space, &backing);
+        if valid != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                if valid == Failure::Workspace { valid } else { Failure::DecodeError },
+                if valid == Failure::Workspace { 0u64 } else { charged },
+            );
+        }
+        if size > bytes.len() {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        copy_blob(&mut bytes, value, &backing, &image);
+    }
+    if budget < charged {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut payload = [0u8; 33024];
+    let rendered = entry_value::render(text, &schema, tag, word, &bytes, size, &mut payload);
+    let n = match rendered {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, charged);
+        }
+    };
+    charged += n as u64;
+    if budget < charged {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut envelope = [0u8; 33063];
+    let written = pointer_abi::encode(Kind::Blob, &payload, n, &mut envelope);
+    if written != Some(n + 39) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let result_value = publish_bytes(
+        &envelope,
+        0,
+        n + 39,
+        charged,
+        &mut host,
+        &space,
+        &mut backing,
+    );
+    result_value
+}
+
+pub fn decode_arguments(
+    record: u64,
+    schema: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    words: &mut u64,
+) -> Effect {
+    if private_read(&host, record, 7) || private_read(&host, schema, 7) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let kind = pointer_abi::type_id(Kind::NoritoBytes);
+    let r = quoted_value(record, &mut host, &space, &backing, &image, &view);
+    let mut value = match r {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if value.type_id != kind {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let s = quoted_value(schema, &mut host, &space, &backing, &image, &view);
+    let mut ty = match s {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if ty.type_id != kind {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let quote = match argument_record::reserve(value.length, ty.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+    };
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if private_read(&host, record, value.length + 39)
+        || private_read(&host, schema, ty.length + 39) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let first = authenticate_value(&mut value, record, &space, &backing);
+    if first != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            first,
+            if first == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let second = authenticate_value(&mut ty, schema, &space, &backing);
+    if second != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            second,
+            if second == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    let mut schema_bytes = [0u8; 2088];
+    if ty.length > schema_bytes.len() {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    copy_blob(&mut schema_bytes, ty, &backing, &image);
+    let args = match argument_record::open_schema(&schema_bytes, ty.length) {
+        Some(v) => v,
+        None => {
+            if !argument_record::valid_frame(&schema_bytes, ty.length) {
+                return pointer_failure(&mut host, Failure::DecodeError, quote);
+            }
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    // At most 16 Boolean atoms, each occupying seven bytes. A larger
+    // record cannot be the declared shape.
+    let mut bytes = [0u8; 256];
+    if value.length > bytes.len() {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    copy_blob(&mut bytes, value, &backing, &image);
+    let mut decoded = [0u64; 16];
+    let valid = argument_record::decode(&schema_bytes, &args, &bytes, value.length, &mut decoded);
+    if !valid {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let actual = match argument_record::charge(&args, value.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let size = args.words * 8;
+    if host.heap_used > space.heap_bytes || size > space.heap_bytes - host.heap_used {
+        return pointer_failure(&mut host, Failure::OutOfMemory, quote);
+    }
+    let base = 0x100000 + host.heap_used as u64;
+    let at = match baseline_memory::offset(&space, base, size) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if at > backing.len() || size > backing.len() - at {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut i = 0usize;
+    while i < size
+        decreases size - i
+    {
+        backing[at + i] = if i % 8 == 0 { decoded[i / 8] as u8 } else { 0u8 };
+        i += 1;
+    }
+    host.heap_used += size;
+    words = args.words as u64;
+    effect(actual, true, base)
+}
+
+pub fn set_account_network(host: &mut State, network: u16) {
+    host.account_network = network as u32;
+}
+fn account_argument(
+    value: Value,
+    at: u64,
+    network: u16,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+) -> Address {
+    let mut account = value;
+    let status = authenticate_value(&mut account, at, &space, &backing);
+    let mut out = account_text::empty();
+    if status == Failure::Workspace {
+        return out;
+    }
+    if status != Failure::Clear {
+        out.status = AddressStatus::Corrupt;
+        return out;
+    }
+    if value.length < 40 {
+        out.status = AddressStatus::Invalid;
+        return out;
+    }
+    if value.length != 119 {
+        return out;
+    }
+    let mut bytes = [0u8; 119];
+    copy_blob(&mut bytes, account, &backing, &image);
+    let key = match peer_id::ed25519_key(&bytes, 44, 119) {
+        Some(v) => v,
+        None => {
+            return out;
+        }
+    };
+    let mut canonical = [0u8; 119];
+    let n = authority_account::encode(key, &mut canonical);
+    if n != Some(119) || canonical != bytes {
+        out.status = AddressStatus::Invalid;
+        return out;
+    }
+    if !edwards::is_prime_order_key(&key) {
+        return out;
+    }
+    account_text::display(network, key)
+}
+
+fn construction_operand(
+    at: u64,
+    tag: u8,
+    schema: bool,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+    out: &mut [u8],
+    size: &mut usize,
+) -> Failure {
+    if private_read(&host, at, 7) {
+        return Failure::Workspace;
+    }
+    let read = quoted_value(at, &mut host, &space, &backing, &image, &view);
+    let mut value = match read {
+        Some(v) => v,
+        None => {
+            return host.fault;
+        }
+    };
+    let expected = if schema { Some(Kind::NoritoBytes) } else { entry_value::pointer(tag) };
+    if pointer_abi::from_id(value.type_id) != expected {
+        return Failure::NoritoInvalid;
+    }
+    if private_read(&host, at, value.length + 39) {
+        return Failure::Workspace;
+    }
+    let valid = authenticate_value(&mut value, at, &space, &backing);
+    if valid != Failure::Clear {
+        return valid;
+    }
+    if schema && value.length > 65536 {
+        return Failure::DecodeError;
+    }
+    if value.length > out.len() {
+        return Failure::Workspace;
+    }
+    copy_blob(&mut out, value, &backing, &image);
+    size = value.length;
+    Failure::Clear
+}
+pub fn build_json(
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    // The minimum reservation fails before any gas enters the host.
+    if budget < 16 {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut schema = [0u8; 32768];
+    let mut n = 0usize;
+    let check = construction_operand(
+        args[0],
+        0,
+        true,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+        &mut schema,
+        &mut n,
+    );
+    if check != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            check,
+            if check == Failure::Workspace { 0u64 } else { budget },
+        );
+    }
+    let mut plan = json_build::empty();
+    let status = json_build::open(&schema, n, &mut plan);
+    if status == BuildStatus::Deferred {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if status != BuildStatus::Valid || args[2] != plan.words as u64 || args[1] % 8 != 0 {
+        return pointer_failure(&mut host, Failure::DecodeError, budget);
+    }
+    let mut base = 0usize;
+    if plan.words > 0 {
+        if private_read(&host, args[1], plan.words * 8) {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        base = match baseline_memory::offset(&space, args[1], plan.words * 8) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+        };
+    }
+    let mut cost = 32 + n + plan.words + plan.count - 1;
+    let mut leaves = [0u8; 32768];
+    let mut bytes = [0u8; 32768];
+    let mut text = [0u8; 32768];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < plan.count
+        decreases plan.count - i
+    {
+        let tag = plan.kind[i];
+        if tag != json_build::ARRAY && tag != json_build::OBJECT {
+            let word = match byteorder::read_uint(
+                &backing,
+                base,
+                backing.len(),
+                8,
+                Endian::Little,
+            ) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::Workspace, 0);
+                }
+            };
+            base += 8;
+            let mut size = 0usize;
+            if tag != 3 {
+                let valid = construction_operand(
+                    word,
+                    tag,
+                    false,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &image,
+                    &view,
+                    &mut bytes,
+                    &mut size,
+                );
+                if valid != Failure::Clear {
+                    return pointer_failure(
+                        &mut host,
+                        valid,
+                        if valid == Failure::Workspace { 0u64 } else { budget },
+                    );
+                }
+                cost += size;
+            }
+            let rendered = entry_value::scalar(tag, word, &bytes, size, &mut text);
+            let len = match rendered {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::DecodeError, budget);
+                }
+            };
+            if len > leaves.len() - pos {
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            pointer_transport::copy_literal(&mut leaves, &text, 0, pos, len);
+            plan.start[i] = pos;
+            pos += len;
+            plan.end[i] = pos;
+        }
+        i += 1;
+    }
+    let mut payload = [0u8; 33024];
+    let mut size = 0usize;
+    let render_status = json_build::render(&plan, &schema, &leaves, &mut payload, &mut size);
+    if render_status == BuildStatus::Deferred {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if render_status != BuildStatus::Valid {
+        return pointer_failure(&mut host, Failure::DecodeError, budget);
+    }
+    let charge = (cost + size) as u64;
+    if charge > budget {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut envelope = [0u8; 33063];
+    let wrote = pointer_abi::encode(Kind::Json, &payload, size, &mut envelope);
+    if wrote != Some(size + 39) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let published = publish_bytes(&envelope, 0, size + 39, budget, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(charge, true, published.value);
+    }
+    published
 }

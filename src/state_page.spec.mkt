@@ -50,3 +50,14 @@ pub fn page(map: &Map, after: usize, limit: usize, out: &mut Page) -> bool;
 /// Count the map base or one canonical key. The base pays for every visible
 /// lexical neighbour. A key can match only its own position in this key domain.
 pub fn count(map: &Map, path: &[u8], first: usize, end: usize) -> Option<state_candidates::Count>;
+
+/// A Boolean key binds the complete KSV1 record to the declared map.
+/// The path contains the base, a slash and lowercase hex of all 88 bytes.
+pub fn encode_path(
+    map: &Map,
+    name: &[u8],
+    first: usize,
+    end: usize,
+    record: &[u8; 88],
+    out: &mut [u8],
+) -> Option<usize>;

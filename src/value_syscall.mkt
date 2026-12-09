@@ -1,5 +1,8 @@
 pub fn handles(number: u32) -> bool {
-    number == NAME_DECODE
+    number == JSON_ENCODE
+        || number == JSON_DECODE
+        || number == JSON_OBJECT
+        || number == NAME_DECODE
         || number == WRAP
         || number == UNWRAP
         || number == EQUAL

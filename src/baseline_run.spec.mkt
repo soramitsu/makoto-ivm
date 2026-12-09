@@ -123,3 +123,8 @@ pub fn admitted_step(
     host: &mut State,
     published: &mut [u8],
 ) -> Stop;
+
+/// Runtime handler coverage after applying the caller's binding checks for
+/// this number. All four flags true selects the complete implemented union.
+/// Image admission and operand-specific refusal remain separate checks.
+pub fn has_handler(number: u32, identity: bool, state: bool, chain: bool, authority: bool) -> bool;

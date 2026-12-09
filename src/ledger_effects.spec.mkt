@@ -1,0 +1,33 @@
+/// Opt-in instruction effects for one protected invocation. A registration
+/// contains the target Single Ed25519 public key. It denotes exactly
+/// Register::account(Account::new(AccountId::new(key))) with empty metadata,
+/// default identity fields and an empty opaque map. The owner retains the
+/// invocation's authenticated authority, selector authorization and runtime
+/// context. For a deployed contract use its subject as effect authority.
+///
+/// Consume only after Stage::Returned. Apply in ascending index order,
+/// preserving duplicates. Recheck instruction policy and execute through the
+/// native instruction handlers on the same provisional World as durable state.
+/// Publish all effects and their events atomically after the last success.
+/// A host fault, failed return or refused instruction discards the invocation.
+/// Keep paid VM gas and the fault PC. Never charge the metered instruction twice.
+///
+/// The local queue has room for 32 entries. Exhaustion defers execution to
+/// the owner. Consensus caps remain independent and take precedence.
+pub const REGISTER_ACCOUNT: u32 = 0x13;
+pub const INSTRUCTION_BYTES: u64 = 174;
+#[derive(Copy)]
+pub struct Queue {
+    enabled: bool,
+    used: usize,
+    keys: [u8; 1024],
+}
+pub fn start(enabled: bool) -> Queue;
+pub fn enabled(q: &Queue) -> bool;
+pub fn count(q: &Queue) -> usize;
+pub fn target(q: &Queue, index: usize) -> Option<[u8; 32]>;
+pub fn push(q: &mut Queue, key: [u8; 32]) -> bool;
+/// Reconstruct the exact compact InstructionBox original consumed by the ledger.
+pub fn instruction(q: &Queue, index: usize, out: &mut [u8]) -> Option<usize>;
+
+pub fn seal(q: &mut Queue);

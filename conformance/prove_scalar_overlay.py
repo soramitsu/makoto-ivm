@@ -8,11 +8,14 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--kamotsu", type=Path, required=True)
 selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--host-output", action="store_true", help="prove output limit priority and publication")
 selection.add_argument("--decimal-round", action="store_true", help="prove all signed rounding directions")
 selection.add_argument("--state-walk", action="store_true", help="prove count and page traversal decisions")
 args = parser.parse_args()
 module = "state_walk" if args.state_walk else "scalar_overlay"
 name = "walk_proof" if args.state_walk else "overlay_proof"
+if args.host_output:
+    module, name = "host_output", "output_proof"
 if args.decimal_round:
     module, name = "decimal_round", "round_proof"
 source = Path(__file__).resolve().parents[1] / "src"

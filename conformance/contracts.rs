@@ -1,5 +1,9 @@
 //! Execute stock Rust signed contract fixtures and emit exclusively public comparison records.
 //! The harness prepends the original contract_artifact function from Iroha's binding test.
+#[cfg(ledger_core)]
+mod balances;
+#[cfg(ledger_core)]
+mod registrations;
 mod state_records;
 mod state_scan;
 use ivm::{IvmProfileId, Memory, VMError, VmTrap};
@@ -96,6 +100,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
+    let json = mutation == 74;
     let scanning = (50..=53).contains(&mutation);
     let counting = (43..=44).contains(&mutation);
     let typed = (60..=73).contains(&mutation);
@@ -169,10 +174,18 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     } else if scanning {
         let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
         candidates = state_scan::install(&mut vm, mutation, authority);
-    } else if mutation == 19 {
+    } else if mutation == 19 || json {
         vm.set_host(ivm::CoreHost::new());
     } else {
         vm.set_host(host);
+    }
+    #[cfg(ledger_core)]
+    if (75..=80).contains(&mutation) {
+        registrations::install(
+            &mut vm,
+            iroha_data_model::account::AccountId::new(keys.public_key().clone()),
+            mutation,
+        );
     }
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
@@ -237,6 +250,13 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             vm.load_program_for_profile(&bytes, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap();
             vm.select_entrypoint("run").unwrap();
+            #[cfg(ledger_core)]
+            let result = if (81..=86).contains(&mutation) {
+                balances::run(&mut vm, mutation)
+            } else {
+                vm.run()
+            };
+            #[cfg(not(ledger_core))]
             let result = vm.run();
             if mutation == 16 && gas == 10_000 {
                 assert!(matches!(
@@ -265,18 +285,18 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     }
                     0
                 }
+                Err(VMError::Trap(VmTrap::HostOutputBudgetExceeded { resource, .. })) => {
+                    match resource {
+                        ivm::HostOutputResource::Items => 25,
+                        ivm::HostOutputResource::Bytes => 26,
+                    }
+                }
                 Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
                 Err(VMError::Trap(VmTrap::SyscallOutOfGas { phase, .. })) => 100 + u64::from(phase),
                 Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
+                Err(VMError::Trap(VmTrap::PermissionDenied)) => 13,
                 Err(VMError::Trap(VmTrap::DecodeError)) => 10,
                 Err(VMError::Trap(VmTrap::NoritoInvalid)) => 11,
-                Err(VMError::Deferred(ivm::error::VmDeferral::SyscallGasQuoteExceeded {
-                    quoted,
-                    actual,
-                })) => {
-                    assert_eq!(actual, 32);
-                    12 + quoted
-                }
                 Err(VMError::Trap(VmTrap::PointerAbiFault(fault))) => 200 + fault.tag(),
                 Err(VMError::Trap(VmTrap::NumericFault(fault))) => 300 + fault.tag(),
                 other => panic!("case {ordinal}, unexpected result {other:?}"),
@@ -306,7 +326,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         input,
         if (30..=32).contains(&mutation) {
             mutation - 29
-        } else if scanning || typed {
+        } else if scanning || typed || json || (75..=86).contains(&mutation) {
             mutation
         } else if counting {
             mutation - 34
@@ -320,6 +340,14 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     }
     for v in [&bytes, &frame, &name, &public, &signature, &hash] {
         out.write_all(v)?;
+    }
+    #[cfg(ledger_core)]
+    if (75..=80).contains(&mutation) {
+        registrations::write(&mut vm, status == 0, &mut out)?;
+    }
+    #[cfg(ledger_core)]
+    if (81..=86).contains(&mutation) {
+        balances::opening(&mut out, mutation)?;
     }
     if let Some(key) = state_key {
         use ivm::host::IVMHost;
@@ -350,13 +378,22 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         out.write_all(&(candidates.len() as u64).to_le_bytes())?;
         out.write_all(&candidates)?;
     }
-    if scanning || counting || typed {
+    if scanning || counting || typed || json {
         for i in 0..256 {
             out.write_all(&vm.register(i).to_le_bytes())?;
         }
     }
-    let input_span = if scanning || typed { 2048 } else { 160 };
-    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, input_span)] {
+    let input_span = if json {
+        32832
+    } else if scanning || typed {
+        2048
+    } else {
+        160
+    };
+    for (start, span) in [
+        (Memory::HEAP_START, if json { 32 } else { 16 }),
+        (Memory::INPUT_START, input_span),
+    ] {
         let mut mem = vec![0; span];
         vm.load_bytes(start, &mut mem).unwrap();
         out.write_all(&mem)?;
@@ -479,6 +516,20 @@ fn main() -> io::Result<()> {
         signed_case(image, gas, mutation, cases)
     };
     let selected = std::env::args().nth(1);
+    #[cfg(ledger_core)]
+    if selected.as_deref() == Some("--registrations") {
+        registrations::cases(&original, &end, &mut run)?;
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    #[cfg(ledger_core)]
+    if selected.as_deref() == Some("--balances") {
+        balances::cases(&original, &end, &mut run)?;
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--termination") {
         run(&original, 10_000, 0)?;
         for opcode in [0x60000000, 0x62000000] {
@@ -657,6 +708,17 @@ fn main() -> io::Result<()> {
                 words.push(call(SYSCALL_EXIT));
             }
             words.extend_from_slice(&end);
+            if action == Set {
+                // At the raw limit the quote succeeds and the schema rejects
+                // the non-Boolean value. One byte more must fail at quotation.
+                for size in [STATE_MAX_VALUE_BYTES, STATE_MAX_VALUE_BYTES + 1] {
+                    let image =
+                        literal_workload(&base, &words, &[literal(&path), literal(&vec![0; size])]);
+                    for gas in [200, 1_000_000] {
+                        run(&image, gas, 40)?;
+                    }
+                }
+            }
             let image = literal_workload(&base, &words, &[literal(&path), literal(&payload)]);
             if action != Read {
                 run(&image, 10_000, 36)?;
@@ -754,6 +816,272 @@ fn main() -> io::Result<()> {
                             }
                         }
                     }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--entry-values") {
+        use iroha_data_model::smart_contract::entrypoint::{
+            EntrypointArgumentFieldV1, EntrypointArgumentRecordV1, EntrypointArgumentSchemaV1,
+            EntrypointValueAtomV1, entrypoint_argument_schema_hash_v1,
+        };
+        use iroha_data_model::smart_contract::entrypoint::{
+            EntrypointValueKindV1 as Kind, EntrypointValueTypeNodeV1 as Node, EntrypointValueTypeV1,
+        };
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        use ivm::syscalls::{SYSCALL_VALUE_ENCODE, SYSCALL_VALUE_TO_STRING};
+        for count in 1..=2 {
+            let ty = EntrypointValueTypeV1 {
+                nodes: vec![Node::Leaf(Kind::Bool)],
+            };
+            let schema = EntrypointArgumentSchemaV1 {
+                fields: (0..count)
+                    .map(|i| EntrypointArgumentFieldV1 {
+                        name: format!("flag{i}"),
+                        ty: ty.clone(),
+                    })
+                    .collect(),
+            };
+            let bytes = ivm_abi::codec::encode_canonical_norito(&schema).unwrap();
+            for bad_hash in [false, true] {
+                let mut schema_hash = entrypoint_argument_schema_hash_v1(&bytes);
+                if bad_hash {
+                    schema_hash[0] ^= 1;
+                }
+                let record = EntrypointArgumentRecordV1 {
+                    schema_hash,
+                    atoms: (0..count)
+                        .map(|i| EntrypointValueAtomV1::Bool(i == 0))
+                        .collect(),
+                };
+                let original_record = ivm_abi::codec::encode_canonical_norito(&record).unwrap();
+                let mut words = vec![
+                    0x340a0000,
+                    0x340b0001,
+                    0x62000000 | ivm::syscalls::SYSCALL_DECODE_ARGUMENT_RECORD,
+                    0x20050a00,
+                ];
+                words.extend_from_slice(&end);
+                let image = literal_workload(
+                    &original,
+                    &words,
+                    &[
+                        encode_tlv(PointerType::NoritoBytes, &original_record).unwrap(),
+                        encode_tlv(PointerType::NoritoBytes, &bytes).unwrap(),
+                    ],
+                );
+                run(&image, 2_000_000, 74)?;
+                run(&image, 1000, 74)?;
+            }
+        }
+        use ivm_abi::{
+            json::{JsonConstructionNodeV1 as J, JsonConstructionSchemaV1},
+            state_value::{StateValueKindV1, StateValueNodeV1, StateValueSchemaV1},
+        };
+        let shape = JsonConstructionSchemaV1 {
+            nodes: vec![
+                J::Object {
+                    keys: vec!["x".into()],
+                },
+                J::Value {
+                    schema: StateValueSchemaV1 {
+                        nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Bool)],
+                    },
+                },
+            ],
+        };
+        let encoded = ivm_abi::codec::encode_canonical_norito(&shape).unwrap();
+        for tag in [PointerType::NoritoBytes, PointerType::Blob] {
+            for word in [0, 1, 2] {
+                let mut words = vec![
+                    0x20080c00,
+                    0x200a0008,
+                    0x620000f0,
+                    0x200c0a00,
+                    0x20050000 | word,
+                    0x310c0500,
+                    0x340a0000,
+                    0x200b0c00,
+                    0x200c0001,
+                    0x62000000 | ivm::syscalls::SYSCALL_JSON_BUILD,
+                    0x20050a00,
+                    0x200c0800,
+                ];
+                words.extend_from_slice(&end);
+                let image =
+                    literal_workload(&original, &words, &[encode_tlv(tag, &encoded).unwrap()]);
+                run(&image, 2000, 74)?;
+                run(&image, 150, 74)?;
+            }
+        }
+        for op in [SYSCALL_VALUE_ENCODE, SYSCALL_VALUE_TO_STRING] {
+            for (kind, word) in [
+                (Kind::Bool, 0),
+                (Kind::Bool, 1),
+                (Kind::Bool, 2),
+                (Kind::String, 0),
+            ] {
+                let schema = EntrypointValueTypeV1 {
+                    nodes: vec![Node::Leaf(kind)],
+                };
+                let original_schema = ivm_abi::codec::encode_canonical_norito(&schema).unwrap();
+                for wrong in [false, true] {
+                    let tag = if wrong {
+                        PointerType::Blob
+                    } else {
+                        PointerType::NoritoBytes
+                    };
+                    let mut literals = vec![encode_tlv(tag, &original_schema).unwrap()];
+                    // The result word is write-only until return. Allocate a separate public table.
+                    let load = if kind == Kind::String {
+                        literals.push(encode_tlv(PointerType::Blob, b"public value").unwrap());
+                        0x34050001
+                    } else {
+                        0x20050000 | word
+                    };
+                    let mut words = vec![
+                        0x20080c00,
+                        0x200a0008,
+                        0x620000f0,
+                        0x200c0a00,
+                        load,
+                        0x310c0500,
+                        0x340a0000,
+                        0x200b0c00,
+                        0x200c0001,
+                        0x62000000 | op,
+                        0x20050a00,
+                        0x200c0800,
+                    ];
+                    words.extend_from_slice(&end);
+                    let image = literal_workload(&original, &words, &literals);
+                    run(&image, 2000, 74)?;
+                    if !wrong {
+                        run(&image, 150, 74)?;
+                    }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--json-values") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        use ivm::syscalls::*;
+        let key = ivm_abi::codec::encode_canonical_norito(
+            &"b".parse::<iroha_model_base::name::Name>().unwrap(),
+        )
+        .unwrap();
+        let name = encode_tlv(PointerType::Name, &key).unwrap();
+        for _ in 0..4 {
+            let keys =
+                iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+            let account = iroha_data_model::account::AccountId::new(keys.public_key().clone());
+            let id = encode_tlv(
+                PointerType::AccountId,
+                &norito::encode_canonical(&account).unwrap(),
+            )
+            .unwrap();
+            for (op, text) in [
+                (
+                    SYSCALL_JSON_GET_ACCOUNT_ID,
+                    format!(r#"{{"b":"{account}"}}"#),
+                ),
+                (SYSCALL_JSON_SET_ACCOUNT_ID, "{}".to_string()),
+            ] {
+                let json = iroha_primitives::json::Json::from_raw_json(text).unwrap();
+                let object =
+                    encode_tlv(PointerType::Json, &norito::encode_canonical(&json).unwrap())
+                        .unwrap();
+                let mut words = vec![
+                    0x20080c00,
+                    0x340a0000,
+                    0x340b0001,
+                    0x340c0002,
+                    0x62000000 | op,
+                    0x20050a00,
+                    0x200c0800,
+                ];
+                words.extend_from_slice(&end);
+                let image = literal_workload(
+                    &original,
+                    &words,
+                    &[object.clone(), name.clone(), id.clone()],
+                );
+                run(&image, 2_000_000, 74)?;
+                run(&image, 50_000, 74)?;
+                let wrong =
+                    literal_workload(&original, &words, &[object.clone(), name.clone(), object]);
+                run(&wrong, 2_000_000, 74)?;
+            }
+        }
+        for (op, text) in [
+            (SYSCALL_JSON_OBJECT, "{}"),
+            (SYSCALL_JSON_ENCODE, "true"),
+            (SYSCALL_JSON_DECODE, "null"),
+            (SYSCALL_JSON_SET_I64, "{}"),
+            (SYSCALL_JSON_GET_JSON, r#"{"b":["\u001f",1e+20]}"#),
+            (
+                SYSCALL_JSON_GET_ASSET_DEFINITION_ID,
+                r#"{"b":"6pEP9RjNoZ7beWkT3pLfKoM1dyfi"}"#,
+            ),
+            (SYSCALL_JSON_GET_NFT_ID, r#"{"b":"fox$birds.red"}"#),
+            (SYSCALL_JSON_GET_NAME, r#"{"b":"balance"}"#),
+            (SYSCALL_JSON_GET_BLOB_HEX, r#"{"b":"0xab"}"#),
+            (SYSCALL_JSON_GET_INT, r#"{"b":"-17"}"#),
+            (SYSCALL_JSON_GET_DECIMAL, r#"{"b":"-0.5"}"#),
+            (SYSCALL_JSON_GET_QUANTITY, r#"{"b":"1.5"}"#),
+            (SYSCALL_JSON_GET_STRING, r#"{"b":"value"}"#),
+            (SYSCALL_JSON_GET_BOOL, r#"{"b":true}"#),
+        ] {
+            let ty = if op == SYSCALL_JSON_DECODE {
+                PointerType::NoritoBytes
+            } else {
+                PointerType::Json
+            };
+            let values = [
+                text.to_owned(),
+                "{}".to_owned(),
+                format!("\"{}\"", "x".repeat(32720)),
+                format!("\"{}\"", "x".repeat(32721)),
+            ];
+            for (index, text) in values.into_iter().enumerate() {
+                let json = iroha_primitives::json::Json::from_raw_json(text).unwrap();
+                let payload = ivm_abi::codec::encode_canonical_norito(&json).unwrap();
+                if index >= 2 {
+                    assert_eq!(payload.len(), 32768 + index - 2);
+                }
+                let mut words = vec![
+                    0x20080c00,
+                    0x340a0000,
+                    0x340b0001,
+                    0x200c0007,
+                    0x62000000 | op,
+                    0x20050a00,
+                    0x200c0800,
+                ];
+                words.extend_from_slice(&end);
+                let image = literal_workload(
+                    &original,
+                    &words,
+                    &[encode_tlv(ty, &payload).unwrap(), name.clone()],
+                );
+                run(&image, 2_000_000, 74)?;
+                if index == 0 {
+                    run(&image, 50_000, 74)?;
+                    let wrong = literal_workload(
+                        &original,
+                        &words,
+                        &[
+                            encode_tlv(PointerType::Blob, &payload).unwrap(),
+                            name.clone(),
+                        ],
+                    );
+                    run(&wrong, 2_000_000, 74)?;
                 }
             }
         }
@@ -889,16 +1217,34 @@ fn main() -> io::Result<()> {
         eprintln!("{cases}");
         return Ok(());
     }
-    if selected.as_deref() == Some("--decimal-family") {
-        use iroha_primitives::numeric::Numeric;
+    if matches!(
+        selected.as_deref(),
+        Some("--decimal-family" | "--quantity-family")
+    ) {
+        use iroha_primitives::numeric::{Numeric, Quantity};
         let decimal = |n: i64, scale: u32| {
             ivm_abi::numeric_tlv::encode_decimal(&Numeric::new(n, scale)).unwrap()
         };
-        for number in 0x10120..=0x10130u32 {
+        let quantity = |n: i64, scale: u32| {
+            let value = Quantity::from_canonical_numeric(Numeric::new(n, scale)).unwrap();
+            ivm_abi::numeric_tlv::encode_quantity(&value).unwrap()
+        };
+        let numbers = if selected.as_deref() == Some("--quantity-family") {
+            0x10140..=0x10150u32
+        } else {
+            0x10120..=0x10130u32
+        };
+        for number in numbers {
             for refused in [false, true] {
-                let fused = number == 0x10130;
-                let binary = (0x10122..=0x1012c).contains(&number) || fused;
-                let mut literals = vec![if number == 0x10120 {
+                let fused = matches!(number, 0x10130 | 0x10150);
+                let binary = matches!(number,0x10122..=0x1012c | 0x10143..=0x1014f) || fused;
+                let mut literals = vec![if number == 0x10140 {
+                    int_literal(3)
+                } else if number == 0x10141 {
+                    decimal(35, 1)
+                } else if number >= 0x10142 {
+                    quantity(35, 1)
+                } else if number == 0x10120 {
                     int_literal(-3)
                 } else if number == 0x1012d && !refused {
                     decimal(-3, 0)
@@ -910,13 +1256,17 @@ fn main() -> io::Result<()> {
                     0x200f0000,
                 ];
                 if binary {
-                    literals.push(decimal(2, 0));
+                    literals.push(if matches!(number,0x10143..=0x10144 | 0x10148..=0x1014f) {
+                        quantity(2, 0)
+                    } else {
+                        decimal(2, 0)
+                    });
                     words.push(0x340b0001);
                 }
                 if fused {
                     literals.extend([decimal(3, 0), int_literal(1)]);
                     words.extend([0x340c0002, 0x340d0003, 0x200e0004]);
-                } else if number == 0x10126 {
+                } else if matches!(number, 0x10126 | 0x10147 | 0x10149) {
                     literals.push(int_literal(1));
                     words.extend([0x340c0002, 0x200d0004]);
                 } else if number == 0x1012f {
@@ -924,7 +1274,7 @@ fn main() -> io::Result<()> {
                 }
                 if refused {
                     // Each entry still authenticates. Only the reached operand has the wrong nominal type.
-                    if number == 0x10120 {
+                    if matches!(number, 0x10120 | 0x10140) {
                         literals[0] = decimal(1, 0);
                     } else {
                         literals[0] = int_literal(1);

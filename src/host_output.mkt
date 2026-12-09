@@ -1,0 +1,18 @@
+pub fn start(items: u64, bytes: u64) -> Budget {
+    Budget { max_items: items, max_bytes: bytes, items: 0, bytes: 0 }
+}
+pub fn decide(items: u64, bytes: u64, max_items: u64, max_bytes: u64) -> Decision {
+    if items > max_items {
+        return Decision::Items;
+    }
+    if bytes > max_bytes {
+        return Decision::Bytes;
+    }
+    Decision::Accepted
+}
+pub fn publish(budget: Budget, items: u64, bytes: u64, decision: Decision) -> Budget {
+    if decision != Decision::Accepted {
+        return budget;
+    }
+    Budget { max_items: budget.max_items, max_bytes: budget.max_bytes, items: items, bytes: bytes }
+}

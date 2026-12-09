@@ -14,3 +14,14 @@ pub fn decode(
 
 /// Exact stock prepared-record charge for the bounded Boolean schema, including materialization.
 pub fn charge(args: &Arguments, record_size: usize) -> Option<u64>;
+
+pub const DECODE: u32 = 0x10026;
+/// The raw syscall reserves an entire heap, an 8192-word table and
+/// copies of every possible embedded envelope including alignment.
+/// On success the scalar path pays only the actual table and inputs.
+pub fn reserve(record: usize, schema: usize) -> Option<u64>;
+/// Distinguish malformed wire from a shape that needs the general decoder.
+pub fn valid_frame(bytes: &[u8], used: usize) -> bool;
+/// Authenticate the complete standalone Boolean schema before reusing
+/// the same ordered record decoder as protected entry preparation.
+pub fn open_schema(bytes: &[u8], used: usize) -> Option<Arguments>;

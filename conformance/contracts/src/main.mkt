@@ -1,3 +1,4 @@
+use balance_read::Status;
 use baseline_run::Stop;
 use baseline_host::Failure;
 use contract_binding::Binding;
@@ -59,25 +60,75 @@ fn check_machine(
     uses io
 {
     let mut space = baseline_memory::windowed_layout(100, 256, false);
-    let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let json = fields[16] == 74;
+    let heap = baseline_memory::add_window(
+        &mut space,
+        0x100000,
+        if json { 32usize } else { 16usize },
+    );
     let typed = fields[16] >= 60 && fields[16] <= 73;
     let scanning = fields[16] >= 50 && fields[16] <= 53;
     let input = baseline_memory::add_window(
         &mut space,
         0x200000,
-        if scanning || typed { 2048usize } else { 160usize },
+        if json { 32832usize } else if scanning || typed { 2048usize } else { 160usize },
     );
     if !heap || !input {
         return false;
     }
     let mut host = baseline_host::start(256);
+    baseline_host::set_account_network(&mut host,753);
+    if fields[16] == 7 || fields[16] == 8 {
+        baseline_host::set_output_limits(&mut host, fields[7], fields[8]);
+    }
     baseline_host::set_block_context(&mut host, u64::MAX, 1876543210123);
     let label = b"SORA.Dev_0:4";
     let bound = baseline_host::set_chain_id(&mut host, &label, label.len());
     if !bound {
         return false;
     }
-    if scanning {
+    let queues = fields[16] >= 75 && fields[16] <= 80;
+    if fields[16] >= 81 && fields[16] <= 86 {
+        let mut owner = [0u8; 32];
+        let mut id = [0u8; 16];
+        let mut amount = [0u8; 109];
+        let a = fill(&mut owner, 32);
+        let b = fill(&mut id, 16);
+        let n = number() as usize;
+        let c = fill(&mut amount, n);
+        let state = if fields[16] == 82 {
+            Status::Absent
+        } else if fields[16] == 83 {
+            Status::Denied
+        } else {
+            Status::Present
+        };
+        let ok = baseline_host::bind_global_balance(&mut host, owner, id, state, &amount, n);
+        if !a || !b || !c || !ok {
+            return false;
+        }
+    } else if queues {
+        let items = if fields[16] == 76 {
+            1u64
+        } else if fields[16] >= 78 && fields[16] <= 80 {
+            0u64
+        } else {
+            2u64
+        };
+        let bytes = if fields[16] == 79 {
+            237u64
+        } else if fields[16] == 80 {
+            238u64
+        } else if fields[16] == 77 {
+            475u64
+        } else if fields[16] == 78 {
+            0u64
+        } else {
+            476u64
+        };
+        baseline_host::enable_registrations(&mut host, true);
+        baseline_host::set_output_limits(&mut host, items, bytes);
+    } else if scanning {
         let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
         let named = baseline_host::set_contract_address(&mut host, &address);
         let scope = iroha_hash::hash_bytes(&address);
@@ -96,7 +147,7 @@ fn check_machine(
         if !got || !named || !installed {
             return false;
         }
-    } else if fields[16] != 0 {
+    } else if fields[16] != 0 && !json {
         let mut address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
         // The certified Worker cases carry the actual deployed address and
         // either an absent (7) or present (8) predecessor value.
@@ -192,6 +243,30 @@ fn check_machine(
     }
     let mut output = [0u8; 1];
     let mut vm = baseline_run::start_with_memory(fields[3], &space);
+    if queues {
+        let mut disabled = baseline_host::start(256);
+        let denied = contract_run::run(
+            &image,
+            fields[0] as usize,
+            &manifest,
+            fields[1] as usize,
+            &key,
+            &signature,
+            &hash,
+            &name,
+            fields[2] as usize,
+            &mut vm,
+            &mut space,
+            &mut memory,
+            &mut disabled,
+            &mut output,
+        );
+        if denied.stage != Stage::RequiresHost
+            || baseline_host::instruction_count(&disabled) != 0
+            || vm.gas != fields[3] {
+            return false;
+        }
+    }
     let invocation = contract_run::run(
         &image,
         fields[0] as usize,
@@ -233,17 +308,20 @@ fn check_machine(
         11
     } else if invocation.stage == Stage::Execution
         && invocation.stop == Stop::HostFault
-        && host.fault == Failure::QuoteExceeded
-        && host.actual == 32 {
-        12 + host.quoted
-    } else if invocation.stage == Stage::Execution
-        && invocation.stop == Stop::HostFault
         && host.fault == Failure::DecodeError {
         10
     } else if invocation.stage == Stage::Execution
         && invocation.stop == Stop::HostFault
         && host.fault == Failure::PermissionDenied {
         13
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::HostOutputItemsExceeded {
+        25
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::HostOutputBytesExceeded {
+        26
     } else if invocation.stage == Stage::InvalidResult {
         10
     } else if invocation.binding == Binding::BadSignature {
@@ -261,6 +339,36 @@ fn check_machine(
     } else {
         255
     };
+    if queues {
+        let count = number();
+        let bytes = number();
+        if count != baseline_host::retained_output_items(&host)
+            || bytes != baseline_host::retained_output_bytes(&host)
+            || count != baseline_host::instruction_count(&host) as u64 {
+            print_uint(96);
+            println();
+            print_uint(bytes);
+            println();
+            print_uint(baseline_host::retained_output_bytes(&host));
+            println();
+            return false;
+        }
+        let mut i = 0usize;
+        while i < count as usize
+            decreases count as usize - i
+        {
+            let n = number() as usize;
+            let mut expected = [0u8; 256];
+            let mut actual = [0u8; 256];
+            let got = fill(&mut expected, n);
+            let size = baseline_host::write_instruction(&host, i, &mut actual);
+            if !got || size != Some(n) || actual != expected {
+                return false;
+            }
+            i += 1;
+        }
+    }
+
     if typed || (fields[16] >= 4 && fields[16] <= 10) {
         let touched = number();
         let n = number();
@@ -284,7 +392,12 @@ fn check_machine(
     if (fields[16] == 7 || fields[16] == 8) {
         // The Worker receipt supplies charged gas and the fault PC. The
         // standalone WsvHost cases below additionally compare all registers.
-        if status == 1 || status == 13 {
+        let items = baseline_host::retained_output_items(&host);
+        let bytes = baseline_host::retained_output_bytes(&host);
+        if items != fields[9] || bytes != fields[10] {
+            return false;
+        }
+        if status == 1 || status == 13 || status == 25 || status == 26 {
             // The ledger's Execute fault offset starts after CNTR and LTLB.
             // A raw VM PC includes both. Derive the origin from the signed image.
             let mut selected = Selected { after_interface: 0, cycles: 0 };
@@ -328,7 +441,7 @@ fn check_machine(
         }
         return true;
     }
-    if typed || scanning || fields[16] == 9 || fields[16] == 10 {
+    if json || typed || scanning || fields[16] == 9 || fields[16] == 10 {
         let mut r = 0usize;
         while r < 256
             decreases 256 - r
@@ -381,7 +494,7 @@ fn check_machine(
 fn main() -> u8
     uses io
 {
-    run_cases(&mut scratch_bytes(73728))
+    run_cases(&mut scratch_bytes(532480))
 }
 
 fn run_cases(image: &mut [u8]) -> u8
@@ -414,7 +527,7 @@ fn run_cases(image: &mut [u8]) -> u8
         let mut key = [0u8; 32];
         let mut sig = [0u8; 64];
         let mut hash = [0u8; 32];
-        let mut ram = [0u8; 2064];
+        let mut ram = [0u8; 32864];
         let a = fill(&mut image, length as usize);
         let b = fill(&mut frame, fields[1] as usize);
         let c = fill(&mut name, fields[2] as usize);
@@ -431,10 +544,12 @@ fn run_cases(image: &mut [u8]) -> u8
             return 3;
         }
         if fields[16] != 7 && fields[16] != 8 {
-            let mut expected = [0u8; 2064];
+            let mut expected = [0u8; 32864];
             let got = fill(
                 &mut expected,
-                if (fields[16] >= 50 && fields[16] <= 53)
+                if fields[16] == 74 {
+                    32864usize
+                } else if (fields[16] >= 50 && fields[16] <= 53)
                     || (fields[16] >= 60 && fields[16] <= 73) {
                     2064usize
                 } else {

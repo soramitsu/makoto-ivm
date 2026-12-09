@@ -1,0 +1,259 @@
+use payload::Layout;
+use pointer_transport::copy_literal;
+use decimal_frame::Decimal;
+use numeric_frame::NumericKind;
+use numeric_frame::IntValue;
+use numeric_frame::IntBody;
+pub fn handles(number: u32) -> bool {
+    number == ENCODE || number == TEXT
+}
+pub fn pointer(tag: u8) -> Option<Kind> {
+    match tag {
+        0 => Some(Kind::Int),
+        1 => Some(Kind::Decimal),
+        2 => Some(Kind::Quantity),
+        4 => Some(Kind::Blob),
+        6 => Some(Kind::Name),
+        _ => None,
+    }
+}
+fn schema_id() -> [u8; 16] {
+    let label = b"iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1";
+    sha256::schema_hash(&label)
+}
+pub fn framed(data: &[u8], used: usize) -> bool {
+    let id = schema_id();
+    frame::open_frame(&data, used, &id, 8) != None
+}
+pub fn leaf(schema: &[u8; 59]) -> Option<u8> {
+    let tag = schema[55];
+    if tag > 13 {
+        return None;
+    }
+    let mut expected = [0u8; 59];
+    expected[40] = 18;
+    expected[41] = 1;
+    expected[49] = 9;
+    expected[50] = 5;
+    expected[54] = 4;
+    expected[55] = tag;
+    let id = schema_id();
+    let framed = frame::seal_frame(&mut expected, &id, Layout::Compact, 8, 59);
+    if framed != Some(59) {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < 59
+        decreases 59 - i
+    {
+        if expected[i] != schema[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(tag)
+}
+fn number(tag: u8, data: &[u8], size: usize) -> Option<Decimal> {
+    let kind = if tag == 0 {
+        NumericKind::Integer
+    } else if tag == 1 {
+        NumericKind::Decimal
+    } else {
+        NumericKind::Quantity
+    };
+    if !numeric_frame::valid(kind, &data, 0, size) {
+        return None;
+    }
+    if tag == 0 {
+        let mut signed_value: Option<IntValue> = None;
+        let checked = numeric_frame::int_body(&data, size, &mut signed_value);
+        if checked != IntBody::Valid {
+            return None;
+        }
+        return match signed_value {
+            Some(v) => Some(Decimal { value: v, scale: 0 }),
+            None => None,
+        };
+    }
+    let mut scaled: Option<Decimal> = None;
+    let checked = decimal_frame::body(&data, size, &mut scaled);
+    if checked != IntBody::Valid {
+        return None;
+    }
+    scaled
+}
+fn decimal_text(value: Decimal, out: &mut [u8]) -> Option<usize> {
+    let mut magnitude = numeric_frame::magnitude(&value.value);
+    let zero = [0u8; 64];
+    let mut digits = [0u8; 155];
+    let scale = value.scale as usize;
+    let mut n = 0usize;
+    while n < 155 && (n <= scale || magnitude != zero)
+        decreases 155 - n
+    {
+        let rem = biguint::div_rem_small(&mut magnitude, 10);
+        let digit = match rem {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        digits[n] = 48 + digit;
+        n += 1;
+    }
+    let mut at = 0usize;
+    if numeric_frame::is_negative(&value.value) {
+        out[0] = 45;
+        at = 1;
+    }
+    while n > 0
+        decreases n
+    {
+        if n == scale {
+            out[at] = 46;
+            at += 1;
+        }
+        n -= 1;
+        out[at] = digits[n];
+        at += 1;
+    }
+    Some(at)
+}
+pub fn scalar(tag: u8, word: u64, data: &[u8], size: usize, out: &mut [u8]) -> Option<usize> {
+    if size > data.len()
+        || size > 32768
+        || out.len() < 32768
+        || (tag != 3 && pointer(tag) == None) {
+        return None;
+    }
+    if tag == 3 {
+        if word == 0 {
+            let value = b"false";
+            copy_literal(&mut out, &value, 0, 0, 5);
+            return Some(5);
+        }
+        if word != 1 {
+            return None;
+        }
+        let value = b"true";
+        copy_literal(&mut out, &value, 0, 0, 4);
+        return Some(4);
+    }
+    if tag == 4 {
+        if !simdutf8::valid_utf8(&data, 0, size) {
+            return None;
+        }
+        copy_literal(&mut out, &data, 0, 0, size);
+        return Some(size);
+    }
+    if tag == 6 {
+        let name = match state_path::open_name(&data, size) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        copy_literal(&mut out, &data, name.start, 0, name.end - name.start);
+        return Some(name.end - name.start);
+    }
+    let value = match number(tag, &data, size) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let n = decimal_text(value, &mut out);
+    n
+}
+fn prefix(out: &mut [u8], at: usize, size: usize) -> usize {
+    let written = payload::write_length(&mut out, at, Layout::Compact, size as u64);
+    match written {
+        Some(n) => n,
+        None => 0,
+    }
+}
+fn record(
+    schema: &[u8; 59],
+    tag: u8,
+    word: u64,
+    data: &[u8],
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let domain = b"KOTODAMA_ENTRYPOINT_RETURN_SCHEMA_V1";
+    let mut material = [0u8; 96];
+    copy_literal(&mut material, &domain, 0, 0, domain.len());
+    copy_literal(&mut material, &schema, 0, domain.len() + 1, 59);
+    let hash = match iroha_hash::hash_range(&material, 0, domain.len() + 1 + 59) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    // One compact Vec element. Enum tag and collection count have fixed widths.
+    let atom_body = if tag == 3 { 1usize } else { 8 + 39 + size };
+    let atom = 4 + payload::length_size(Layout::Compact, atom_body as u64) + atom_body;
+    let list = 8 + payload::length_size(Layout::Compact, atom as u64) + atom;
+    let mut i = 40usize;
+    while i < 112
+        decreases 112 - i
+    {
+        out[i] = 0;
+        i += 1;
+    }
+    out[40] = 32;
+    copy_literal(&mut out, &hash, 0, 41, 32);
+    let count = prefix(&mut out, 73, list);
+    out[count] = 1;
+    let variant = prefix(&mut out, count + 8, atom);
+    out[variant] = if tag == 3 { 1u8 } else { 2u8 };
+    let body = prefix(&mut out, variant + 4, atom_body);
+    if tag == 3 {
+        out[body] = word as u8;
+    } else {
+        let kind = match pointer(tag) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let mut len = size + 39;
+        i = 0;
+        while i < 8
+            decreases 8 - i
+        {
+            out[body + i] = (len % 256) as u8;
+            len /= 256;
+            i += 1;
+        }
+        let first = body + 8;
+        copy_literal(&mut out, &data, 0, first + 7, size);
+        let wrapped = value_syscall::finish_envelope(kind, &mut out, first, size);
+        if !wrapped {
+            return None;
+        }
+    }
+    let label = b"iroha_data_model::smart_contract::entrypoint::EntrypointReturnRecordV1";
+    let id = sha256::schema_hash(&label);
+    let end = frame::seal_frame(&mut out, &id, Layout::Compact, 8, body + atom_body);
+    end
+}
+pub fn render(
+    text: bool,
+    schema: &[u8; 59],
+    tag: u8,
+    word: u64,
+    data: &[u8],
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if size > data.len() || size > 32768 || out.len() < 33024 {
+        return None;
+    }
+    let valid = scalar(tag, word, &data, size, &mut out);
+    if valid == None || text {
+        return valid;
+    }
+    let written = record(&schema, tag, word, &data, size, &mut out);
+    written
+}

@@ -1,0 +1,133 @@
+use bech32_checksum::Variant;
+pub fn empty() -> Address {
+    Address { bytes: [0u8; 156], size: 0, status: AddressStatus::Deferred }
+}
+fn prefix(network: u16, out: &mut [u8]) -> usize {
+    if network == 753 {
+        let s = b"sora";
+        pointer_transport::copy_literal(&mut out, &s, 0, 0, 4);
+        return 4;
+    }
+    if network == 369 {
+        let s = b"test";
+        pointer_transport::copy_literal(&mut out, &s, 0, 0, 4);
+        return 4;
+    }
+    if network == 0 {
+        let s = b"dev";
+        pointer_transport::copy_literal(&mut out, &s, 0, 0, 3);
+        return 3;
+    }
+    out[0] = 110;
+    let mut value = network;
+    let mut n = 1usize;
+    while value != 0
+        decreases value
+    {
+        out[n] = 48 + (value % 10) as u8;
+        n += 1;
+        value /= 10;
+    }
+    let mut i = 1usize;
+    while i < n - i
+        decreases n - i
+    {
+        let b = out[i];
+        out[i] = out[n - i];
+        out[n - i] = b;
+        i += 1;
+    }
+    n
+}
+// I105 digits 0..57 use the Bitcoin alphabet. Each remaining digit
+// occupies exactly three UTF-8 bytes. Keep the decoder in the model.
+fn append(out: &mut Address, digit: u8) {
+    let latin = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let kana = b"\xef\xbd\xb2\xef\xbe\x9b\xef\xbe\x8a\xef\xbe\x86\xef\xbe\x8e\xef\xbe\x8d\xef\xbe\x84\xef\xbe\x81\xef\xbe\x98\xef\xbe\x87\xef\xbe\x99\xef\xbd\xa6\xef\xbe\x9c\xef\xbd\xb6\xef\xbe\x96\xef\xbe\x80\xef\xbe\x9a\xef\xbd\xbf\xef\xbe\x82\xef\xbe\x88\xef\xbe\x85\xef\xbe\x97\xef\xbe\x91\xef\xbd\xb3\xe3\x83\xb0\xef\xbe\x89\xef\xbd\xb5\xef\xbd\xb8\xef\xbe\x94\xef\xbe\x8f\xef\xbd\xb9\xef\xbe\x8c\xef\xbd\xba\xef\xbd\xb4\xef\xbe\x83\xef\xbd\xb1\xef\xbd\xbb\xef\xbd\xb7\xef\xbe\x95\xef\xbe\x92\xef\xbe\x90\xef\xbd\xbc\xe3\x83\xb1\xef\xbe\x8b\xef\xbe\x93\xef\xbd\xbe\xef\xbd\xbd";
+    if digit < 58 {
+        out.bytes[out.size] = latin[digit as usize];
+        out.size += 1;
+    } else {
+        let at = out.size;
+        pointer_transport::copy_literal(&mut out.bytes, &kana, (digit as usize - 58) * 3, at, 3);
+        out.size += 3;
+    }
+}
+pub fn display(network: u16, key: [u8; 32]) -> Address {
+    let mut out = empty();
+    let mut current = [0u8; 36];
+    current[0] = 2;
+    current[2] = 1;
+    current[3] = 32;
+    pointer_transport::copy_literal(&mut current, &key, 0, 4, 32);
+    let hrp = b"snx";
+    let checksum = match bech32_checksum::digits(Variant::Bech32m, &hrp, 3, &current, 36) {
+        Some(v) => v,
+        None => {
+            return out;
+        }
+    };
+    let zero = [0u8; 36];
+    let mut reversed = [0u8; 44];
+    let mut count = 0usize;
+    while current != zero && count < 44
+        decreases 44 - count
+    {
+        let mut carry = 0u16;
+        let mut i = 0usize;
+        while i < 36
+            decreases 36 - i
+        {
+            let value = carry * 256 + current[i] as u16;
+            current[i] = (value / 105) as u8;
+            carry = value % 105;
+            i += 1;
+        }
+        reversed[count] = carry as u8;
+        count += 1;
+    }
+    let start = prefix(network, &mut out.bytes);
+    out.size = start;
+    while count > 0
+        decreases count
+    {
+        count -= 1;
+        append(&mut out, reversed[count]);
+    }
+    let mut i = 0usize;
+    while i < 6
+        decreases 6 - i
+    {
+        append(&mut out, checksum[i]);
+        i += 1;
+    }
+    out.status = AddressStatus::Ready;
+    out
+}
+pub fn frame_id(network: u16, text: &mut [u8], used: usize) -> AddressStatus {
+    let mut sentinel = [0u8; 6];
+    let n = prefix(network, &mut sentinel);
+    if used <= n + 6 || used > text.len() {
+        return AddressStatus::Invalid;
+    }
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        if text[i] != sentinel[i] {
+            return AddressStatus::Invalid;
+        }
+        i += 1;
+    }
+    let key = match i105_account::ed25519_key(&text, 0, used, network) {
+        Some(v) => v,
+        None => {
+            return AddressStatus::Deferred;
+        }
+    };
+    if !edwards::is_prime_order_key(&key) {
+        return AddressStatus::Deferred;
+    }
+    let wrote = authority_account::encode(key, &mut text);
+    if wrote == Some(119) { AddressStatus::Ready } else { AddressStatus::Deferred }
+}

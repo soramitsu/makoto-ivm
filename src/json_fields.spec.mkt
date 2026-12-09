@@ -1,0 +1,48 @@
+use pointer_abi::Kind;
+use account_text::Address;
+use payload::Span;
+pub const GET_JSON: u32 = 0x79;
+pub const GET_INT: u32 = 0x10160;
+pub const GET_DECIMAL: u32 = 0x10161;
+pub const GET_QUANTITY: u32 = 0x10162;
+pub const GET_NAME: u32 = 0x7a;
+pub const GET_ACCOUNT: u32 = 0x7b;
+pub const SET_ACCOUNT: u32 = 0x83;
+pub const GET_NFT: u32 = 0x7c;
+pub const GET_ASSET: u32 = 0x80;
+pub const GET_HEX: u32 = 0x7d;
+pub const SET_I64: u32 = 0x82;
+pub const GET_STRING: u32 = 0x10166;
+pub const GET_BOOL: u32 = 0x10167;
+pub fn handles(n: u32) -> bool;
+pub enum Form {
+    Invalid,
+    Deferred,
+    Corrupt,
+    Missing,
+    Word,
+    Pointer,
+    Subtree,
+}
+#[derive(Copy)]
+pub struct Field {
+    pub form: Form,
+    pub kind: Kind,
+    pub word: u64,
+    pub size: usize,
+}
+/// Both input envelopes have passed ownership and digest checks. Reopen
+/// the complete canonical object, compare decoded UTF-8 keys, and convert
+/// only the selected value. A missing getter key returns the inactive sum.
+pub fn select(
+    n: u32,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    key: &[u8],
+    name: Span,
+    word: u64,
+    network: u16,
+    address: &Address,
+    out: &mut [u8],
+) -> Field;

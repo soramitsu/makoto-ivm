@@ -1,0 +1,111 @@
+use payload::Layout;
+
+fn separator(data: &[u8], at: usize, end: usize, byte: u8) -> usize {
+    let mut i = at;
+    while i < end
+        decreases end - i
+    {
+        if data[i] == byte {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+fn ascii_label(data: &[u8], at: usize, end: usize) -> bool {
+    if at >= end || end - at > 63 || data[at] == 45 || data[end - 1] == 45 {
+        return false;
+    }
+    let mut i = at;
+    while i < end
+        decreases end - i
+    {
+        let c = data[i];
+        if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 && c != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+fn marked(data: &[u8], at: usize, end: usize) -> bool {
+    end - at >= 4 && data[at + 2] == 45 && data[at + 3] == 45
+}
+fn ace(data: &[u8], at: usize, end: usize) -> bool {
+    marked(&data, at, end) && data[at] == 120 && data[at + 1] == 110
+}
+fn name(out: &mut [u8], at: usize, data: &[u8], first: usize, end: usize) -> usize {
+    let size = end - first;
+    let body = payload::length_size(Layout::Compact, size as u64) + size;
+    let width = payload::write_length(&mut out, at, Layout::Compact, body as u64);
+    let inner = match width {
+        Some(i) => i,
+        None => {
+            return 0;
+        }
+    };
+    let width = payload::write_length(&mut out, inner, Layout::Compact, size as u64);
+    let text = match width {
+        Some(i) => i,
+        None => {
+            return 0;
+        }
+    };
+    pointer_transport::copy_literal(&mut out, &data, first, text, size);
+    text + size
+}
+pub fn encode(out: &mut [u8], used: usize) -> Result {
+    let invalid = Result { status: NftStatus::Invalid, size: 0 };
+    // 255 Name bytes, two 63-byte labels and two delimiters.
+    if used > 383 || out.len() < 432 {
+        return invalid;
+    }
+    let mut text = [0u8; 383];
+    pointer_transport::copy_literal(&mut text, &out, 0, 0, used);
+    let dollar = separator(&text, 0, used, 36);
+    if dollar >= used || dollar > 255 || !state_path::valid(&text, 0, dollar) {
+        return invalid;
+    }
+    let domain = dollar + 1;
+    let dot = separator(&text, domain, used, 46);
+    if dot >= used || !ascii_label(&text, domain, dot) || !ascii_label(&text, dot + 1, used) {
+        return invalid;
+    }
+    if ace(&text, domain, dot) || ace(&text, dot + 1, used) {
+        return Result { status: NftStatus::NeedsIdna, size: 0 };
+    }
+    if marked(&text, domain, dot) || marked(&text, dot + 1, used) {
+        return invalid;
+    }
+    // Domain contains two short, independently framed Name fields.
+    let size = (dot - domain) + (used - dot - 1) + 4;
+    let width = payload::write_length(&mut out, 40, Layout::Compact, size as u64);
+    let start = match width {
+        Some(i) => i,
+        None => {
+            return invalid;
+        }
+    };
+    let space = name(&mut out, start, &text, domain, dot);
+    let id = name(&mut out, space, &text, dot + 1, used);
+    let end = name(&mut out, id, &text, 0, dollar);
+    if space == 0 || id != start + size || end == 0 {
+        return invalid;
+    }
+    let schema_name = b"iroha_data_model::nft::model::NftId";
+    let schema = sha256::schema_hash(&schema_name);
+    let written = frame::seal_frame(&mut out, &schema, Layout::Compact, 8, end);
+    if written != Some(end) {
+        return invalid;
+    }
+    Result { status: NftStatus::Framed, size: end }
+}
+
+#[test]
+fn an_idna_label_needs_the_label_codec_before_deciding_the_guest_result() {
+    let text = b"fox$xn--bcher-kva.red";
+    let mut out = [0u8; 432];
+    pointer_transport::copy_literal(&mut out, &text, 0, 0, text.len());
+    let encoded = encode(&mut out, text.len());
+    assert encoded.status == NftStatus::NeedsIdna;
+}

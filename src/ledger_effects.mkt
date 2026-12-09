@@ -1,0 +1,69 @@
+use payload::Layout;
+pub fn start(enabled: bool) -> Queue {
+    Queue { enabled: enabled, used: 0, keys: [0u8; 1024] }
+}
+pub fn enabled(q: &Queue) -> bool {
+    q.enabled
+}
+pub fn count(q: &Queue) -> usize {
+    q.used
+}
+pub fn target(q: &Queue, index: usize) -> Option<[u8; 32]> {
+    if index >= q.used {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    pointer_transport::copy_literal(&mut key, &q.keys, index * 32, 0, 32);
+    Some(key)
+}
+pub fn push(q: &mut Queue, key: [u8; 32]) -> bool {
+    if !q.enabled || q.used == 32 {
+        return false;
+    }
+    let at = q.used * 32;
+    pointer_transport::copy_literal(&mut q.keys, &key, 0, at, 32);
+    q.used += 1;
+    true
+}
+pub fn instruction(q: &Queue, index: usize, out: &mut [u8]) -> Option<usize> {
+    let key = match target(&q, index) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if out.len() < INSTRUCTION_BYTES as usize {
+        return None;
+    }
+    let mut account = [0u8; 119];
+    let wrote = authority_account::encode(key, &mut account);
+    if wrote != Some(119) {
+        return None;
+    }
+    // Compact RegisterBox variant 2. The sole Register field contains the
+    // account id, empty metadata, absent label/UAID and an empty opaque map.
+    let mut inner = [0u8; 148];
+    inner[40] = 2;
+    inner[44] = 103;
+    inner[45] = 102;
+    inner[46] = 79;
+    pointer_transport::copy_literal(&mut inner, &account, 40, 47, 79);
+    inner[126] = 8;
+    inner[135] = 1;
+    inner[137] = 1;
+    inner[139] = 8;
+    let name = b"iroha_data_model::isi::register::RegisterBox";
+    let schema = sha256::schema_hash(&name);
+    let framed = frame::seal_frame(&mut inner, &schema, Layout::Compact, 8, 148);
+    if framed != Some(148) {
+        return None;
+    }
+    let header = b"\x0f\x0eiroha.register\x9c\x01\x94\x00\x00\x00\x00\x00\x00\x00";
+    pointer_transport::copy_literal(&mut out, &header, 0, 0, 26);
+    pointer_transport::copy_literal(&mut out, &inner, 0, 26, 148);
+    Some(174)
+}
+
+pub fn seal(q: &mut Queue) {
+    q.enabled = false;
+}

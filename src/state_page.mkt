@@ -347,3 +347,34 @@ pub fn count(map: &Map, path: &[u8], first: usize, end: usize) -> Option<state_c
     let total = if position == Position::Live { 1u64 } else { 0u64 };
     Some(state_candidates::Count { work: work, total: total })
 }
+
+pub fn encode_path(
+    map: &Map,
+    name: &[u8],
+    first: usize,
+    end: usize,
+    record: &[u8; 88],
+    out: &mut [u8],
+) -> Option<usize> {
+    if first >= end
+        || end > name.len()
+        || end - first != map.size
+        || state_bool::decode(&record, 0, 88) == None {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < map.size
+        decreases map.size - i
+    {
+        if name[first + i] != map.name[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let mut text = [0u8; 432];
+    copy_literal(&mut text, &map.name, 0, 0, map.size);
+    text[map.size] = 47;
+    hex(&mut text, map.size + 1, &record);
+    let used = state_path::encode(&text, 0, map.size + 177, &mut out);
+    used
+}

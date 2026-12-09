@@ -445,29 +445,28 @@ fn execute(
                 }
                 return Stop::UnknownSyscall;
             }
+            if number == balance_read::GET_ACCOUNT_BALANCE
+                && (!deployed_entry || !baseline_host::balance_bound(&host)) {
+                return Stop::ExternalInstruction;
+            }
+            if number == ledger_effects::REGISTER_ACCOUNT
+                && (!deployed_entry || !baseline_host::registrations_enabled(&host)) {
+                return Stop::ExternalInstruction;
+            }
             if !host_enabled
-                || (number != signature_syscall::NUMBER
-                    && !deployed_identity
-                    && !state_query
-                    && number != baseline_host::STATE_PATH_FROM_NAME
-                    && number != baseline_host::SYSVAR_CHAIN_ID
-                    && !decimal_math::handles(number)
-                    && !baseline_host::int_constructor(number)
-                    && !baseline_host::int_read_call(number)
-                    && !baseline_host::int_arithmetic(number)
-                    && !baseline_host::handles_sm4_aead(number)
-                    && !value_syscall::handles(number)
-                    && !baseline_host::handles_authority(
-                        number,
-                        baseline_host::has_authority(&host),
-                    )
-                    && !baseline_host::handles(number)
-                    && !digest_syscall::handles(number)) {
+                || !has_handler(
+                    number,
+                    deployed_identity,
+                    state_query,
+                    true,
+                    baseline_host::has_authority(&host),
+                ) {
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
+            let mut decoded_words = 0u64;
             let mut page = [0u64; 3];
-            let change = if decimal_math::handles(number) {
+            let change = if scaled_call::handles(number) {
                 let args = [
                     argument,
                     reg(&machine, 11),
@@ -565,9 +564,89 @@ fn execute(
                     &code,
                     &view,
                 )
+            } else if number == argument_record::DECODE {
+                baseline_host::decode_arguments(
+                    argument,
+                    reg(&machine, 11),
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                    &mut decoded_words,
+                )
+            } else if number == balance_read::GET_ACCOUNT_BALANCE {
+                baseline_host::read_balance(
+                    argument,
+                    reg(&machine, 11),
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
+            } else if number == ledger_effects::REGISTER_ACCOUNT {
+                baseline_host::register_account(
+                    argument,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                )
+            } else if number == baseline_host::BUILD_PATH_KEY_NORITO {
+                baseline_host::map_path(
+                    argument,
+                    reg(&machine, 11),
+                    deployed_entry,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
             } else if number == baseline_host::STATE_PATH_FROM_NAME {
                 baseline_host::path_from_name(
                     argument,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
+            } else if number == json_build::BUILD {
+                let args = [argument, reg(&machine, 11), reg(&machine, 12)];
+                baseline_host::build_json(
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
+            } else if entry_value::handles(number) {
+                let args = [argument, reg(&machine, 11), reg(&machine, 12)];
+                baseline_host::render_entry(
+                    number,
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                )
+            } else if json_fields::handles(number) {
+                let args = [argument, reg(&machine, 11), reg(&machine, 12)];
+                baseline_host::json_field(
+                    number,
+                    args,
                     machine.gas - price,
                     &mut host,
                     &space,
@@ -645,6 +724,9 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
+                if number == argument_record::DECODE {
+                    store(&mut machine, 11, decoded_words);
+                }
                 if scan {
                     store(&mut machine, 11, page[0]);
                     store(&mut machine, 12, page[1]);
@@ -657,7 +739,7 @@ fn execute(
                         if baseline_host::scalar_present(&host) { 1u64 } else { 0u64 },
                     );
                 }
-                if (decimal_math::handles(number) && !decimal_math::comparison(number))
+                if (scaled_call::handles(number) && !scaled_call::comparison(number))
                     || baseline_host::int_constructor(number)
                     || baseline_host::int_narrowing(number)
                     || baseline_host::int_arithmetic(number) {
@@ -1110,4 +1192,33 @@ fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
         && stopped == Stop::GenericSyscallNotAllowed
         && machine.gas == 200
         && machine.pc == 0;
+}
+
+pub fn has_handler(number: u32, identity: bool, state: bool, chain: bool, authority: bool) -> bool {
+    number == signature_syscall::NUMBER
+        || (identity && baseline_host::identity_sysvar(number))
+        || (state
+            && (baseline_host::scalar_query(number)
+                || number == baseline_host::STATE_SCAN
+                || number == baseline_host::STATE_GET
+                || number == baseline_host::STATE_SET
+                || number == baseline_host::STATE_DEL))
+        || number == balance_read::GET_ACCOUNT_BALANCE
+        || number == ledger_effects::REGISTER_ACCOUNT
+        || number == baseline_host::BUILD_PATH_KEY_NORITO
+        || number == baseline_host::STATE_PATH_FROM_NAME
+        || (chain && number == baseline_host::SYSVAR_CHAIN_ID)
+        || scaled_call::handles(number)
+        || baseline_host::int_constructor(number)
+        || baseline_host::int_read_call(number)
+        || baseline_host::int_arithmetic(number)
+        || baseline_host::handles_sm4_aead(number)
+        || number == argument_record::DECODE
+        || number == json_build::BUILD
+        || entry_value::handles(number)
+        || json_fields::handles(number)
+        || value_syscall::handles(number)
+        || digest_syscall::handles(number)
+        || baseline_host::handles_authority(number, authority)
+        || baseline_host::handles(number)
 }

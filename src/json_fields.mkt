@@ -1,0 +1,362 @@
+use json_nft::NftStatus;
+use account_text::AddressStatus;
+use payload::Layout;
+
+use pointer_transport::copy_literal;
+
+fn plain(form: Form, word: u64) -> Field {
+    Field { form: form, kind: Kind::Blob, word: word, size: 0 }
+}
+fn pointer(kind: Kind, size: usize) -> Field {
+    Field { form: Form::Pointer, kind: kind, word: 0, size: size }
+}
+pub fn handles(n: u32) -> bool {
+    n == GET_JSON
+        || (n >= GET_INT && n <= GET_QUANTITY)
+        || n == GET_ACCOUNT
+        || n == SET_ACCOUNT
+        || n == GET_NFT
+        || n == GET_ASSET
+        || n == GET_NAME
+        || n == GET_HEX
+        || n == SET_I64
+        || n == GET_STRING
+        || n == GET_BOOL
+}
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    255
+}
+fn decode_hex(out: &mut [u8], size: usize) -> Field {
+    if size < 2 || size % 2 != 0 || out[0] != 48 || out[1] != 120 {
+        return plain(Form::Invalid, 0);
+    }
+    let mut i = 2usize;
+    while i < size
+        decreases size - i
+    {
+        let a = hex(out[i]);
+        let b = hex(out[i + 1]);
+        if a > 15 || b > 15 {
+            return plain(Form::Invalid, 0);
+        }
+        out[(i - 2) / 2] = 16 * a + b;
+        i += 2;
+    }
+    pointer(Kind::Blob, (size - 2) / 2)
+}
+fn name_frame(out: &mut [u8], size: usize) -> Field {
+    if size > 255 || !state_path::valid(&out, 0, size) {
+        return plain(Form::Invalid, 0);
+    }
+    let schema = [183u8, 58, 107, 244, 210, 158, 91, 103, 188, 115, 96, 215, 220, 94, 165, 185];
+    let start = 40 + payload::length_size(Layout::Compact, size as u64);
+    pointer_transport::relocate(&mut out, 0, start, size);
+    let header = payload::write_length(&mut out, 40, Layout::Compact, size as u64);
+    let used = frame::seal_frame(&mut out, &schema, Layout::Compact, 8, start + size);
+    if header != Some(start) || used != Some(start + size) {
+        return plain(Form::Invalid, 0);
+    }
+    pointer(Kind::Name, start + size)
+}
+fn signed(word: u64, out: &mut [u8], at: usize) -> usize {
+    let negative = word >> 63 != 0;
+    let mut magnitude = if negative { 0u64 -% word } else { word };
+    let mut digits = [0u8; 20];
+    let mut n = 1usize;
+    digits[0] = 48 + (magnitude % 10) as u8;
+    magnitude /= 10;
+    while magnitude != 0
+        decreases magnitude
+    {
+        digits[n] = 48 + (magnitude % 10) as u8;
+        n += 1;
+        magnitude /= 10;
+    }
+    let mut pos = at;
+    if negative {
+        out[pos] = 45;
+        pos += 1;
+    }
+    while n > 0
+        decreases n
+    {
+        n -= 1;
+        out[pos] = digits[n];
+        pos += 1;
+    }
+    pos
+}
+fn set_member(
+    data: &[u8],
+    text: Span,
+    m: json_value::Member,
+    key: &[u8],
+    name: Span,
+    word: u64,
+    account: bool,
+    address: &Address,
+    out: &mut [u8],
+) -> Field {
+    // Leave room for the Norito header and both compact lengths. Name
+    // excludes controls, so only double quotes and backslashes need escaping.
+    let prefix = m.start - text.start;
+    copy_literal(&mut out, &data, text.start, 46, prefix);
+    let mut pos = 46 + prefix;
+    if m.start == m.end {
+        if m.start == text.end - 1 && prefix > 1 {
+            out[pos] = 44;
+            pos += 1;
+        }
+        out[pos] = 34;
+        pos += 1;
+        let mut i = name.start;
+        while i < name.end
+            decreases name.end - i
+        {
+            let b = key[i];
+            if b == 34 || b == 92 {
+                out[pos] = 92;
+                pos += 1;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        out[pos] = 34;
+        out[pos + 1] = 58;
+        pos += 2;
+    }
+    if account {
+        out[pos] = 34;
+        copy_literal(&mut out, &address.bytes, 0, pos + 1, address.size);
+        pos += 1 + address.size;
+        out[pos] = 34;
+        pos += 1;
+    } else {
+        pos = signed(word, &mut out, pos);
+    }
+    if m.start == m.end && m.start < text.end - 1 {
+        out[pos] = 44;
+        pos += 1;
+    }
+    copy_literal(&mut out, &data, m.end, pos, text.end - m.end);
+    let size = pos + text.end - m.end - 46;
+    let head = json_value::header_size(size);
+    pointer_transport::relocate(&mut out, 46, head, size);
+    let valid = json_value::seal(&mut out, 0, size);
+    if !valid {
+        return plain(Form::Invalid, 0);
+    }
+    pointer(Kind::Json, head + size)
+}
+pub fn select(
+    n: u32,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    key: &[u8],
+    name: Span,
+    word: u64,
+    network: u16,
+    address: &Address,
+    out: &mut [u8],
+) -> Field {
+    if !handles(n)
+        || first > end
+        || end - first > if n == GET_JSON { 1048537usize } else { 32768usize }
+        || name.start >= name.end
+        || name.end > key.len()
+        || name.end - name.start > 255
+        || out.len() < 33792
+        || !state_path::valid(&key, name.start, name.end) {
+        return plain(Form::Invalid, 0);
+    }
+    let text = match json_document::open(&data, first, end) {
+        Some(v) => v,
+        None => {
+            return plain(Form::Invalid, 0);
+        }
+    };
+    let m = match json_value::member(&data, text, &key, name.start, name.end) {
+        Some(v) => v,
+        None => {
+            return plain(Form::Invalid, 0);
+        }
+    };
+    if n == SET_ACCOUNT {
+        match address.status {
+            AddressStatus::Ready => {},
+            AddressStatus::Deferred => {
+                return plain(Form::Deferred, 0);
+            },
+            AddressStatus::Corrupt => {
+                return plain(Form::Corrupt, 0);
+            },
+            AddressStatus::Invalid => {
+                return plain(Form::Invalid, 0);
+            },
+        }
+    }
+    if n == SET_I64 || n == SET_ACCOUNT {
+        let value = set_member(
+            &data,
+            text,
+            m,
+            &key,
+            name,
+            word,
+            n == SET_ACCOUNT,
+            &address,
+            &mut out,
+        );
+        return value;
+    }
+    if m.start == m.end {
+        return plain(Form::Missing, 0);
+    }
+    if n == GET_JSON {
+        return Field {
+            form: Form::Subtree,
+            kind: Kind::Json,
+            word: m.start as u64,
+            size: m.end - m.start,
+        };
+    }
+    if n == GET_BOOL {
+        if data[m.start] == 116 {
+            return plain(Form::Word, 1);
+        }
+        if data[m.start] == 102 {
+            return plain(Form::Word, 0);
+        }
+        return plain(Form::Invalid, 0);
+    }
+    let decoded = json_value::unquote(&data, m.start, m.end, &mut out);
+    let size = match decoded {
+        Some(v) => v,
+        None => {
+            return plain(Form::Invalid, 0);
+        }
+    };
+    if n >= GET_INT && n <= GET_QUANTITY {
+        let v = number(n, &mut out, size);
+        return v;
+    }
+    if n == GET_HEX {
+        let v = decode_hex(&mut out, size);
+        return v;
+    }
+    if n == GET_ACCOUNT {
+        let status = account_text::frame_id(network, &mut out, size);
+        return match status {
+            AddressStatus::Ready => pointer(Kind::AccountId, 119),
+            AddressStatus::Deferred => plain(Form::Deferred, 0),
+            _ => plain(Form::Invalid, 0),
+        };
+    }
+    if n == GET_NFT {
+        let value = json_nft::encode(&mut out, size);
+        return match value.status {
+            NftStatus::Framed => pointer(Kind::NftId, value.size),
+            NftStatus::Invalid => plain(Form::Invalid, 0),
+            NftStatus::NeedsIdna => plain(Form::Deferred, 0),
+        };
+    }
+    if n == GET_ASSET {
+        let id = match asset_literal::definition(&out, Span { start: 0, end: size }) {
+            Some(v) => v,
+            None => {
+                return plain(Form::Invalid, 0);
+            }
+        };
+        let written = asset_frame::encode(id, &mut out);
+        return match written {
+            Some(v) => pointer(Kind::AssetDefinitionId, v),
+            None => plain(Form::Invalid, 0),
+        };
+    }
+    if n == GET_NAME {
+        let v = name_frame(&mut out, size);
+        return v;
+    }
+    pointer(Kind::Blob, size)
+}
+
+// Numeric getters require a canonical decimal string. Parse into a signed
+// 512-bit mantissa once, then use the native nominal frame writer.
+fn number(n: u32, out: &mut [u8], size: usize) -> Field {
+    let invalid = plain(Form::Invalid, 0);
+    if size == 0 || size > 157 {
+        return invalid;
+    }
+    let negative = out[0] == 45;
+    let first = if negative { 1usize } else { 0usize };
+    if first >= size
+        || out[first] < 48
+        || out[first] > 57
+        || (out[first] == 48 && first + 1 < size && out[first + 1] != 46) {
+        return invalid;
+    }
+    let mut magnitude = [0u8; 64];
+    let mut i = first;
+    let mut point = false;
+    let mut scale = 0u8;
+    while i < size
+        decreases size - i
+    {
+        let b = out[i];
+        if b == 46 && !point && n != GET_INT {
+            point = true;
+        } else {
+            if b < 48 || b > 57 {
+                return invalid;
+            }
+            let ok = biguint::checked_mul_add_small(&mut magnitude, 10, b - 48);
+            if !ok {
+                return invalid;
+            }
+            if point {
+                scale += 1;
+            }
+        }
+        i += 1;
+    }
+    if point && (scale == 0 || scale > 28 || out[size - 1] == 48) {
+        return invalid;
+    }
+    let value = match numeric_frame::from_magnitude(&magnitude, negative) {
+        Some(v) => v,
+        None => {
+            return invalid;
+        }
+    };
+    if negative && numeric_frame::is_zero_int(&value) {
+        return invalid;
+    }
+    if n == GET_INT {
+        let written = numeric_frame::write_int(&value, &mut out);
+        return match written {
+            Some(v) => pointer(Kind::Int, v),
+            None => invalid,
+        };
+    }
+    let scaled = decimal_frame::Decimal { value: value, scale: scale };
+    if n == GET_DECIMAL {
+        let written = decimal_frame::write(&scaled, &mut out);
+        return match written {
+            Some(v) => pointer(Kind::Decimal, v),
+            None => invalid,
+        };
+    }
+    let written = decimal_frame::write_quantity(&scaled, &mut out);
+    match written {
+        Some(v) => pointer(Kind::Quantity, v),
+        None => invalid,
+    }
+}

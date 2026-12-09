@@ -1,0 +1,18 @@
+/// JSON_GET_NFT_ID accepts the exact display spelling name$domain.dataspace.
+/// The Name is canonical UTF-8. The two labels must already be lowercase
+/// ASCII DNS labels, with underscore permitted. An xn-- label needs a
+/// full IDNA round trip and defers execution. It must never be classified
+/// as a guest decoding fault on the basis of the local subset.
+pub enum NftStatus {
+    Invalid,
+    NeedsIdna,
+    Framed,
+}
+#[derive(Copy)]
+pub struct Result {
+    pub status: NftStatus,
+    pub size: usize,
+}
+/// Replace the decoded string by the canonical compact NftId frame.
+/// The caller provides the JSON field workspace (at least 432 bytes).
+pub fn encode(out: &mut [u8], used: usize) -> Result;

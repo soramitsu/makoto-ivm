@@ -1,0 +1,23 @@
+-- @goal host_output::publish#s3.postcondition.1 sha256:e40783010a8cda55b562859848a3d50b39266e0aacad8beb4eb366a123b8d05a
+intros
+simp_all <;> omega
+
+-- @goal host_output::publish#s3.postcondition.2 sha256:7b800f7c06843d5a1bf9357ce43e85e1a274f4729e33fab29df4c5d415bd3216
+intros
+simp_all <;> omega
+
+-- @goal host_output::publish#s3.postcondition.3 sha256:094a62d421ab1f34cb3540c4f67b2e75f9656ac8f032323c1b64c20619e73d19
+intros
+simp_all <;> omega
+
+-- @goal host_output::publish#s7.postcondition.1 sha256:fd560f3aeaabe66a6139a280761b4c590ea865f8f2a2de7942e3c90b3aabd1a1
+intros
+simp_all <;> omega
+
+-- @goal host_output::publish#s7.postcondition.2 sha256:0813e0723b9033f31cce49423f8092aa9e7f28a7b3f0ccc8422cd845628e87d9
+intros
+simp_all <;> omega
+
+-- @goal host_output::publish#s7.postcondition.3 sha256:33bf0ed931ee0efe733a939cc335a23d9af907b9bde63dbf64564a1847bce2e5
+intros
+simp_all <;> omega

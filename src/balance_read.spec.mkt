@@ -1,0 +1,28 @@
+/// One authenticated singular FindAssetById opening. The ledger owner checks
+/// query permission for the invocation authority and supplies the projected
+/// current holding, including any ledger-time adjustments. Absent requires
+/// an existing account, an existing globally scoped definition and authenticated
+/// nonmembership of the holding. Denied is an actual policy decision. Any
+/// other input pair needs another authenticated opening and defers execution.
+pub const GET_ACCOUNT_BALANCE: u32 = 0xf9;
+pub enum Status {
+    Unbound,
+    Present,
+    Absent,
+    Denied,
+}
+#[derive(Copy)]
+pub struct Opening {
+    pub account: [u8; 119],
+    pub definition: [u8; 72],
+    pub status: Status,
+    pub quantity: [u8; 109],
+    pub size: usize,
+}
+pub fn empty() -> Opening;
+pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usize) -> Opening;
+/// Count the bare singular output, framed QueryResponse and emitted Quantity.
+/// Rust records the synthetic missing holding as one processed item. The
+/// normal singular result contributes bytes and zero processed items. Both
+/// paths preflight capacity for one item before policy evaluation.
+pub fn gas(opening: &Opening) -> u64;

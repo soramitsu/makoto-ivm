@@ -121,6 +121,39 @@ pub fn cases(
     base.extend(&original[meta.code_offset..]);
     let packed = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
     let path = |name: &str| norito::encode_canonical(&name.parse::<StatePath>().unwrap()).unwrap();
+    let name = |s: &str| {
+        let value = s.parse::<iroha_model_base::name::Name>().unwrap();
+        encode_tlv(
+            PointerType::Name,
+            &norito::encode_canonical(&value).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut invalid = super::bool_record(false);
+    invalid[31] ^= 1;
+    for (base_name, record) in [
+        (name("balance"), packed(&super::bool_record(false))),
+        (name("balance"), packed(&super::bool_record(true))),
+        (name("other"), packed(&super::bool_record(false))),
+        (name("balance"), packed(&invalid)),
+        (name("balance"), name("other")),
+        (packed(&[]), packed(&invalid)),
+        (name("balance"), packed(&[])),
+        (name("balance"), packed(&[0; 4096])),
+        (name("balance"), packed(&[0; 4097])),
+    ] {
+        let n = (base_name.len() - 39) as u64;
+        let m = (record.len() - 39) as u64;
+        let mut words = vec![
+            0x20060c00, 0x340a0000, 0x340b0001, 0x62000056, 0x20050a00, 0x200c0600,
+        ];
+        words.extend_from_slice(end);
+        let image = super::literal_workload(&base, &words, &[base_name, record]);
+        let quote = 16 + n + m + 311 + 2 * m;
+        for gas in [0, quote + 16, quote + 17, quote + 18, 100000] {
+            run(&image, gas, 50)?;
+        }
+    }
     let map = packed(&path("balance"));
     let wrong = encode_tlv(PointerType::Blob, &path("balance")).unwrap();
     for query in [
@@ -160,11 +193,13 @@ pub fn cases(
         (map.clone(), Some(packed(&cursor(false, true, false))), 1, 0),
         (map.clone(), Some(packed(&cursor(false, false, true))), 1, 0),
         (map.clone(), Some(packed(&[])), 1, 0),
+        (map.clone(), Some(packed(&vec![0; 65536])), 1, 0),
         (map.clone(), Some(packed(&vec![0; 65537])), 1, 0),
         (map.clone(), Some(wrong.clone()), 1, 0),
         (wrong, None, 1, 0),
         (packed(&path("other")), None, 1, 0),
         (packed(&[1, 2, 3]), None, 1, 0),
+        (packed(&vec![0; 16439]), None, 1, 0),
         (packed(&vec![0; 16440]), None, 1, 0),
         (map.clone(), None, 0, 0),
         (map.clone(), None, 65, 0),

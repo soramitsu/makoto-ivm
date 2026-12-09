@@ -1,0 +1,41 @@
+pub fn handles(n: u32) -> bool {
+    decimal_math::handles(n) || (n >= 0x10140 && n <= 0x10150)
+}
+pub fn comparison(n: u32) -> bool {
+    decimal_math::comparison(n) || (n >= 0x1014a && n <= 0x1014f)
+}
+pub fn conversion(n: u32) -> bool {
+    n >= 0x10140 && n <= 0x10142
+}
+pub fn arithmetic(n: u32) -> u32 {
+    if n >= 0x10143 && n <= 0x10147 {
+        return n - 0x21;
+    }
+    if n >= 0x10148 && n <= 0x1014f {
+        return n - 0x23;
+    }
+    if n == 0x10150 { 0x10130 } else { n }
+}
+pub fn left(n: u32) -> Kind {
+    if n == 0x10140 || n == 0x10120 {
+        return Kind::Int;
+    }
+    if n >= 0x10142 && n <= 0x10150 { Kind::Quantity } else { Kind::Decimal }
+}
+pub fn right(n: u32) -> Kind {
+    if n == 0x10143 || n == 0x10144 || (n >= 0x10148 && n <= 0x1014f) {
+        Kind::Quantity
+    } else {
+        Kind::Decimal
+    }
+}
+pub fn result_kind(n: u32) -> Kind {
+    if n >= 0x1012d && n <= 0x1012f {
+        return Kind::Int;
+    }
+    if n == 0x10140 || n == 0x10141 || (n >= 0x10143 && n <= 0x10147) || n == 0x10150 {
+        Kind::Quantity
+    } else {
+        Kind::Decimal
+    }
+}

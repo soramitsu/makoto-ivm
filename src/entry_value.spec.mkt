@@ -1,0 +1,28 @@
+use pointer_abi::Kind;
+/// The scalar return utilities consume a canonical EntrypointValueTypeV1
+/// and one aligned, owned public HEAP word. The admitted text domain is
+/// Bool, Int, Decimal, Quantity, String and Name. The same domain supports
+/// exact single-leaf return records. Aggregate and other nominal records
+/// require a schema walker and defer to the owner.
+pub const ENCODE: u32 = 0x10050;
+pub const TEXT: u32 = 0x10053;
+pub fn handles(number: u32) -> bool;
+/// Check the schema frame before deferring a shape that needs a recursive decoder.
+pub fn framed(data: &[u8], used: usize) -> bool;
+pub fn leaf(schema: &[u8; 59]) -> Option<u8>;
+pub fn pointer(tag: u8) -> Option<Kind>;
+/// Reopen the nominal value after funding its complete envelope. For text,
+/// write the public UTF-8 spelling. For a record, preserve the authenticated
+/// pointer envelope byte-for-byte and hash the full canonical schema frame.
+pub fn render(
+    text: bool,
+    schema: &[u8; 59],
+    tag: u8,
+    word: u64,
+    data: &[u8],
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Render a single public leaf into 32 KiB of scratch text.
+pub fn scalar(tag: u8, word: u64, data: &[u8], size: usize, out: &mut [u8]) -> Option<usize>;

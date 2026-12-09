@@ -26,6 +26,13 @@ fn original(number: u32, literal: &[u8]) -> Vec<u8> {
     }
     image
 }
+fn json(number: u32) -> bool {
+    matches!(
+        number,
+        0x57 | 0x58 | 0x81 | 0x82 | 0x79 | 0x7a | 0x7b | 0x83 | 0x7c | 0x7d | 0x80 | 0x10160
+            ..=0x10162 | 0x10166 | 0x10167 | 0x10050 | 0x10053 | 0x10026 | 0x1004e
+    )
+}
 fn run(
     core: bool,
     number: u32,
@@ -109,13 +116,15 @@ fn run(
     let input_end = vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START;
     let heap_end = vm.alloc_heap(0).unwrap() - heap;
     output.extend([input_end, heap_end]);
-    let codec = (0x5c..=0x5e).contains(&number);
+    let codec = json(number) || (0x5c..=0x5e).contains(&number);
     if ((0x10104..=0x10109).contains(&number)
         || (0x10110..=0x1011a).contains(&number)
         || (0x10120..=0x10126).contains(&number)
-        || (0x1012d..=0x10130).contains(&number))
+        || (0x1012d..=0x10130).contains(&number)
+        || (0x10140..=0x10149).contains(&number)
+        || number == 0x10150)
         && output[6] == 1
-        || (codec && vm.register(10) != registers[0] && vm.register(10) != 0)
+        || (codec && !json(number) && vm.register(10) != registers[0] && vm.register(10) != 0)
     {
         let ptr = vm.register(10);
         let mut header = [0; 7];
@@ -124,8 +133,12 @@ fn run(
         assert!(length <= 600);
         let mut encoded = vec![0; 39 + length];
         vm.load_bytes(ptr, &mut encoded).unwrap();
-        if (0x10120..=0x10126).contains(&number) || number == 0x10130 {
+        if (0x10120..=0x10126).contains(&number)
+            || matches!(number, 0x10130 | 0x10142 | 0x10148 | 0x10149)
+        {
             ivm::numeric_tlv::decode_decimal_bytes(&encoded).unwrap();
+        } else if (0x10140..=0x10150).contains(&number) {
+            ivm::numeric_tlv::decode_quantity_bytes(&encoded).unwrap();
         } else if !codec {
             ivm::numeric_tlv::decode_int_bytes(&encoded).unwrap();
         }
@@ -133,7 +146,7 @@ fn run(
     }
     // Report every nonzero byte in the two mapped regions. All omitted
     // positions are zero. Original aliases and allocation padding are included.
-    if (0x10120..=0x10130).contains(&number) {
+    if json(number) || matches!(number,0x10120..=0x10130 | 0x10140..=0x10150) {
         for (address, length) in [(Memory::INPUT_START, input_end.min(704)), (heap, heap_end)] {
             let mut region = vec![0; length as usize];
             vm.load_bytes(address, &mut region).unwrap();
@@ -166,7 +179,7 @@ fn main() {
         let mut bytes = vec![0; word(&mut input) as usize];
         let reserve = word(&mut input) as usize;
         let heap_limit = word(&mut input);
-        if (0x10120..=0x10130).contains(&number) {
+        if matches!(number,0x10120..=0x10130 | 0x10140..=0x10150) {
             registers[5] = word(&mut input);
         }
         input.read_exact(&mut bytes).unwrap();
@@ -176,7 +189,7 @@ fn main() {
             true, number, gas, registers, &bytes, &image, reserve, heap_limit,
         );
         // NAME_DECODE belongs to CoreHost. The generic DefaultHost implements the transport pair.
-        if number != 0x5c {
+        if number != 0x5c && !json(number) {
             assert_eq!(
                 reference,
                 run(

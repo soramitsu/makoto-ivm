@@ -37,8 +37,9 @@ pub struct Outcome {
 /// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
 /// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
 /// A typed durable scalar becomes eligible for caller publication only after a
-/// protected return. The caller enforces the transaction output budget and
-/// publishes the slot together with all other effects, or discards them all.
+/// protected return. The caller installs the effective output limits before entry. The host
+/// reserves retained output before staging each mutation. On failure the caller
+/// can inspect the fault, executing PC and remaining gas after rollback.
 pub fn run(
     image: &[u8],
     used: usize,

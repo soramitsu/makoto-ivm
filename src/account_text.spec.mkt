@@ -1,0 +1,20 @@
+/// I105 uses the process chain discriminator in Rust, independently of the
+/// VM's binary chain identifier. The owner must bind that same u16 before
+/// account JSON conversions. Only Single Ed25519 is currently materialized.
+/// An unclassified address in the right namespace requires the complete
+/// controller decoder. A foreign sentinel cannot be canonical.
+pub enum AddressStatus {
+    Ready,
+    Invalid,
+    Deferred,
+    Corrupt,
+}
+#[derive(Copy)]
+pub struct Address {
+    pub bytes: [u8; 156],
+    pub size: usize,
+    pub status: AddressStatus,
+}
+pub fn empty() -> Address;
+pub fn display(network: u16, key: [u8; 32]) -> Address;
+pub fn frame_id(network: u16, text: &mut [u8], used: usize) -> AddressStatus;

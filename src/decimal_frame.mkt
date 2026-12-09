@@ -19,7 +19,29 @@ const SCHEMA: [u8; 16] = [
     0x24,
 ];
 
+const QUANTITY: [u8; 16] = [
+    0xe4u8,
+    0x76,
+    0x99,
+    0x84,
+    0xc8,
+    0x1c,
+    0xe0,
+    0xe8,
+    0xb6,
+    0x78,
+    0xf2,
+    0xeb,
+    0x06,
+    0x27,
+    0x4e,
+    0xe3,
+];
 pub fn structure(bytes: &[u8], used: usize) -> IntStructure {
+    check_schema(&bytes, used, false)
+}
+pub fn check_schema(bytes: &[u8], used: usize, quantity: bool) -> IntStructure {
+    let schema = if quantity { QUANTITY } else { SCHEMA };
     if used < 40
         || used > bytes.len()
         || bytes[0] != 78
@@ -34,12 +56,11 @@ pub fn structure(bytes: &[u8], used: usize) -> IntStructure {
     while i < 16
         decreases 16 - i
     {
-        if bytes[6 + i] != SCHEMA[i] {
+        if bytes[6 + i] != schema[i] {
             return IntStructure::SchemaMismatch;
         }
         i += 1;
     }
-    let schema = SCHEMA;
     match frame::open_frame(&bytes, used, &schema, 1) {
         Some(v) => if v.layout == Layout::Fixed && v.start == 40 {
             IntStructure::Valid
@@ -89,6 +110,19 @@ pub fn canonical(value: &Decimal) -> bool {
 }
 
 pub fn write(value: &Decimal, out: &mut [u8]) -> Option<usize> {
+    let schema = SCHEMA;
+    let size = scaled(&value, &schema, &mut out);
+    size
+}
+pub fn write_quantity(value: &Decimal, out: &mut [u8]) -> Option<usize> {
+    if numeric_frame::is_negative(&value.value) {
+        return None;
+    }
+    let schema = QUANTITY;
+    let size = scaled(&value, &schema, &mut out);
+    size
+}
+fn scaled(value: &Decimal, schema: &[u8], out: &mut [u8]) -> Option<usize> {
     let n = numeric_frame::int_size(&value.value);
     if n >= out.len() || !canonical(&value) {
         return None;
@@ -98,6 +132,5 @@ pub fn write(value: &Decimal, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     out[n] = value.scale;
-    let schema = SCHEMA;
     frame::seal_frame(&mut out, &schema, Layout::Fixed, 1, n + 1)
 }

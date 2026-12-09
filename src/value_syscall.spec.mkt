@@ -1,3 +1,10 @@
+/// Reserve 16 + the quoted input + 65,536 output bytes. On success
+/// charge only 16 + the input and actual output. Encoding and decoding
+/// authenticate canonical framed Json and change the nominal pointer tag.
+/// Only decoding admits a null input. Construction returns the empty object.
+pub const JSON_ENCODE: u32 = 0x57;
+pub const JSON_DECODE: u32 = 0x58;
+pub const JSON_OBJECT: u32 = 0x81;
 use pointer_abi::Kind;
 use byteorder::Endian;
 

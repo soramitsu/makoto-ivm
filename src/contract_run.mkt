@@ -18,6 +18,8 @@ fn body(
     length_bound: bool,
     prefix_bound: bool,
     map_bound: bool,
+    registrations: bool,
+    balances: bool,
     record: BoolAccess,
 ) -> Stage {
     let mut prefix = true;
@@ -64,28 +66,25 @@ fn body(
             if !baseline_surface::allows(n, true) || n == 0xfe {
                 return Stage::Bytecode;
             }
-            if n != signature_syscall::NUMBER
-                && !(map_bound
-                    && (n == baseline_host::STATE_SCAN || n == baseline_host::STATE_COUNT))
-                && !(scalar_bound
+            let state = (map_bound
+                && (n == baseline_host::STATE_SCAN || n == baseline_host::STATE_COUNT))
+                || (scalar_bound
                     && (n == baseline_host::STATE_HAS
                         || (n == baseline_host::STATE_LEN && length_bound)
                         || (n == baseline_host::STATE_COUNT && prefix_bound)))
-                && !(record != BoolAccess::Unavailable && n == baseline_host::STATE_GET)
-                && !(record == BoolAccess::Write
-                    && (n == baseline_host::STATE_SET || n == baseline_host::STATE_DEL))
-                && n != baseline_host::STATE_PATH_FROM_NAME
-                && !(deployed && baseline_host::identity_sysvar(n))
-                && !(n == baseline_host::SYSVAR_CHAIN_ID && chain_bound)
-                && !decimal_math::handles(n)
-                && !baseline_host::int_constructor(n)
-                && !baseline_host::int_read_call(n)
-                && !baseline_host::int_arithmetic(n)
-                && !baseline_host::handles_sm4_aead(n)
-                && !value_syscall::handles(n)
-                && !digest_syscall::handles(n)
-                && !baseline_host::handles_authority(n, authority)
-                && !baseline_host::handles(n) {
+                || (record != BoolAccess::Unavailable && n == baseline_host::STATE_GET)
+                || (record == BoolAccess::Write
+                    && (n == baseline_host::STATE_SET || n == baseline_host::STATE_DEL));
+            if n == balance_read::GET_ACCOUNT_BALANCE && !balances {
+                return Stage::RequiresHost;
+            }
+            if n == ledger_effects::REGISTER_ACCOUNT && !registrations {
+                return Stage::RequiresHost;
+            }
+            if n == baseline_host::BUILD_PATH_KEY_NORITO && !map_bound {
+                return Stage::RequiresHost;
+            }
+            if !baseline_run::has_handler(n, deployed, state, chain_bound, authority) {
                 return Stage::RequiresHost;
             }
         } else if (op >= 1 && op <= 42)
@@ -116,6 +115,8 @@ fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
         image.len(),
         region,
         0,
+        false,
+        false,
         false,
         false,
         false,
@@ -274,6 +275,9 @@ fn execute(
         baseline_host::has_scalar_length(&host),
         baseline_host::has_scalar_prefix(&host),
         map_bound,
+        baseline_host::registrations_enabled(&host),
+        baseline_host::balance_bound(&host)
+            && contract_binding::ledger_read(&image, selected.after_interface),
         access,
     );
     if admitted != Stage::Execution {
@@ -553,6 +557,8 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         false,
+        false,
+        false,
         BoolAccess::Unavailable,
     );
     let b = body(
@@ -560,6 +566,8 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         beyond.len(),
         region,
         2,
+        false,
+        false,
         false,
         false,
         false,
@@ -581,6 +589,8 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         false,
+        false,
+        false,
         BoolAccess::Unavailable,
     );
     let d = body(
@@ -588,6 +598,8 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         late.len(),
         region,
         2,
+        false,
+        false,
         false,
         false,
         false,
@@ -619,6 +631,8 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         false,
         false,
         false,
+        false,
+        false,
         BoolAccess::Unavailable,
     );
     let supplied = body(
@@ -628,6 +642,8 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         0,
         false,
         true,
+        false,
+        false,
         false,
         false,
         false,
@@ -654,6 +670,8 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         false,
         false,
+        false,
+        false,
         BoolAccess::Unavailable,
     );
     let deployed = body(
@@ -664,6 +682,8 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         false,
         true,
+        false,
+        false,
         false,
         false,
         false,

@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--iroha", type=Path, required=True)
     parser.add_argument("--ivm-rlib", type=Path, required=True)
     parser.add_argument("--kamotsu", type=Path, required=True)
+    parser.add_argument("--core-rlib", type=Path, help="same stock build as --ivm-rlib, required for registrations and balances")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--compiler-deps", type=Path, help="also run the reference interpreter from these compiler rlibs")
     parser.add_argument("--compiler-rustc", default="rustc")
@@ -51,8 +52,13 @@ def main():
     selected.add_argument("--state-count", action="store_true", help="compare funded prefix traversal, tombstones and rollback")
     selected.add_argument("--state-writes", action="store_true", help="compare protected scalar mutation, reads and rollback")
     selected.add_argument("--state-reads", action="store_true", help="compare protected scalar state presence and length")
+    selected.add_argument("--entry-values", action="store_true", help="compare signed typed return utilities")
+    selected.add_argument("--json-values", action="store_true", help="compare signed JSON constructors, transport and typed getters")
     selected.add_argument("--pointer-codecs", action="store_true", help="compare signed pointer transport and Name decoding")
     selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
+    selected.add_argument("--balances",action="store_true",help="compare singular balance queries with the stock ledger")
+    selected.add_argument("--registrations", action="store_true", help="compare queued account registration with the ledger CoreHost")
+    selected.add_argument("--quantity-family", action="store_true", help="compare every Quantity call on signed registered entries")
     selected.add_argument("--decimal-family", action="store_true", help="compare every Decimal call on signed registered entries")
     selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
@@ -87,6 +93,12 @@ def main():
         cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
         for name, path in dependency_graph(ivm).items():
             cmd += ["--extern", f"{name}={path}"]
+        if args.registrations or args.balances:
+            if not args.core_rlib:
+                parser.error("registration and balance comparisons require --core-rlib")
+            (build / "balances.rs").write_bytes((HERE / "balances.rs").read_bytes())
+            (build / "registrations.rs").write_bytes((HERE / "registrations.rs").read_bytes())
+            cmd += ["--cfg", "ledger_core", "--extern", f"iroha_core={args.core_rlib.resolve()}"]
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
@@ -100,10 +112,20 @@ def main():
             selection = ["--state-writes"]
         if args.state_reads:
             selection = ["--state-reads"]
+        if args.entry_values:
+            selection = ["--entry-values"]
+        if args.json_values:
+            selection = ["--json-values"]
         if args.pointer_codecs:
             selection = ["--pointer-codecs"]
         if args.state_path:
             selection = ["--state-path"]
+        if args.balances:
+            selection=["--balances"]
+        if args.registrations:
+            selection = ["--registrations"]
+        if args.quantity_family:
+            selection = ["--quantity-family"]
         if args.decimal_family:
             selection = ["--decimal-family"]
         if args.int_family:

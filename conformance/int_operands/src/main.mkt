@@ -45,11 +45,18 @@ fn one() -> bool
         i += 1;
     }
     let number = input[0] as u32;
-    let codec = number >= 0x5c && number <= 0x5e;
+    let json = number == json_build::BUILD
+        || number == argument_record::DECODE
+        || entry_value::handles(number)
+        || number == 0x57
+        || number == 0x58
+        || number == 0x81
+        || json_fields::handles(number);
+    let codec = json || (number >= 0x5c && number <= 0x5e);
     let size = input[7] as usize;
     let reserve = input[8] as usize;
     let heap_limit = input[9] as usize;
-    let decimal = decimal_math::handles(number);
+    let decimal = scaled_call::handles(number);
     let last = if decimal {
         let word = read_word();
         match word {
@@ -124,6 +131,7 @@ fn one() -> bool
         return false;
     }
     let mut host = baseline_host::start(heap_limit);
+    baseline_host::set_account_network(&mut host, 753);
     let mut empty = [0u8; 0];
     let allocated = baseline_host::invoke(
         0xf0,
@@ -244,9 +252,8 @@ fn one() -> bool
     field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
     field(baseline_host::heap_used(&host) as u64);
     if (completion == 1
-        && (baseline_host::int_arithmetic(number)
-            || (decimal && !decimal_math::comparison(number))))
-        || (codec && vm.registers[10] != input[2] && vm.registers[10] != 0) {
+        && (baseline_host::int_arithmetic(number) || (decimal && !scaled_call::comparison(number))))
+        || (codec && !json && vm.registers[10] != input[2] && vm.registers[10] != 0) {
         let first = match baseline_memory::offset(&layout, vm.registers[10], 7) {
             Some(value) => value,
             None => {
@@ -268,10 +275,10 @@ fn one() -> bool
             field(bytes[first + i] as u64);
             i += 1;
         }
-    } else if bytes != before {
+    } else if !json && bytes != before {
         return false;
     }
-    if decimal {
+    if decimal || json {
         i = 0;
         while i < bytes.len()
             decreases bytes.len() - i

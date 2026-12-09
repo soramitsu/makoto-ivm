@@ -1,3 +1,21 @@
+const SCHEMA_ID: [u8; 16] = [
+    0xc8,
+    0x79,
+    0x66,
+    0xa4,
+    0x10,
+    0x3a,
+    0xd5,
+    0xd1,
+    0xce,
+    0x81,
+    0xea,
+    0xd2,
+    0xde,
+    0x65,
+    0xb1,
+    0xed,
+];
 pub fn charge(args: &Arguments, record_size: usize) -> Option<u64> {
     // Rust first enforces MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES on the original input.
     if args.words < 1
@@ -93,24 +111,7 @@ pub fn decode(
     if at != used {
         return false;
     }
-    let schema_id = [
-        0xc8u8,
-        0x79,
-        0x66,
-        0xa4,
-        0x10,
-        0x3a,
-        0xd5,
-        0xd1,
-        0xce,
-        0x81,
-        0xea,
-        0xd2,
-        0xde,
-        0x65,
-        0xb1,
-        0xed,
-    ];
+    let schema_id = SCHEMA_ID;
     let n = args.end - args.start;
     let mut schema = [0u8; 2088];
     i = 0;
@@ -163,4 +164,39 @@ fn preparation_charges_record_schema_and_one_table_allocation() {
     let bad = b"";
     let rejected = decode(&bad, &args, &bad, 0, &mut out);
     assert !rejected && out[0] == 9;
+}
+
+pub fn reserve(record: usize, schema: usize) -> Option<u64> {
+    if record > 1048576 || schema > 65536 {
+        return None;
+    }
+    let copies = record + 7 * (record / 39);
+    Some(32 + (record + schema + copies + 8192 * 8 + 1048576) as u64)
+}
+pub fn valid_frame(bytes: &[u8], used: usize) -> bool {
+    let id = SCHEMA_ID;
+    let body = match frame::open_frame(&bytes, used, &id, 8) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    body.layout == Layout::Compact
+}
+pub fn open_schema(bytes: &[u8], used: usize) -> Option<Arguments> {
+    let id = SCHEMA_ID;
+    let body = match frame::open_frame(&bytes, used, &id, 8) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if body.layout != Layout::Compact {
+        return None;
+    }
+    let count = contract_binding::boolean_count(&bytes, body.start, used);
+    match count {
+        Some(v) => Some(Arguments { start: body.start, end: used, words: v }),
+        None => None,
+    }
 }

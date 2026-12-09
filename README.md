@@ -232,6 +232,15 @@ publish the resulting row or deletion in the caller's transaction. Every failed
 execution discards its staged mutations. The caller owns World authentication,
 outer transaction rollback and publication.
 
+Install the authenticated per-invocation item and byte caps with
+`baseline_host::set_output_limits` before entering the signed guest. A rejected
+reservation leaves the executing PC and gas visible after rollback. Encode
+`HostOutputItemsExceeded` as fault kind 25 and `HostOutputBytesExceeded` as 26.
+The retained counters report committed effects only after a protected return.
+See `src/host_output.spec.mkt` for the reservation sizes and limits.
+`python3 conformance/prove_scalar_overlay.py --kamotsu PATH --host-output`
+checks refusal priority and the publication decision.
+
 Run `conformance/compare_contracts.py --state-writes` with the same Rust and
 Kamotsu paths. The native comparison checks the signed projection, machine and
 memory, and every closing record against the transactional Rust WsvHost. It
@@ -243,8 +252,11 @@ production journal's staging and rollback obligations in isolation.
 For a certified comparison, build the Rust `iroha_core` example
 `makoto_certified_world_execution` with features `dev-tools,iroha-core-tests`.
 Run it with `WRITE_DIR --contract-state-write`, `CLEAR_DIR --contract-state-clear`
-and `RESERVED_DIR --contract-state-reserved`. Then run
-`python3 conformance/compare_certified_scalar.py --kamotsu PATH WRITE_DIR CLEAR_DIR RESERVED_DIR`.
+and `RESERVED_DIR --contract-state-reserved`. Generate the exact and short
+ledger caps with `EXACT_DIR --contract-output-exact` and
+`SHORT_DIR --contract-output-short`. The first two fixtures also compare
+production and diagnostic host quotations and provisional writes. Then run
+`python3 conformance/compare_certified_scalar.py --kamotsu PATH WRITE_DIR CLEAR_DIR RESERVED_DIR EXACT_DIR SHORT_DIR`.
 The Rust Worker deploys at height two, executes two funded calls and checks the
 typed failure at the first underfunded SET after a provisional deletion. A
 separate deployment reads a native-owned underscore namespace, then receives
@@ -290,3 +302,106 @@ The comparisons check signed execution, faults, gas, registers, mapped memory
 and scalar closing originals. The isolated walk proofs cover merged-position
 accounting and the decision to skip, examine, emit or continue. The peer must
 supply its own authenticated range before these calls are eligible there.
+
+### Canonical JSON
+
+The standalone and signed dispatchers share JSON_ENCODE, JSON_DECODE,
+JSON_OBJECT, JSON_SET_I64 and the JSON_GET_JSON, GET_NAME, GET_BLOB_HEX,
+GET_NFT_ID, GET_ASSET_DEFINITION_ID, GET_STRING, GET_BOOL, GET_INT,
+GET_DECIMAL and GET_QUANTITY selectors. NFT identifiers require the
+canonical name$domain.dataspace spelling. The current handler defers
+punycode A-labels for a full IDNA round trip.
+Literal admission and runtime reopening use the same Norito frame and
+canonical JSON checks. Object keys are ordered by decoded UTF-8. A selected
+subtree retains its exact canonical bytes, including escaped controls,
+binary64 exponents and JSON null. Missing fields return the inactive option.
+A present field of the wrong type traps. Numeric getters parse canonical
+decimal strings and produce the requested nominal frame.
+
+Run `conformance/int_operands/json_values.py` with `--kamotsu` and
+`--ivm-rlib` for the program comparison and `compare_contracts.py --json-values`
+with the usual signed-entry arguments for the contract comparison.
+`conformance/compare_dispatch.py --kamotsu PATH` checks every inventory row
+against the executable dispatcher.
+
+### Quantity and queued registrations
+
+All 17 Quantity calls share the staged numeric meter. The input domain is
+nonnegative, ratios publish Decimal, and subtraction underflow has its own
+arithmetic status. Run `conformance/int_operands/quantities.py` with the
+Decimal comparison arguments and `compare_contracts.py --quantity-family`
+with the signed contract arguments. The `--state-scan` suite also checks
+BUILD_PATH_KEY_NORITO with a declared Boolean map and typed key originals.
+
+The ledger owner can opt in to REGISTER_ACCOUNT using
+`baseline_host::enable_registrations` before a protected invocation. The
+signed entry must declare the global write hint. A successful return exposes
+`instruction_count` compact InstructionBox payloads through
+`write_instruction`. Preserve order and duplicates when applying the queue
+under the authenticated effect authority. Roll back the entire transaction
+on any instruction refusal. The current owner accepts single Ed25519
+controllers and at most 32 queued instructions. A larger local workspace
+requirement defers execution. Each registration retains 238 bytes, including
+the 174-byte instruction. The ledger host checks its bounded serialization
+sink before the item counter. The signed comparison uses
+`compare_contracts.py --registrations --core-rlib PATH` with the matching
+Iroha core and IVM builds. It checks exact payload bytes, both resource faults,
+the disabled owner and rollback after a successful enqueue.
+
+### Asset identifiers and balances
+
+JSON_GET_ASSET_DEFINITION_ID validates the text identifier and publishes
+the compact UUIDv4 frame. GET_ACCOUNT_BALANCE takes an AccountId and that
+definition frame. Before each protected call the ledger owner must
+authenticate one global account and definition, the caller's query permission,
+and either the holding with its ledger-time projection or proof of absence.
+Pass this decision to `baseline_host::bind_global_balance`. A missing holding
+returns zero. A denied query faults. A different pair requires another
+opening. The signed entry needs a wildcard read or write hint. The binding
+expires on return or rollback. Run `compare_contracts.py --balances --core-rlib PATH`
+with matching Iroha core and IVM builds for the signed query comparison.
+
+### Typed utility calls
+
+VALUE_TO_STRING renders all six public scalar kinds from a single aligned
+word in owned HEAP. VALUE_ENCODE binds that same domain to the exact
+schema and retains the canonical atom in a return record. Both calls
+currently bound pointer payloads to 32 KiB. Input and output reservations
+use the same metering order as the Rust host. An underfunded 32-unit
+base traps before malformed operand headers are read. This rule also
+applies to BLOB_CONCAT and UTF8_VALIDATE.
+
+DECODE_ARGUMENT_RECORD verifies one to sixteen named Boolean fields,
+the schema hash and ordered atoms. It funds the full raw syscall quote
+before opening either payload. Successful materialization publishes
+one contiguous public table, returns its address and width, and refunds
+unused gas. Larger and composite schemas require the general decoder.
+A protected invocation uses a separate public allocation for the table.
+The original result word remains write-only until return.
+
+Run `conformance/int_operands/value_records.py` with `--kamotsu` and
+`--ivm-rlib` and `compare_contracts.py --entry-values` with the signed
+comparison arguments. The comparisons require the Rust base-gas fix.
+
+JSON_BUILD opens the compact construction tape before reading the public
+word table. Arrays and objects may contain the six scalar kinds above.
+It reads operands in schema order and sorts object keys only for output.
+The caller keeps the gas below the 16-unit minimum on reservation failure.
+Once funded, a guest trap consumes the reserved balance. Success refunds
+the excess over schema, source, word, edge and result charges. This path
+uses 32 KiB each for schema and leaf text. Larger originals and aggregate
+State value leaves defer. The framed decoder spends one nesting level on
+the Json wrapper. A leaf inside 31 arrays round-trips. A 32nd wrapper
+traps before publication. The depth comparison requires the corresponding
+Rust constructor correction. The entry comparisons above also exercise this
+constructor, including duplicate keys and reordered nested objects.
+
+JSON_GET_ACCOUNT_ID and JSON_SET_ACCOUNT_ID require the ledger owner to
+bind the I105 network discriminator using `baseline_host::set_account_network`.
+They support canonical Single Ed25519 accounts. Other controllers and
+ambiguous address errors defer. The JSON comparisons bind network 753.
+
+The ABI inventory counts callable numbers. Check each dispatch decision
+against that table with `conformance/compare_dispatch.py --kamotsu PATH`.
+The table records the narrower schemas and owner inputs needed for
+execution. Enrollment also requires complete host and execution profiles.

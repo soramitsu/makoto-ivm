@@ -141,8 +141,8 @@ def cases():
     return samples, controls
 
 
-def compare(oracle, native):
-    samples, controls = cases()
+def compare(oracle, native, family, corpus, required):
+    samples, controls = corpus()
     images = {row.number: subprocess.check_output([oracle, str(row.number)], input=integer(-1))
               for row in samples}
     def observe(rows):
@@ -174,13 +174,11 @@ def compare(oracle, native):
             statuses.add(int(rust.split()[0]))
             if start+i < 17:
                 assert rust.split()[0] == b"0" and rust.split()[6] == b"1"
-    required = {0, 1, 2, *range(10, 19), *range(101, 108), 110, 111, 112,
-                201, 204, 205, 206, 208, 209, 210, 211}
     assert required <= statuses, required - statuses
-    print(f"{len(rows)} Decimal programs across 17 calls matched Rust CoreHost and DefaultHost, including {len(cuts)} gas controls.")
+    print(f"{len(rows)} {family} programs across 17 calls matched Rust CoreHost and DefaultHost, including {len(cuts)} gas controls.")
 
 
-def main():
+def main(family, corpus, required):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", required=True, type=Path)
     parser.add_argument("--ivm-rlib", required=True, type=Path)
@@ -191,8 +189,9 @@ def main():
         subprocess.run(["rustc", "--edition=2024", "-L", f"dependency={lib.parent}",
                         "--extern", f"ivm={lib}", HERE/"reference.rs", "-o", oracle], check=True)
         subprocess.run([args.kamotsu, "--package", HERE, "build"], check=True)
-        compare(oracle, HERE/"target/debug/int_operand_cases")
+        compare(oracle, HERE/"target/debug/int_operand_cases", family, corpus, required)
 
 
 if __name__ == "__main__":
-    main()
+    main("Decimal", cases, {0, 1, 2, *range(10, 19), *range(101, 108), 110, 111, 112,
+                201, 204, 205, 206, 208, 209, 210, 211})

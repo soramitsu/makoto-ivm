@@ -1,0 +1,66 @@
+use numeric_frame::NumericKind;
+pub fn empty() -> Opening {
+    Opening {
+        account: [0u8; 119],
+        definition: [0u8; 72],
+        status: Status::Unbound,
+        quantity: [0u8; 109],
+        size: 0,
+    }
+}
+pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usize) -> Opening {
+    let mut o = empty();
+    if !edwards::is_prime_order_key(&key) {
+        return empty();
+    }
+    let a = authority_account::encode(key, &mut o.account);
+    let d = asset_frame::encode(id, &mut o.definition);
+    if a != Some(119) || d != Some(72) {
+        return empty();
+    }
+    o.status = status;
+    if status == Status::Present {
+        if used > 109
+            || used > value.len()
+            || !numeric_frame::valid(NumericKind::Quantity, &value, 0, used) {
+            return empty();
+        }
+        pointer_transport::copy_literal(&mut o.quantity, &value, 0, 0, used);
+        o.size = used;
+    } else if used != 0 {
+        return empty();
+    } else if status == Status::Absent {
+        let magnitude = [0u8; 64];
+        let zero = match numeric_frame::from_magnitude(&magnitude, false) {
+            Some(v) => v,
+            None => {
+                return empty();
+            }
+        };
+        let amount = decimal_frame::Decimal { value: zero, scale: 0 };
+        let n = decimal_frame::write_quantity(&amount, &mut o.quantity);
+        if n != Some(45) {
+            return empty();
+        }
+        o.size = 45;
+    }
+    o
+}
+pub fn gas(opening: &Opening) -> u64 {
+    if opening.size < 45 {
+        return 0;
+    }
+    let payload = opening.size as u64;
+    let mantissa = payload - 45;
+    // Global AssetId wraps a 79-byte controller, a 32-byte UUID and a
+    // four-byte scope, each with one compact length. The bare Quantity is
+    // a length-prefixed mantissa and scale. Both fit single-byte lengths.
+    let id = 1 + 79u64 + 1 + 32 + 1 + 4;
+    let amount = 10 + mantissa;
+    let asset = 1 + id + 1 + amount;
+    // Both enum variant bodies exceed 127 bytes and take two length bytes.
+    let singular = 4 + 2 + asset;
+    let response = 40 + 8 + 4 + 2 + singular;
+    let items = if opening.status == Status::Absent { 1u64 } else { 0u64 };
+    1000 + 250 * items + 2 * (singular + response + payload)
+}

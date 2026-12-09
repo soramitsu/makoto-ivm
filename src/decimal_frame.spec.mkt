@@ -10,9 +10,13 @@ pub struct Decimal {
     pub scale: u8,
 }
 
+pub fn check_schema(bytes: &[u8], used: usize, quantity: bool) -> IntStructure;
 pub fn structure(bytes: &[u8], used: usize) -> IntStructure;
 /// Decode the signed prefix and scale. The caller funds and checks divisibility
 /// before rejecting any trailing bytes. This ordering determines metered faults.
 pub fn body(bytes: &[u8], used: usize, out: &mut Option<Decimal>) -> IntBody;
 pub fn canonical(value: &Decimal) -> bool;
 pub fn write(value: &Decimal, out: &mut [u8]) -> Option<usize>;
+
+/// The non-negative Quantity domain uses the same scaled body with its own nominal schema.
+pub fn write_quantity(value: &Decimal, out: &mut [u8]) -> Option<usize>;

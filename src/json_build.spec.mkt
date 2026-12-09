@@ -1,0 +1,47 @@
+use payload::Layout;
+use payload::Span;
+use byteorder::Endian;
+pub const BUILD: u32 = 0x1004e;
+pub const OBJECT: u8 = 250;
+pub const ARRAY: u8 = 251;
+/// The node tape preserves preorder for source reads. Each container has
+/// a separate consecutive range of child edges. Sorting the object edges
+/// preserves the original word order and therefore the first fault.
+pub struct Plan {
+    pub count: usize,
+    pub words: usize,
+    pub kind: [u8; 256],
+    first: [usize; 256],
+    arity: [usize; 256],
+    child: [usize; 256],
+    key_start: [usize; 256],
+    key_end: [usize; 256],
+    pub start: [usize; 256],
+    pub end: [usize; 256],
+}
+pub enum BuildStatus {
+    Valid,
+    Invalid,
+    Deferred,
+}
+pub fn empty() -> Plan;
+/// Open the compact construction schema. Each of the 256 possible nodes
+/// is an object, an array or a KSV1 scalar. Wider typed State schemas
+/// require the general interpreter and defer the invocation.
+pub fn open(data: &[u8], used: usize, plan: &mut Plan) -> BuildStatus;
+/// Use the successful open plan and its original schema bytes. Fill only
+/// start and end for each rendered scalar. Empty arrays and objects have
+/// no word cost. The host reserves all gas after the 16-unit minimum and
+/// refunds on success down to 32 + framed schema bytes + source payload
+/// bytes + words + child edges + framed Json bytes.
+/// Emit a canonical framed Json using the sorted object edges. Leaves are
+/// original UTF-8 text, with Bool emitted as a primitive. The framed Json
+/// decoder admits at most 32 levels counting the JSON root. The caller
+/// supplies 32 KiB of output workspace plus header room.
+pub fn render(
+    plan: &Plan,
+    data: &[u8],
+    leaves: &[u8],
+    out: &mut [u8],
+    size: &mut usize,
+) -> BuildStatus;

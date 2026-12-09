@@ -1,3 +1,4 @@
+use balance_read::Status;
 use baseline_image::View;
 use value_syscall::Value;
 use baseline_memory::Layout;
@@ -16,6 +17,11 @@ pub struct State {
     contract_address: [u8; 60],
     address_bound: bool,
     state_name: [u8; 32],
+    physical_size: usize,
+    balance: balance_read::Opening,
+    registration_owner: bool,
+    queue: ledger_effects::Queue,
+    retained: host_output::Budget,
     state_present: bool,
     prefix: state_candidates::Prefix,
     map: state_page::Map,
@@ -36,6 +42,7 @@ pub struct State {
     subject_ready: bool,
     selector: [u8; 64],
     selector_len: usize,
+    account_network: u32,
     heap_ceiling: usize,
     heap_used: usize,
     input_used: usize,
@@ -46,9 +53,8 @@ pub struct State {
     pub codec_fault_tag: u8,
     /// Most recent completed staged numeric call (number zero before the first such invocation).
     pub staged: StagedGas,
-    /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
-    pub quoted: u64,
-    pub actual: u64,
+    /// Protected result word, or zero outside a prepared invocation.
+    result_word: u64,
 }
 
 pub enum Failure {
@@ -58,10 +64,11 @@ pub enum Failure {
     NoritoInvalid,
     DecodeError,
     PermissionDenied,
+    HostOutputItemsExceeded,
+    HostOutputBytesExceeded,
     AbiTypeNotAllowed,
     OutOfGas,
     Workspace,
-    QuoteExceeded,
     StagedOutOfGas,
     NumericFault,
     PointerAbiFault,
@@ -468,6 +475,120 @@ pub fn write_record(host: &State, out: &mut [u8]) -> Option<usize>;
 pub fn calculate_decimals(
     number: u32,
     args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Supply the effective on-chain limits before entering a fresh protected
+/// invocation. A zero cap permits calls retaining no output.
+pub fn set_output_limits(host: &mut State, max_items: u64, max_bytes: u64);
+pub fn retained_output_items(host: &State) -> u64;
+pub fn retained_output_bytes(host: &State) -> u64;
+
+/// Read a typed member into a compiler-owned Option handle or replace
+/// a member and return a fresh Json pointer. Type and extent checks
+/// precede reservation. Decode, allocation and output errors consume it.
+pub fn json_field(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+pub const BUILD_PATH_KEY_NORITO: u32 = 0x56;
+/// The quote binds both public extents, allowing 1 through 4,096 key bytes.
+/// A signed Boolean-key map authenticates its exact canonical key after
+/// funding. A generic program lacks the required declaration. Successful
+/// publication refunds unused framing and base-name space.
+pub fn map_path(
+    base: u64,
+    key: u64,
+    deployed: bool,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// The owner opts in only when it can apply and authorize returned effects.
+pub fn enable_registrations(host: &mut State, enabled: bool);
+pub fn registrations_enabled(host: &State) -> bool;
+pub fn instruction_count(host: &State) -> usize;
+pub fn write_instruction(host: &State, index: usize, out: &mut [u8]) -> Option<usize>;
+pub fn register_account(
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Install an authenticated balance lookup on the invocation's immutable
+/// read view. A failed installation invalidates the previous lookup.
+pub fn bind_global_balance(
+    host: &mut State,
+    key: [u8; 32],
+    id: [u8; 16],
+    status: balance_read::Status,
+    value: &[u8],
+    used: usize,
+) -> bool;
+pub fn balance_bound(host: &State) -> bool;
+pub fn read_balance(
+    account: u64,
+    definition: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+/// Quote the schema, owned table and active leaf before validating pointer
+/// contents. Failed traversal keeps only work visited up to the available
+/// budget. The final publication charge counts the rendered payload.
+pub fn render_entry(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+/// Materialize a validated Boolean argument table atomically into owned HEAP.
+pub fn decode_arguments(
+    record: u64,
+    schema: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    words: &mut u64,
+) -> Effect;
+
+/// Bind the ledger's I105 chain discriminator for account JSON fields.
+/// This process setting is independent of the binary chain identifier.
+pub fn set_account_network(host: &mut State, network: u16);
+
+/// Reserve available gas while walking the canonical schema, then refund unused units on publication.
+pub fn build_json(
+    args: [u64; 3],
     budget: u64,
     host: &mut State,
     space: &Layout,
