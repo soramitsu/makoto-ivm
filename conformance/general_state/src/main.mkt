@@ -1,0 +1,336 @@
+use baseline_run::Stop;
+use baseline_host::Failure;
+use contract_binding::Binding;
+use contract_run::Stage;
+
+fn number() -> u64
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return u64::MAX;
+            }
+        };
+        n |= (b as u64) << ((8 * i) as u32);
+        i += 1;
+    }
+    n
+}
+
+fn fill(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn digit(d: u8)
+    uses io
+{
+    if d < 10 {
+        print_uint(d as u64);
+    } else if d == 10 {
+        print_str("a");
+    } else if d == 11 {
+        print_str("b");
+    } else if d == 12 {
+        print_str("c");
+    } else if d == 13 {
+        print_str("d");
+    } else if d == 14 {
+        print_str("e");
+    } else {
+        print_str("f");
+    }
+}
+
+fn hex(data: &[u8], start: usize, end: usize)
+    uses io
+{
+    let mut i = start;
+    while i < end && i < data.len()
+        decreases end - i
+    {
+        digit(data[i] >> 4);
+        digit(data[i] & 15);
+        i += 1;
+    }
+}
+
+fn field(value: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(value);
+}
+
+fn status_of(invocation: contract_run::Outcome, host: &baseline_host::State) -> u64 {
+    if invocation.binding != Binding::Accepted
+        || invocation.stage == Stage::Refused
+        || invocation.stage == Stage::Bytecode
+        || invocation.stage == Stage::RequiresHost {
+        return 901;
+    }
+    if invocation.stage == Stage::Returned {
+        return 0;
+    }
+    if invocation.stage == Stage::Execution && invocation.stop == Stop::OutOfGas {
+        return 1;
+    }
+    if invocation.stage == Stage::Execution && invocation.stop == Stop::AssertionFailed {
+        return 2;
+    }
+    if invocation.stage != Stage::Execution || invocation.stop != Stop::HostFault {
+        return 990;
+    }
+    if host.fault == Failure::UnopenedState {
+        900
+    } else if host.fault == Failure::NoritoInvalid {
+        11
+    } else if host.fault == Failure::DecodeError {
+        10
+    } else if host.fault == Failure::PermissionDenied {
+        13
+    } else if host.fault == Failure::HostOutputItemsExceeded {
+        25
+    } else if host.fault == Failure::HostOutputBytesExceeded {
+        26
+    } else if host.fault == Failure::StagedOutOfGas {
+        100 + host.staged.exhausted_phase as u64
+    } else if host.fault == Failure::PointerAbiFault {
+        200 + host.staged.fault_tag as u64
+    } else {
+        991
+    }
+}
+
+// Print the touched slots in publication order with the logical paths taken
+// from the opening rows.
+fn journal(host: &baseline_host::State, rows: &[u8], size: usize)
+    uses io
+{
+    print_str(" ");
+    let mut at = 0usize;
+    let mut index = 0usize;
+    while at + 2 <= size && index < 8
+        decreases size - at
+    {
+        let length = (rows[at] as usize) * 256 + rows[at + 1] as usize;
+        let first = at + 2;
+        let last = first + length;
+        let record_size = ((rows[last + 1] as usize) << 24)
+            + ((rows[last + 2] as usize) << 16)
+            + ((rows[last + 3] as usize) << 8)
+            + rows[last + 4] as usize;
+        if baseline_host::general_changed(&host, index) {
+            hex(&rows, first, last);
+            print_str(":");
+            let mut record = [0u8; 1024];
+            let written = baseline_host::write_general(&host, index, &mut record);
+            let n = match written {
+                Some(v) => v,
+                None => 1025usize,
+            };
+            if n == 0 {
+                print_str("-");
+            } else {
+                hex(&record, 0, n);
+            }
+            print_str(";");
+        }
+        at = last + 5 + record_size;
+        index += 1;
+    }
+}
+
+fn changed_any(host: &baseline_host::State) -> bool {
+    let mut i = 0usize;
+    while i < 8
+        decreases 8 - i
+    {
+        if baseline_host::general_changed(&host, i) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn run_one(
+    image: &[u8],
+    length: usize,
+    frame: &[u8],
+    frame_length: usize,
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    hash: &[u8; 32],
+    rows: &[u8],
+    rows_length: usize,
+    gas: u64,
+    items: u64,
+    bytes: u64,
+    kind: u64,
+) -> bool
+    uses io
+{
+    let mut space = baseline_memory::windowed_layout(100, 256, false);
+    let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut space, 0x200000, 4096);
+    if !heap || !input {
+        return false;
+    }
+    let mut host = baseline_host::start(256);
+    baseline_host::set_account_network(&mut host, 753);
+    baseline_host::set_output_limits(&mut host, items, bytes);
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let named = baseline_host::set_contract_address(&mut host, &address);
+    let scope = iroha_hash::hash_bytes(&address);
+    let opened = baseline_host::bind_states(&mut host, scope, &rows, rows_length);
+    if !named {
+        return false;
+    }
+    print_uint(kind);
+    if !opened {
+        print_str(" 902 - - - - - - - - -");
+        println();
+        return true;
+    }
+    let mut ram = [0u8; 8192];
+    let mut output = [0u8; 1];
+    let mut vm = baseline_run::start_with_memory(gas, &space);
+    let name = b"run";
+    let invocation = contract_run::run(
+        &image,
+        length,
+        &frame,
+        frame_length,
+        &key,
+        &signature,
+        &hash,
+        &name,
+        3,
+        &mut vm,
+        &mut space,
+        &mut ram,
+        &mut host,
+        &mut output,
+    );
+    let status = status_of(invocation, &host);
+    field(status);
+    field(vm.pc);
+    field(vm.gas);
+    if status != 0 {
+        if changed_any(&host) {
+            print_str(" ! - - - - - -");
+        } else {
+            print_str(" - - - - - - -");
+        }
+        println();
+        return true;
+    }
+    field(vm.registers[5]);
+    field(vm.registers[10]);
+    field(vm.registers[11]);
+    field(baseline_host::retained_output_items(&host));
+    field(baseline_host::retained_output_bytes(&host));
+    journal(&host, &rows, rows_length);
+    let at = match baseline_memory::offset(&space, 0x200000, 4096) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let digest = match iroha_hash::hash_range(&ram, at, 4096) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    print_str(" ");
+    hex(&digest, 0, 32);
+    println();
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    run_cases(&mut scratch_bytes(65536))
+}
+
+fn run_cases(image: &mut [u8]) -> u8
+    uses io
+{
+    let mut count: u64 = 0;
+    while count < 4096
+        decreases 4096 - count
+    {
+        let length = number();
+        if length == 0 {
+            return 0;
+        }
+        if length > image.len() as u64 {
+            return 1;
+        }
+        let frame_length = number();
+        let gas = number();
+        let items = number();
+        let bytes = number();
+        let rows_length = number();
+        let kind = number();
+        let mut frame = [0u8; 4096];
+        let mut key = [0u8; 32];
+        let mut sig = [0u8; 64];
+        let mut hash = [0u8; 32];
+        let mut rows = [0u8; 8192];
+        let a = fill(&mut image, length as usize);
+        let b = fill(&mut frame, frame_length as usize);
+        let d = fill(&mut key, 32);
+        let e = fill(&mut sig, 64);
+        let f = fill(&mut hash, 32);
+        let g = fill(&mut rows, rows_length as usize);
+        if !a || !b || !d || !e || !f || !g {
+            return 2;
+        }
+        let ok = run_one(
+            &image,
+            length as usize,
+            &frame,
+            frame_length as usize,
+            &key,
+            &sig,
+            &hash,
+            &rows,
+            rows_length as usize,
+            gas,
+            items,
+            bytes,
+            kind,
+        );
+        if !ok {
+            return 3;
+        }
+        count += 1;
+    }
+    1
+}

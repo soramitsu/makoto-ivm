@@ -1,0 +1,13 @@
+-- @goal state_reserve::entry_bytes#s0.overflow.1 sha256:f71e32a78f3bf2538e19bed2dbeba1d545eb9f4a0b0bd624a190577ecb7725b8
+intro x0_physical x0_value h1 h2 h3
+obtain ⟨_, _⟩ := h1
+obtain ⟨_, _⟩ := h3
+constructor <;> omega
+
+-- @goal state_reserve::entry_bytes#s1.overflow.1 sha256:fc6d1ef7341ebf99e8708763811908fc71703bd88e60cf3a72fc316b38499d90
+intros
+simp_all <;> omega
+
+-- @goal state_reserve::entry_bytes#s2.postcondition.1 sha256:a20982a4b8bfe46255ad3cdf5baaf8cff319fa23972e9954c8b9da5bc1e49af7
+intros
+simp_all <;> omega

@@ -1,0 +1,11 @@
+-- @goal state_reserve::released#s1.precondition.1 sha256:ad19a594688f4e40a32a618ff2066bf21b2b0800d4adf2f361fe98d099368d36
+intros
+simp_all <;> omega
+
+-- @goal state_reserve::released#s4.postcondition.1 sha256:02583efa9f2d84aa511981de3e35a25c0a264b021631f625e247056ecc99473d
+intros
+simp_all <;> omega
+
+-- @goal state_reserve::released#s4.postcondition.2 sha256:7feb3876e22b1b238fbf4a9b040269349b667aacad161474211f5bdda567c82f
+intros
+simp_all <;> omega

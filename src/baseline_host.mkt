@@ -49,6 +49,9 @@ pub fn start(heap_ceiling: usize) -> State {
         current: state_record::empty(),
         record_access: BoolAccess::Unavailable,
         journal: scalar_overlay::start(Cell::Missing),
+        general: state_slots::empty(),
+        general_access: BoolAccess::Unavailable,
+        general_interface: 0,
         queried_has: false,
         queried_len: false,
         contract_subject: [0u8; 32],
@@ -171,6 +174,8 @@ pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.record_bound = false;
     host.record_access = BoolAccess::Unavailable;
     host.journal = scalar_overlay::start(Cell::Missing);
+    host.general = state_slots::empty();
+    host.general_access = BoolAccess::Unavailable;
     host.queried_has = false;
     host.queried_len = false;
     host.subject_ready = false;
@@ -2968,6 +2973,8 @@ pub fn bind_scalar(
     host.record_bound = false;
     host.record_access = BoolAccess::Unavailable;
     host.journal = scalar_overlay::start(Cell::Missing);
+    host.general = state_slots::empty();
+    host.general_access = BoolAccess::Unavailable;
     host.queried_has = false;
     host.queried_len = false;
     if !host.address_bound
@@ -3263,6 +3270,12 @@ pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> B
     );
     host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     host.record_access = BoolAccess::Unavailable;
+    host.general_access = BoolAccess::Unavailable;
+    if host.general.bound {
+        host.general_interface = after_interface;
+        host.general_access = begin_general(&mut host, &image, after_interface);
+        return host.general_access;
+    }
     if host.record_bound && bound_scalar(&host, &image, after_interface) {
         host.record_access = contract_binding::record_access(
             &image,
@@ -3292,6 +3305,10 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
         host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     }
     host.map_ready = false;
+    if host.general_access != BoolAccess::Unavailable {
+        state_slots::finish(&mut host.general, returned);
+    }
+    host.general_access = BoolAccess::Unavailable;
     let active = host.record_access != BoolAccess::Unavailable;
     host.record_access = BoolAccess::Unavailable;
     if active {
@@ -3323,6 +3340,501 @@ pub fn write_record(host: &State, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     pointer_transport::copy_literal(&mut out, &host.current.bytes, 0, 0, n);
+    Some(n)
+}
+
+// Namespace roots of iroha_core contract_state_namespace. Mode 0 roots end
+// in '/', mode 1 roots end in '_', mode 2 roots end in neither and therefore
+// also cover a '_' or '/' descendant. The path itself always matches.
+fn rooted(text: &[u8], start: usize, end: usize, roots: &[u8], mode: u8) -> bool {
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < roots.len()
+        decreases roots.len() - i
+    {
+        if roots[i] == 124 {
+            let n = i - at;
+            if end - start >= n {
+                let mut j = 0usize;
+                while j < n && roots[at + j] == text[start + j]
+                    decreases n - j
+                {
+                    j += 1;
+                }
+                if j == n {
+                    if end - start == n {
+                        return true;
+                    }
+                    let next = text[start + n];
+                    if (mode == 0 && next == 47)
+                        || (mode == 1 && next == 95)
+                        || (mode == 2 && (next == 47 || next == 95)) {
+                        return true;
+                    }
+                }
+            }
+            at = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 2 for an opaque system path, 1 for a read-only system path, 0 otherwise.
+fn namespace_access(text: &[u8], start: usize, end: usize) -> u8 {
+    let slash = b"multisig|asset_lock_control_v1|retail_day_policy_v1|asset_fi_v1|asset_fi_link_attestation_v1|asset_fi_link_v1|asset_uid_enrollment_v1|asset_uid_system_v1|asset_uid_reader_v1|asset_uid_policy_v1|asset_uid_binding_v1|asset_uid_usage_v1|retail_day_activation_v1|retail_day_identity_v1|retail_day_usage_v1|retail_day_monetary_operation_v1|sc|da_ingest_quota_v1|faucet_claim_consumed_v1|";
+    let underscore = b"merge_execution_batch_applied|merge_execution_lane_applied|merge_lane_frontier_v1|queue_plan_admission_v2|queue_plan_pending_obligation_v1|queue_plan_pending_route_member_v1|queue_plan_pending_signed_alias_member_v1|queue_plan_signed_alias_terminal_v1|nexus_fee_receipt_settled|nexus_fee_settlement_settled|sealed_tx_commitment|";
+    let plain = b"sorafs_final_promotion_authority_v1|sorafs_final_promotion_account_custody_v1|sorafs_stream_token_custody_v1|sorafs_stream_token_operation_v1|sorafs_stream_token_gateway_v1|sorafs/provider_admission|";
+    if rooted(&text, start, end, &slash, 0)
+        || rooted(&text, start, end, &underscore, 1)
+        || rooted(&text, start, end, &plain, 2) {
+        return 2;
+    }
+    let read_slash = b"VerifiedLaneRelays|";
+    let read_underscore = b"pkdeploy_verified_lane_relay|pkdeploy_verified_nexus_fee_budget|";
+    let read_plain = b"pkdeploy_verified_fee_sponsor_vault_allocation|pkdeploy_fee_sponsor_vault_allocation_usage|pkdeploy_fee_sponsor_vault_allocation_settled_usage|";
+    if rooted(&text, start, end, &read_slash, 0)
+        || rooted(&text, start, end, &read_underscore, 1)
+        || rooted(&text, start, end, &read_plain, 2) {
+        return 1;
+    }
+    0
+}
+
+#[test]
+fn namespace_roots_cover_their_own_separator() {
+    let a = b"multisig/x";
+    let b = b"multisig_x";
+    let c = b"sorafs/provider_admission/a";
+    let d = b"queue_plan_admission_v2_1";
+    let e = b"queue_plan_admission_v2/1";
+    let f = b"VerifiedLaneRelays";
+    let g = b"pkdeploy_fee_sponsor_vault_allocation_usage/z";
+    let h = b"balance";
+    let ra = namespace_access(&a, 0, a.len());
+    let rb = namespace_access(&b, 0, b.len());
+    let rc = namespace_access(&c, 0, c.len());
+    let rd = namespace_access(&d, 0, d.len());
+    let re = namespace_access(&e, 0, e.len());
+    let rf = namespace_access(&f, 0, f.len());
+    let rg = namespace_access(&g, 0, g.len());
+    let rh = namespace_access(&h, 0, h.len());
+    assert ra == 2 && rb == 0 && rc == 2 && rd == 2 && re == 0 && rf == 1 && rg == 1 && rh == 0;
+}
+
+/// Open two to eight scalar slots. Each row is a big-endian u16 logical path
+/// length, the path, the embedded record tag, a big-endian u32 record length
+/// and the predecessor record (zero length for absence). Paths must ascend.
+/// A failed bind leaves no slot usable.
+pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool {
+    host.state_name = [0u8; 32];
+    host.map = state_page::empty();
+    host.map_ready = false;
+    host.prefix = state_candidates::unavailable();
+    host.state_present = false;
+    host.state_length = 0;
+    host.state_length_known = false;
+    host.record_bound = false;
+    host.record_access = BoolAccess::Unavailable;
+    host.journal = scalar_overlay::start(Cell::Missing);
+    host.general = state_slots::empty();
+    host.general_access = BoolAccess::Unavailable;
+    if !host.address_bound
+        || iroha_hash::hash_bytes(&host.contract_address) != scope
+        || size > rows.len() {
+        return false;
+    }
+    let mut slots = state_slots::empty();
+    let mut at = 0usize;
+    let mut previous = 0usize;
+    let mut previous_end = 0usize;
+    let mut n = 0usize;
+    while at < size
+        decreases size - at
+    {
+        if n == 8 || size - at < 2 {
+            return false;
+        }
+        let length = (rows[at] as usize) * 256 + rows[at + 1] as usize;
+        let first = at + 2;
+        if length > 16384 - 68 || size - first < length + 5 {
+            return false;
+        }
+        let last = first + length;
+        if !state_path::valid(&rows, first, last)
+            || (n > 0 && !state_slots::before(&rows, previous, previous_end, &rows, first, last)) {
+            return false;
+        }
+        let tag = rows[last];
+        let record_size = match byteorder::read_uint(&rows, last + 1, last + 5, 4, Endian::Big) {
+            Some(v) => v as usize,
+            None => {
+                return false;
+            }
+        };
+        let data = last + 5;
+        if !contract_binding::record_type(tag) || size - data < record_size {
+            return false;
+        }
+        let mut record = state_record::empty();
+        let cell = if record_size == 0 {
+            Cell::Missing
+        } else {
+            if record_size > record.bytes.len() {
+                return false;
+            }
+            let parsed = state_record::decode(tag, &rows, data, data + record_size, &mut record);
+            if parsed != Check::Valid {
+                return false;
+            }
+            record.cell
+        };
+        let name = match iroha_hash::hash_range(&rows, first, length) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let access = namespace_access(&rows, first, last);
+        let mut slot = state_slots::get(&slots, n);
+        slot.name = name;
+        slot.physical = 68 + length;
+        slot.tag = tag;
+        slot.read_denied = access == 2;
+        slot.write_denied = access != 0;
+        slot.current = record;
+        slot.original = record;
+        slot.journal = scalar_overlay::start(cell);
+        state_slots::put(&mut slots, n, slot);
+        previous = first;
+        previous_end = last;
+        n += 1;
+        at = data + record_size;
+    }
+    if n < 2 {
+        return false;
+    }
+    slots.count = n;
+    slots.bound = true;
+    host.general = slots;
+    true
+}
+
+// Match every opened slot to its declared state before a protected entry.
+// An opening that names no declared state, or another record type, refuses
+// the whole general State for this invocation.
+fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
+    let declared = contract_binding::declared_count(&image, after_interface);
+    if declared == 0 {
+        return BoolAccess::Unavailable;
+    }
+    let mut best = BoolAccess::Unavailable;
+    let n = host.general.count;
+    let mut i = 0usize;
+    while i < n && i < 8
+        decreases n - i
+    {
+        let mut found = false;
+        let mut j = 0usize;
+        while j < declared && !found
+            decreases declared - j
+        {
+            let d = match contract_binding::declared(&image, after_interface, j) {
+                Some(v) => v,
+                None => {
+                    return BoolAccess::Unavailable;
+                }
+            };
+            let mut slot = state_slots::get(&host.general, i);
+            if iroha_hash::hash_range(&image, d.name.start, d.name.end - d.name.start)
+                == Some(slot.name) {
+                if d.tag != slot.tag {
+                    return BoolAccess::Unavailable;
+                }
+                slot.access = d.access;
+                state_slots::put(&mut host.general, i, slot);
+                if d.access == BoolAccess::Write
+                    || (d.access == BoolAccess::Read && best == BoolAccess::Unavailable) {
+                    best = d.access;
+                }
+                found = true;
+            }
+            j += 1;
+        }
+        if !found {
+            return BoolAccess::Unavailable;
+        }
+        i += 1;
+    }
+    state_slots::begin(&mut host.general);
+    best
+}
+
+// 0: the first path segment names no declared state; 1: exactly one declared
+// scalar; 2: a declared scalar followed by a suffix.
+fn declared_path(
+    image: &[u8],
+    after_interface: usize,
+    text: &[u8],
+    start: usize,
+    end: usize,
+) -> u8 {
+    let declared = contract_binding::declared_count(&image, after_interface);
+    let mut j = 0usize;
+    while j < declared
+        decreases declared - j
+    {
+        let d = match contract_binding::declared(&image, after_interface, j) {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let n = d.name.end - d.name.start;
+        if end - start >= n {
+            let mut k = 0usize;
+            while k < n && image[d.name.start + k] == text[start + k]
+                decreases n - k
+            {
+                k += 1;
+            }
+            if k == n {
+                if end - start == n {
+                    return 1;
+                }
+                if text[start + n] == 47 {
+                    return 2;
+                }
+            }
+        }
+        j += 1;
+    }
+    0
+}
+
+fn load_slot(
+    host: &mut State,
+    index: usize,
+    cost: u64,
+    budget: u64,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let opened = state_slots::get(&host.general, index);
+    let record = opened.current;
+    if record.size == 0 {
+        return effect(cost, true, 0);
+    }
+    let actual = cost + record.size as u64;
+    if actual > budget {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut output = [0u8; 1063];
+    let n = pointer_abi::encode(Kind::NoritoBytes, &record.bytes, record.size, &mut output);
+    let length = match n {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&output, 0, length, budget, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(actual, true, published.value);
+    }
+    published
+}
+
+fn general_call(
+    number: u32,
+    pointer: u64,
+    value: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let writing = number == STATE_SET || number == STATE_DEL;
+    if host.general_access == BoolAccess::Unavailable
+        || (writing && host.general_access != BoolAccess::Write) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    let path = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if path.type_id != pointer_abi::type_id(Kind::NoritoBytes) || path.length > 16439 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let mut cost = 16 + path.length as u64;
+    let mut data = path;
+    if number == STATE_SET {
+        let quoted = raw_value(value, &mut host, &space, &backing, &image, &view);
+        data = match quoted {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        if data.type_id != pointer_abi::type_id(Kind::NoritoBytes) || data.length > 524288 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        cost += data.length as u64;
+    }
+    if budget < cost {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let reserved = if writing { cost } else { budget };
+    let mut source = path;
+    let fault = authenticate_value(&mut source, pointer, &space, &backing);
+    if fault != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            fault,
+            if fault == Failure::Workspace { 0u64 } else { reserved },
+        );
+    }
+    let mut framed = [0u8; 16439];
+    copy_blob(&mut framed, source, &backing, &image);
+    let text = match state_path::open(&framed, source.length) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::DecodeError, reserved);
+        }
+    };
+    let name = match iroha_hash::hash_range(&framed, text.start, text.end - text.start) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let index = match state_slots::find(&host.general, name) {
+        Some(v) => v,
+        None => {
+            // GET resolves the declaration before the namespace policy.
+            // SET and DEL apply the namespace policy first.
+            let space_access = namespace_access(&framed, text.start, text.end);
+            let denied = space_access == 2 || (writing && space_access == 1);
+            if writing && denied {
+                return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+            }
+            if declared_path(&image, host.general_interface, &framed, text.start, text.end) != 1 {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
+            }
+            if denied {
+                return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+            }
+            // The World value of a declared or merely readable path is not
+            // opened. The owner reruns the entry with a wider opening.
+            return pointer_failure(&mut host, Failure::UnopenedState, 0);
+        }
+    };
+    let slot = state_slots::get(&host.general, index);
+    if slot.read_denied || (writing && slot.write_denied) {
+        return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+    }
+    if slot.access == BoolAccess::Unavailable || (writing && slot.access != BoolAccess::Write) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    if !writing {
+        let loaded = load_slot(&mut host, index, cost, budget, &space, &mut backing);
+        return loaded;
+    }
+    let mut next = Cell::Missing;
+    let mut record = state_record::empty();
+    if number == STATE_SET {
+        let fault = authenticate_value(&mut data, value, &space, &backing);
+        if fault != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                fault,
+                if fault == Failure::Workspace { 0u64 } else { cost },
+            );
+        }
+        if (slot.tag == 3 && data.length != 88) || (slot.tag == 20 && data.length != 87) {
+            return pointer_failure(&mut host, Failure::DecodeError, cost);
+        }
+        if data.length > record.bytes.len() {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        let start = data.first + 7;
+        let decoded = if data.literal {
+            let parsed = state_record::decode(
+                slot.tag,
+                &image,
+                start,
+                start + data.length,
+                &mut record,
+            );
+            parsed
+        } else {
+            let parsed = state_record::decode(
+                slot.tag,
+                &backing,
+                start,
+                start + data.length,
+                &mut record,
+            );
+            parsed
+        };
+        if decoded != Check::Valid {
+            let fault = if decoded == Check::NoritoInvalid {
+                Failure::NoritoInvalid
+            } else {
+                Failure::DecodeError
+            };
+            return pointer_failure(&mut host, fault, cost);
+        }
+        next = record.cell;
+    }
+    let physical = slot.physical as u64;
+    let touched = slot.journal.touched;
+    let decision = reserve_output(
+        &mut host.retained,
+        state_reserve::added_items(touched),
+        state_reserve::released(touched, physical, slot.current.size as u64),
+        state_reserve::entry_bytes(physical, record.size as u64),
+    );
+    match decision {
+        Decision::Items => {
+            return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, cost);
+        }
+        Decision::Bytes => {
+            return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, cost);
+        }
+        Decision::Accepted => {}
+    }
+    let mut staged = slot;
+    staged.current = record;
+    staged.journal = scalar_overlay::stage(slot.journal, true, next);
+    state_slots::put(&mut host.general, index, staged);
+    effect(cost, false, 0)
+}
+
+pub fn general_count(host: &State) -> usize {
+    if host.general.bound { host.general.count } else { 0usize }
+}
+
+pub fn general_changed(host: &State, index: usize) -> bool {
+    let slot = state_slots::get(&host.general, index);
+    host.general.bound && index < host.general.count && slot.journal.touched
+}
+
+pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Option<usize> {
+    if !general_changed(&host, index) {
+        return None;
+    }
+    let slot = state_slots::get(&host.general, index);
+    let record = slot.current;
+    let n = record.size;
+    if n > out.len() {
+        return None;
+    }
+    pointer_transport::copy_literal(&mut out, &record.bytes, 0, 0, n);
     Some(n)
 }
 
@@ -3371,6 +3883,20 @@ pub fn record_call(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    if host.general.bound && (number == STATE_GET || number == STATE_SET || number == STATE_DEL) {
+        let general = general_call(
+            number,
+            pointer,
+            value,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return general;
+    }
     let writing = number == STATE_SET || number == STATE_DEL;
     if !host.record_bound
         || (!writing && number != STATE_GET)

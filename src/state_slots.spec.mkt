@@ -1,0 +1,64 @@
+use scalar_overlay::Journal;
+use state_record::Record;
+use contract_binding::BoolAccess;
+
+/// General contract State: up to eight owner-opened scalar slots of one
+/// deployed contract. Each slot is identified by the Iroha hash of its
+/// logical path and carries the physical path length (68 + logical bytes),
+/// its declared record tag, the namespace policy of its logical path and the
+/// authenticated predecessor record (zero size denotes absence).
+///
+/// The owner opens the slots in strictly increasing byte order of the logical
+/// path. Every physical path shares the sc/<64 hex>/ prefix, so that order is
+/// also the iroha_core durable overlay order (BTreeMap<StatePath, _>) and the
+/// order in which the touched slots are published. Each slot journals its own
+/// first touch, so reservation follows state_reserve per path. A protected
+/// return commits every touched slot. Any other terminal path restores every
+/// slot to its opening, whatever the position of the failing instruction.
+pub const SLOTS: usize = 8;
+
+#[derive(Copy)]
+pub struct Slot {
+    pub name: [u8; 32],
+    pub physical: usize,
+    pub tag: u8,
+    pub read_denied: bool,
+    pub write_denied: bool,
+    pub access: BoolAccess,
+    pub original: Record,
+    pub current: Record,
+    pub journal: Journal,
+}
+
+/// Arrays hold scalars only, so the eight slots are separate fields.
+#[derive(Copy)]
+pub struct Slots {
+    s0: Slot,
+    s1: Slot,
+    s2: Slot,
+    s3: Slot,
+    s4: Slot,
+    s5: Slot,
+    s6: Slot,
+    s7: Slot,
+    pub count: usize,
+    pub bound: bool,
+}
+
+pub fn empty() -> Slots;
+/// Slot index, or an empty slot past the eighth.
+pub fn get(slots: &Slots, index: usize) -> Slot;
+/// Replace slot index; an index past the eighth changes nothing.
+pub fn put(slots: &mut Slots, index: usize, slot: Slot);
+/// Strict byte-lexicographic order of two ranges, a before b.
+pub fn before(a: &[u8], a0: usize, a1: usize, b: &[u8], b0: usize, b1: usize) -> bool;
+/// The opened slot whose logical path has this hash.
+pub fn find(slots: &Slots, name: [u8; 32]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < slots.count,
+        None => true,
+    };
+/// Snapshot each opening before a protected invocation.
+pub fn begin(slots: &mut Slots);
+/// Commit on a protected return, otherwise restore every slot.
+pub fn finish(slots: &mut Slots, returned: bool);

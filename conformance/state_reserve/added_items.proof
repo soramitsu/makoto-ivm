@@ -1,0 +1,7 @@
+-- @goal state_reserve::added_items#s3.postcondition.1 sha256:89bf136922e029ae3c0b6a843966a8d9a52f4d716c9c32b7404f0933bb3bf0e4
+intros
+simp_all <;> omega
+
+-- @goal state_reserve::added_items#s3.postcondition.2 sha256:5ac0c33c6d71e1b836c803927662e29c5476998f6b530aba1e20b76ecd0dd044
+intros
+simp_all <;> omega

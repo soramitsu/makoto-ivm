@@ -1,0 +1,9 @@
+pub fn entry_bytes(physical: u64, value: u64) -> u64 {
+    physical + 64 + value
+}
+pub fn added_items(touched: bool) -> u64 {
+    if touched { 0u64 } else { 1u64 }
+}
+pub fn released(touched: bool, physical: u64, current: u64) -> u64 {
+    if touched { entry_bytes(physical, current) } else { 0u64 }
+}

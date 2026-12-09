@@ -1,0 +1,19 @@
+/// Retained-output accounting for one durable overlay entry of a deployed
+/// contract, as iroha_core CoreHost::try_reserve_durable_state_update charges
+/// it. An entry retains its physical path (sc/<64 hex>/<logical>), 64 bytes of
+/// overhead and its stored payload; a tombstone stores zero payload bytes.
+/// The first write of a path adds one item and releases nothing. Every later
+/// write of the same path replaces its own entry: no item, release the bytes
+/// that entry retained, reserve the new size. A shrinking replacement always
+/// succeeds because the candidate totals cannot exceed the accepted ones.
+/// Paths are at most 16,384 bytes and payloads at most 524,288 bytes.
+pub fn entry_bytes(physical: u64, value: u64) -> u64
+    requires physical <= 16384 && value <= 524288
+    ensures result == physical + 64 + value;
+pub fn added_items(touched: bool) -> u64
+    ensures touched ==> result == 0
+    ensures !touched ==> result == 1;
+pub fn released(touched: bool, physical: u64, current: u64) -> u64
+    requires physical <= 16384 && current <= 524288
+    ensures touched ==> result == physical + 64 + current
+    ensures !touched ==> result == 0;

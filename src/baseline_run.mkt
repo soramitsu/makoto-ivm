@@ -713,7 +713,8 @@ fn execute(
             };
             if host.fault == Failure::Workspace
                 || host.fault == Failure::NeedsIdna
-                || host.fault == Failure::UnsupportedController {
+                || host.fault == Failure::UnsupportedController
+                || host.fault == Failure::UnopenedState {
                 return Stop::HostFault;
             }
             machine.gas -= price;

@@ -1,0 +1,163 @@
+use scalar_overlay::Cell;
+
+fn empty_slot() -> Slot {
+    Slot {
+        name: [0u8; 32],
+        physical: 0,
+        tag: 0,
+        read_denied: false,
+        write_denied: false,
+        access: BoolAccess::Unavailable,
+        original: state_record::empty(),
+        current: state_record::empty(),
+        journal: scalar_overlay::start(Cell::Missing),
+    }
+}
+
+pub fn empty() -> Slots {
+    let s = empty_slot();
+    Slots { s0: s, s1: s, s2: s, s3: s, s4: s, s5: s, s6: s, s7: s, count: 0, bound: false }
+}
+
+pub fn get(slots: &Slots, index: usize) -> Slot {
+    match index {
+        0 => slots.s0,
+        1 => slots.s1,
+        2 => slots.s2,
+        3 => slots.s3,
+        4 => slots.s4,
+        5 => slots.s5,
+        6 => slots.s6,
+        7 => slots.s7,
+        _ => empty_slot(),
+    }
+}
+
+pub fn put(slots: &mut Slots, index: usize, slot: Slot) {
+    match index {
+        0 => {
+            slots.s0 = slot;
+        },
+        1 => {
+            slots.s1 = slot;
+        },
+        2 => {
+            slots.s2 = slot;
+        },
+        3 => {
+            slots.s3 = slot;
+        },
+        4 => {
+            slots.s4 = slot;
+        },
+        5 => {
+            slots.s5 = slot;
+        },
+        6 => {
+            slots.s6 = slot;
+        },
+        7 => {
+            slots.s7 = slot;
+        },
+        _ => {},
+    }
+}
+
+pub fn before(a: &[u8], a0: usize, a1: usize, b: &[u8], b0: usize, b1: usize) -> bool {
+    if a0 > a1 || a1 > a.len() || b0 > b1 || b1 > b.len() {
+        return false;
+    }
+    let n = if a1 - a0 < b1 - b0 { a1 - a0 } else { b1 - b0 };
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        if a[a0 + i] != b[b0 + i] {
+            return a[a0 + i] < b[b0 + i];
+        }
+        i += 1;
+    }
+    a1 - a0 < b1 - b0
+}
+
+pub fn find(slots: &Slots, name: [u8; 32]) -> Option<usize> {
+    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        let slot = get(&slots, i);
+        if slot.name == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn begin(slots: &mut Slots) {
+    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        let mut slot = get(&slots, i);
+        slot.original = slot.current;
+        slot.journal = scalar_overlay::start(slot.journal.current);
+        put(&mut slots, i, slot);
+        i += 1;
+    }
+}
+
+pub fn finish(slots: &mut Slots, returned: bool) {
+    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        let mut slot = get(&slots, i);
+        if !returned {
+            slot.current = slot.original;
+        }
+        slot.journal = scalar_overlay::finish(slot.journal, returned);
+        put(&mut slots, i, slot);
+        i += 1;
+    }
+}
+
+#[test]
+fn byte_order_matches_the_overlay_and_prefixes_sort_first() {
+    let a = b"alpha";
+    let b = b"alphabet";
+    let c = b"beta";
+    let ab = before(&a, 0, 5, &b, 0, 8);
+    let ba = before(&b, 0, 8, &a, 0, 5);
+    let bc = before(&b, 0, 8, &c, 0, 4);
+    let aa = before(&a, 0, 5, &a, 0, 5);
+    assert ab && !ba && bc && !aa;
+}
+
+#[test]
+fn a_failed_invocation_restores_every_slot() {
+    let mut slots = empty();
+    slots.count = 2;
+    let mut a = get(&slots, 0);
+    a.journal = scalar_overlay::start(Cell::On);
+    put(&mut slots, 0, a);
+    begin(&mut slots);
+    let mut x = get(&slots, 0);
+    x.journal = scalar_overlay::stage(x.journal, true, Cell::Missing);
+    put(&mut slots, 0, x);
+    let mut y = get(&slots, 1);
+    y.journal = scalar_overlay::stage(y.journal, true, Cell::Off);
+    y.current.size = 88;
+    put(&mut slots, 1, y);
+    finish(&mut slots, false);
+    let p = get(&slots, 0);
+    let q = get(&slots, 1);
+    assert p.journal.current == Cell::On
+        && !p.journal.touched
+        && q.journal.current == Cell::Missing
+        && q.current.size == 0
+        && !q.journal.touched;
+}

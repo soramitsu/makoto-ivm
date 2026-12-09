@@ -249,6 +249,34 @@ malformed records, short gas, early exit and re-signed hint substitution.
 `python3 conformance/prove_scalar_overlay.py --kamotsu PATH` replays the
 production journal's staging and rollback obligations in isolation.
 
+### General contract State
+
+An entry whose CNTR declares two to eight scalar record states runs with
+up to eight owner-opened slots. Call `baseline_host::bind_states` after
+`set_contract_address` with one row per opened state, in strictly
+increasing byte order of the logical path (see `src/baseline_host.spec.mkt`
+and `src/state_slots.spec.mkt`). Admission requires every read or write
+hint to be the wildcard or `state:<declared name>`
+(`contract_binding::declared`). GET, SET and DEL may touch any opened slot
+in any order. Each first touch reserves one item and the entry bytes of
+`src/state_reserve.spec.mkt`, a later write replaces only that entry, and
+any trap discards every slot. After a protected return, iterate
+`general_count`, `general_changed` and `write_general` to publish the
+touched rows and tombstones in iroha_core overlay order. A declared state
+that was not opened stops with the local `Failure::UnopenedState` before any
+charge; open it and run again. HAS, LEN, COUNT, SCAN, maps and nested calls
+remain outside this profile.
+
+`python3 conformance/compare_general_state.py --iroha RUST --ivm-rlib IVM_RLIB
+--core-rlib IROHA_CORE_RLIB --kamotsu PATH` runs generated signed contracts
+through the production `iroha_core` CoreHost (built with the
+`iroha-core-tests` feature, which provides the reference binding hook) and
+the checked-native Makoto driver in `conformance/general_state`. It
+compares status, PC, gas, registers, retained items and bytes, the drained
+journal in order and the INPUT region. The WsvHost mock is reported as a
+diagnostic control only. `python3 conformance/prove_scalar_overlay.py
+--kamotsu PATH --state-reserve` replays the reservation proofs.
+
 For a certified comparison, build the Rust `iroha_core` example
 `makoto_certified_world_execution` with features `dev-tools,iroha-core-tests`.
 Run it with `WRITE_DIR --contract-state-write`, `CLEAR_DIR --contract-state-clear`
