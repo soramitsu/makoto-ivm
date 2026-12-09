@@ -222,9 +222,9 @@ fn bind_prefixes(host: &mut baseline_host::State, data: &[u8], size: usize) -> b
         if size - first < length {
             return false;
         }
-        let mut label = [0u8; 256];
-        let mut rows = [0u8; 4096];
-        if n > 256 || length > 4096 {
+        let mut label = [0u8; 4096];
+        let mut rows = [0u8; 16384];
+        if n > 4096 || length > 16384 {
             return false;
         }
         let mut i = 0usize;

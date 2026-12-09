@@ -17,6 +17,9 @@ fn empty_slot() -> Slot {
         prefix: state_candidates::unavailable(),
         seen: 0,
         seen_live: 0,
+        entry: false,
+        base: [0u8; 32],
+        key_tags: 0,
     }
 }
 

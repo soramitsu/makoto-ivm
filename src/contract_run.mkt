@@ -87,7 +87,7 @@ fn body(
             if n == ledger_effects::REGISTER_ACCOUNT && !registrations {
                 return Stage::RequiresHost;
             }
-            if n == baseline_host::BUILD_PATH_KEY_NORITO && !map_bound {
+            if n == baseline_host::BUILD_PATH_KEY_NORITO && !map_bound && !general {
                 return Stage::RequiresHost;
             }
             if !baseline_run::has_handler(n, deployed, state, chain_bound, authority) {

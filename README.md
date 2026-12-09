@@ -268,7 +268,10 @@ any trap discards every slot. After a protected return, iterate
 touched rows and tombstones in iroha_core overlay order. A declared state
 that was not opened stops with the local `Failure::UnopenedState` before any
 charge; open it and run again. HAS, LEN and COUNT run on the slots (COUNT
-with the text-prefix inventory from `bind_state_prefix`). SCAN, maps and nested calls
+with the text-prefix inventory from `bind_state_prefix`). A slot may be an
+entry of a declared `StateMap` with an Int, Decimal, Quantity, Bool,
+String, Bytes or Name key, and `BUILD_PATH_KEY_NORITO` builds typed entry
+paths. SCAN, STATE_MAP_KEY_AT, COUNT on a map base and nested calls
 remain outside this profile.
 
 `python3 conformance/compare_general_state.py --iroha RUST --ivm-rlib IVM_RLIB

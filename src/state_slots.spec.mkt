@@ -50,6 +50,12 @@ pub struct Slot {
     pub prefix: state_candidates::Prefix,
     pub seen: u8,
     pub seen_live: u8,
+    /// A map entry base/<hex key>: base is the hash of the base name and
+    /// key_tags the scalar record tags whose canonical record the key is.
+    /// For a scalar, base is the hash of the whole path.
+    pub entry: bool,
+    pub base: [u8; 32],
+    pub key_tags: u32,
 }
 
 /// Arrays hold scalars only, so the eight slots are separate fields.

@@ -599,10 +599,11 @@ pub fn scan(
     extra: &mut [u64; 3],
 ) -> Effect;
 
-/// General contract State (state_slots). Open two to eight declared scalar
-/// slots of the bound deployed address; see the implementation for the row
-/// layout. The slots replace the single scalar opening for this address, so
-/// STATE_SCAN and map paths stay refused before execution. GET, SET, DEL,
+/// General contract State (state_slots). Open up to eight slots of the bound
+/// deployed address, each a declared scalar or one entry base/<hex key> of a
+/// declared StateMap; see the implementation for the row layout. The slots
+/// replace the single scalar opening for this address, so STATE_SCAN and
+/// STATE_MAP_KEY_AT stay refused before execution. GET, SET, DEL,
 /// HAS, LEN and COUNT follow iroha_core CoreHost in the State check order
 /// stated at record_call, and the reads see the invocation's own writes.
 /// HAS, LEN and COUNT are admitted by any state hint, like GET. Writes reserve as state_reserve
@@ -610,9 +611,21 @@ pub fn scan(
 /// entry hints decide admission only: any state hint admits GET and a write
 /// hint admits SET and DEL, after which every opened declared state is
 /// readable and writable, as CoreHost does not consult hints per state.
-/// A declared scalar the owner did not open stops with the local UnopenedState
-/// deferral before any charge, because its World value is unknown here; a
-/// write that the namespace or fee keys deny traps first.
+/// A declared scalar or map entry the owner did not open stops with the
+/// local UnopenedState deferral before any charge, because its World value
+/// is unknown here; a write that the namespace or fee keys deny traps first.
+///
+/// Map paths, settled against CoreHost (resolve_declared_state_path): the
+/// first path segment names the state. A map base alone is NoritoInvalid
+/// for GET, SET, DEL, HAS and LEN; COUNT accepts it (and here stops with
+/// UnopenedState, as no base inventory is bound). An entry suffix must be
+/// non-empty lowercase hex of even length without a slash, decoding to a
+/// canonical record of the declared key type of at most 4,096 bytes;
+/// anything else, a record of another type, a corrupted numeric envelope
+/// and a suffix on a scalar included, is NoritoInvalid at the declaration
+/// step of the check order. A key record above 1,024 bytes stops with the
+/// local Workspace deferral. Key types: Int, Decimal, Quantity, Bool,
+/// String, Bytes and Name; tuple and identifier keys are not admitted.
 ///
 /// Contract between the peer and bind_states, begin_scalar, finish_scalar,
 /// general_changed and write_general. The host relies on each rule; the ones
@@ -628,9 +641,12 @@ pub fn scan(
 ///    execution with StaleOpening (opening_refused).
 /// 3. set_output_limits carries the transaction's remaining retained items
 ///    and bytes before entry. Not detectable here.
-/// 4. Every opened row names a declared scalar state of the selected entry's
-///    interface with the declared record type. Otherwise begin_scalar refuses
-///    with UndeclaredOpening or OpeningType before execution.
+/// 4. Every opened row names a declared scalar state, or an entry of a
+///    declared map whose key is a canonical record of the declared key type,
+///    of the selected entry's interface with the declared (value) record
+///    type. Otherwise begin_scalar refuses with UndeclaredOpening (a map
+///    base, an entry of a scalar, a key of another type) or OpeningType
+///    before execution.
 /// 5. Records are read only after finish_scalar on a protected return.
 ///    write_general reports Unpublished before that, after a failed entry and
 ///    after a refused opening, and general_changed is false.
@@ -707,7 +723,11 @@ pub const BUILD_PATH_KEY_NORITO: u32 = 0x56;
 /// The quote binds both public extents, allowing 1 through 4,096 key bytes.
 /// A signed Boolean-key map authenticates its exact canonical key after
 /// funding. A generic program lacks the required declaration. Successful
-/// publication refunds unused framing and base-name space.
+/// publication refunds unused framing and base-name space. In general State
+/// the base must name a declared map (else NoritoInvalid) and the key must
+/// be a canonical record of its key type (else NoritoInvalid, charging the
+/// quote); a key above 1,024 bytes stops with the local Workspace deferral.
+/// The path is the base, a slash and the lowercase hex of the key record.
 pub fn map_path(
     base: u64,
     key: u64,

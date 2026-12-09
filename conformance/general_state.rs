@@ -581,6 +581,7 @@ fn main() -> io::Result<()> {
             }
         }
     }
+    maps(&mut e)?;
     e.out.write_all(&0u64.to_le_bytes())?;
     std::fs::write(&expected_path, &e.expected)?;
     eprintln!(
@@ -606,6 +607,181 @@ fn main() -> io::Result<()> {
 /// so CoreHost runs each program normally; the Rust line is for reference.
 /// Kind 5 pins UndeclaredOpening (904), kind 6 OpeningType (905) and kind 7,
 /// a second invocation on one binding, StaleOpening (906).
+/// StateMap entries in general State: one map per key type Makoto decodes
+/// and a scalar, every entry opened. Value calls on entries, typed
+/// BUILD_PATH_KEY_NORITO, the path faults CoreHost resolves before the
+/// World, gas cuts and output limits at each prefix.
+fn maps(e: &mut Emitter<'_>) -> io::Result<()> {
+    let keyed = [
+        ("kb", Ty::Bool, Ty::Int),
+        ("ki", Ty::Int, Ty::Bool),
+        ("kd", Ty::Decimal, Ty::Bytes),
+        ("kq", Ty::Quantity, Ty::Int),
+        ("ks", Ty::String, Ty::Bool),
+        ("kx", Ty::Bytes, Ty::Bytes),
+        ("kn", Ty::Name, Ty::Int),
+    ];
+    let mut states: Vec<(&'static str, Ty, u8)> = keyed
+        .iter()
+        .map(|(n, k, v)| (*n, map_of(k.clone(), v.clone()), tag_of(v)))
+        .collect();
+    states.push(("v", Ty::Int, 0));
+    let keys: Vec<Vec<u8>> = keyed.iter().map(|(_, k, _)| scalar_record(tag_of(k), 0)).collect();
+    let mut paths: Vec<String> = keyed.iter().zip(&keys).map(|((n, _, _), k)| key_path(n, k)).collect();
+    let upper = key_path("kb", &keys[0]).to_uppercase().replacen("KB/", "kb/", 1);
+    let mut corrupt = keys[1].clone();
+    let last = corrupt.len() - 40;
+    corrupt[last] ^= 0x40;
+    let mut odd = key_path("kb", &keys[0]);
+    odd.pop();
+    paths.extend([
+        "v".to_owned(),                          // 7
+        "kb".to_owned(),                         // 8: map base
+        "kb/zz".to_owned(),                      // 9: not hex
+        upper,                                   // 10: uppercase hex
+        key_path("ki", &bool_record(true)),      // 11: key of another type
+        "v/00".to_owned(),                       // 12: suffix on a scalar
+        key_path("kb", &scalar_record(3, 1)),    // 13: second Boolean key
+        key_path("ki", &corrupt),                // 14: corrupted Int key record
+        odd,                                     // 15: odd hex length
+        "kb/".to_owned(),                        // 16: empty key
+        key_path("ks", &scalar_record(4, 2)),    // 17: unopened String key
+        key_path("kx", &bool_record(true)),      // 18: Boolean record as a Bytes key
+    ]);
+    // Values 0-3, then the seven key records (4-10), a Boolean key for the
+    // Int map (11), the second Boolean key (12) and the corrupted Int key (13).
+    let mut values = vec![int_record(5), bool_record(true), bytes_record(&[1, 2, 3]), bool_record(false)];
+    values.extend(keys.iter().cloned());
+    values.extend([bool_record(true), scalar_record(3, 1), corrupt.clone()]);
+    let program = Program { states, paths: paths.clone(), values, ops: vec![], hints: None };
+    let mut world = BTreeMap::new();
+    world.insert(paths[0].clone(), int_record(3));
+    world.insert(paths[1].clone(), bool_record(true));
+    world.insert(paths[2].clone(), bytes_record(&[4]));
+    world.insert(paths[6].clone(), int_record(-2));
+    world.insert("v".to_owned(), int_record(1));
+    world.insert(paths[13].clone(), int_record(9));
+    let opened_owned: Vec<String> = paths[..8].to_vec();
+    let opened: Vec<&str> = opened_owned.iter().map(String::as_str).collect();
+    let sequence = vec![
+        Op::Get(0), Op::Get(1), Op::Get(2), Op::Get(3), Op::Get(4), Op::Get(5), Op::Get(6), Op::Get(7),
+        Op::Has(4), Op::Len(0), Op::Set(0, 0), Op::Del(1), Op::Has(1), Op::Set(4, 1), Op::Get(4),
+        Op::Set(5, 2), Op::Del(6), Op::Count(0), Op::BuildGet(0, 4), Op::BuildSet(3, 7, 0),
+        Op::BuildGet(5, 9), Op::BuildGet(6, 10), Op::BuildGet(2, 6), Op::BuildGet(1, 5),
+    ];
+    // Gas at each prefix's exact use, one and two below and one above;
+    // limits at each prefix total and one item or byte short.
+    let entry = 100_000
+        - run_core(&program.image(e.original, &[]), &e.keys, &world, 100_000, UNLIMITED).remaining;
+    let mut cuts = std::collections::BTreeSet::from([entry - 1, entry]);
+    let mut limits = std::collections::BTreeSet::new();
+    for k in 0..=sequence.len() {
+        let ran = run_core(&program.image(e.original, &sequence[..k]), &e.keys, &world, 100_000, UNLIMITED);
+        assert_eq!(ran.status, 0, "map prefix {k}: {}", ran.line);
+        let used = 100_000 - ran.remaining - entry;
+        for g in [used + entry - 2, used + entry - 1, used + entry, used + entry + 1] {
+            cuts.insert(g);
+        }
+        limits.insert((ran.items, ran.bytes));
+        if ran.items > 0 {
+            limits.insert((ran.items - 1, ran.bytes));
+        }
+        if ran.bytes > 0 {
+            limits.insert((ran.items, ran.bytes - 1));
+        }
+    }
+    for gas in cuts {
+        e.emit("map-sequence", &program, &sequence, &opened, &world, gas, UNLIMITED, 0)?;
+    }
+    for limit in limits {
+        e.emit("map-limits", &program, &sequence, &opened, &world, 100_000, limit, 0)?;
+    }
+    // Path faults, read and write, after a staged write so the rollback shows.
+    for (label, fault) in [
+        ("map-base", 8),
+        ("map-not-hex", 9),
+        ("map-uppercase-hex", 10),
+        ("map-key-of-other-type", 11),
+        ("map-scalar-suffix", 12),
+        ("map-corrupt-key", 14),
+        ("map-odd-hex", 15),
+        ("map-empty-key", 16),
+        ("map-bool-as-bytes-key", 18),
+    ] {
+        e.emit(label, &program, &[Op::Set(0, 0), Op::Get(fault)], &opened, &world, 100_000, UNLIMITED, 0)?;
+        e.emit(&format!("{label}-set"), &program, &[Op::Set(0, 0), Op::Set(fault, 0)], &opened, &world, 100_000, UNLIMITED, 0)?;
+        e.emit(&format!("{label}-has"), &program, &[Op::Has(fault)], &opened, &world, 100_000, UNLIMITED, 0)?;
+    }
+    for (label, ops) in [
+        ("map-wrong-value-type", vec![Op::Set(0, 1)]),
+        ("map-build-scalar-base", vec![Op::BuildGet(7, 4)]),
+        ("map-build-key-of-other-type", vec![Op::BuildGet(1, 11)]),
+        ("map-build-corrupt-key", vec![Op::BuildGet(1, 13)]),
+        ("map-build-bool-as-bytes", vec![Op::BuildGet(5, 4)]),
+        ("map-count-entry-after-del", vec![Op::Del(0), Op::Count(0), Op::Set(0, 0), Op::Count(0)]),
+    ] {
+        e.emit(label, &program, &ops, &opened, &world, 100_000, UNLIMITED, 0)?;
+    }
+    // Local deferrals: an unopened entry (read, write, built) and COUNT on
+    // a map base, which needs a base inventory Makoto does not bind yet.
+    e.emit("map-unopened-entry", &program, &[Op::Get(13)], &opened, &world, 100_000, UNLIMITED, 1)?;
+    e.emit("map-unopened-write", &program, &[Op::Set(17, 1)], &opened, &world, 100_000, UNLIMITED, 1)?;
+    e.emit("map-unopened-built", &program, &[Op::BuildGet(0, 12)], &opened, &world, 100_000, UNLIMITED, 1)?;
+    e.emit("map-count-base", &program, &[Op::Count(8)], &opened, &world, 100_000, UNLIMITED, 1)?;
+    // Openings that do not match the declaration refuse the entry with
+    // UndeclaredOpening (904): a key of another type, an entry of a scalar
+    // and a map base opened as a value.
+    for (label, path) in [("open-key-of-other-type", 11usize), ("open-bool-as-bytes", 18)] {
+        let mut wrong = opened.clone();
+        wrong[if path == 11 { 1 } else { 5 }] = paths[path].as_str();
+        e.emit(label, &program, &[Op::Get(7)], &wrong, &world, 100_000, UNLIMITED, 5)?;
+    }
+    // Map declarations Makoto does not execute: Rust admits each one that
+    // signs, and Makoto refuses the entry locally (901).
+    for (label, ty) in [
+        ("admit-unit-key", map_of(Ty::Unit, Ty::Int)),
+        ("admit-account-key", map_of(Ty::AccountId, Ty::Int)),
+        ("admit-tuple-key", map_of(Ty::Tuple(vec![Ty::Int, Ty::Bool]), Ty::Int)),
+        ("admit-json-value", map_of(Ty::Int, Ty::Json)),
+        ("admit-tuple-value", map_of(Ty::Int, Ty::Tuple(vec![Ty::Int, Ty::Bool]))),
+        ("admit-nested-map", map_of(Ty::Int, map_of(Ty::Int, Ty::Int))),
+    ] {
+        let other = Program {
+            states: vec![("m", ty, 0), ("v", Ty::Int, 0)],
+            paths: vec!["v".into()],
+            values: vec![],
+            ops: vec![],
+            hints: None,
+        };
+        match try_sign(&other.image(e.original, &[Op::Get(0)]), &e.keys) {
+            Ok(_) => {
+                e.emit(label, &other, &[Op::Get(0)], &["v"], &world, 100_000, UNLIMITED, 2)?;
+            }
+            Err(err) => eprintln!("{label}: refused by Rust admission: {}", err.chars().take(160).collect::<String>()),
+        }
+    }
+    let image = program.image(e.original, &[Op::Get(7)]);
+    let signed = sign(&image, &e.keys);
+    let ran = run_core(&image, &e.keys, &world, 100_000, UNLIMITED);
+    for (label, path, ty) in [("open-scalar-entry", "v/00", "v"), ("open-map-base", "kb", "kb")] {
+        // A stand-in declaration only spells the opening row; the image
+        // keeps the real one.
+        let mut spelled = program.clone();
+        for s in spelled.states.iter_mut() {
+            if s.0 == ty {
+                s.1 = if path.contains('/') { map_of(Ty::Bytes, Ty::Int) } else { Ty::Int };
+                s.2 = 0;
+            }
+        }
+        let mut rows_opened = opened.clone();
+        rows_opened.retain(|p| p.split('/').next() != Some(ty));
+        rows_opened.push(path);
+        let rows = openings(&spelled, &rows_opened, &world);
+        write_case(e, &image, &signed, &rows, &[], 100_000, UNLIMITED, 5, &ran.line, label)?;
+    }
+    Ok(())
+}
+
 fn opening_contract(e: &mut Emitter<'_>) -> io::Result<()> {
     let (program, ops, world) = main_program();
     let image = program.image(e.original, &ops);

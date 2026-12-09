@@ -49,6 +49,52 @@ pub fn int_record(word: i64) -> Vec<u8> {
 pub fn bool_record(value: bool) -> Vec<u8> {
     record(Node::Leaf(Kind::Bool), Atom::Bool(value))
 }
+/// A canonical record of scalar record tag (Makoto numbering: Int 0,
+/// Decimal 1, Quantity 2, Bool 3, String 4, Bytes 5, Name 12); variant picks
+/// one of a few distinct values.
+pub fn scalar_record(tag: u8, variant: u8) -> Vec<u8> {
+    use iroha_primitives::{
+        numeric::Quantity,
+        numeric_abi::{DecimalValueV1, QuantityValueV1},
+    };
+    let envelope = |kind, bytes: &[u8]| Atom::Pointer(encode_tlv(kind, bytes).unwrap());
+    let number = ["0.5", "123.45", "7"][variant as usize % 3];
+    match tag {
+        0 => int_record([7, -3, 1 << 40][variant as usize % 3]),
+        1 => record(
+            Node::Leaf(Kind::Decimal),
+            envelope(PointerType::Decimal, &DecimalValueV1::new(number.parse().unwrap()).encode_frame().unwrap()),
+        ),
+        2 => record(
+            Node::Leaf(Kind::Quantity),
+            envelope(
+                PointerType::Quantity,
+                &QuantityValueV1::new(Quantity::from_canonical_numeric(number.parse().unwrap()).unwrap())
+                    .encode_frame()
+                    .unwrap(),
+            ),
+        ),
+        3 => bool_record(variant % 2 == 0),
+        4 => record(Node::Leaf(Kind::String), envelope(PointerType::Blob, ["雪", "", "key"][variant as usize % 3].as_bytes())),
+        5 => bytes_record(&[[0u8, 255].as_slice(), b"", b"k"][variant as usize % 3]),
+        12 => {
+            let name: iroha_model_base::name::Name = ["alpha", "beta", "gamma"][variant as usize % 3].parse().unwrap();
+            record(Node::Leaf(Kind::Name), envelope(PointerType::Name, &norito::encode_canonical(&name).unwrap()))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// The canonical map entry path: the base, a slash and the lowercase hex of
+/// the key record.
+pub fn key_path(base: &str, key: &[u8]) -> String {
+    let mut path = format!("{base}/");
+    for b in key {
+        path.push_str(&format!("{b:02x}"));
+    }
+    path
+}
+
 pub fn bytes_record(value: &[u8]) -> Vec<u8> {
     record(
         Node::Leaf(Kind::Bytes),
@@ -92,6 +138,11 @@ pub enum Op {
     Len(usize),
     /// r5 = 2 * r5 + count.
     Count(usize),
+    /// BUILD_PATH_KEY_NORITO from the Name of state s and key value k, then
+    /// GET on the built path into r5.
+    BuildGet(usize, usize),
+    /// BUILD_PATH_KEY_NORITO from state s and key value k, then SET value v.
+    BuildSet(usize, usize, usize),
 }
 
 #[derive(Clone)]
@@ -108,10 +159,20 @@ pub struct Program {
 pub fn tag_of(ty: &Ty) -> u8 {
     match ty {
         Ty::Int => 0,
+        Ty::Decimal => 1,
+        Ty::Quantity => 2,
         Ty::Bool => 3,
+        Ty::String => 4,
         Ty::Bytes => 5,
+        Ty::Name => 12,
+        Ty::StateMap { value, .. } => tag_of(value),
         _ => unreachable!(),
     }
+}
+
+/// StateMap<key, value> of two scalar types.
+pub fn map_of(key: Ty, value: Ty) -> Ty {
+    Ty::StateMap { key: Box::new(key), value: Box::new(value) }
 }
 
 /// Signed-image builder shared by every generated State program: the CNTR
@@ -153,8 +214,17 @@ impl Program {
         let packed = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
         let mut literals: Vec<Vec<u8>> = self.paths.iter().map(|p| packed(&path_payload(p))).collect();
         literals.extend(self.values.iter().map(|v| packed(v)));
+        // A program with a map declares a Name literal for every state.
+        let mapped = self.states.iter().any(|s| matches!(s.1, Ty::StateMap { .. }));
+        if mapped {
+            for (name, _, _) in &self.states {
+                let name: iroha_model_base::name::Name = name.parse().unwrap();
+                literals.push(encode_tlv(PointerType::Name, &norito::encode_canonical(&name).unwrap()).unwrap());
+            }
+        }
         let call = |n: u32| 0x62000000u32 | n;
         let p = self.paths.len() as u32;
+        let names = p + self.values.len() as u32;
         let mut words = vec![];
         for op in ops {
             match *op {
@@ -177,6 +247,26 @@ impl Program {
                     0x01050505,
                     0x0105050a,
                 ]),
+                Op::BuildGet(s, k) => {
+                    assert!(mapped);
+                    words.extend([
+                        0x340a0000 | (names + s as u32),
+                        0x340b0000 | (p + k as u32),
+                        call(SYSCALL_BUILD_PATH_KEY_NORITO),
+                        call(SYSCALL_STATE_GET),
+                        0x20050a00,
+                    ])
+                }
+                Op::BuildSet(s, k, v) => {
+                    assert!(mapped);
+                    words.extend([
+                        0x340a0000 | (names + s as u32),
+                        0x340b0000 | (p + k as u32),
+                        call(SYSCALL_BUILD_PATH_KEY_NORITO),
+                        0x340b0000 | (p + v as u32),
+                        call(SYSCALL_STATE_SET),
+                    ])
+                }
                 Op::Len(a) => words.extend([
                     0x340a0000 | a as u32,
                     call(ivm::syscalls::SYSCALL_STATE_LEN),
@@ -293,8 +383,7 @@ pub fn inventories(
     opened: &[&str],
     world: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
-    let mut names: Vec<&str> =
-        program.states.iter().map(|s| s.0).filter(|n| opened.contains(n)).collect();
+    let mut names: Vec<&str> = opened_paths(program, opened).into_iter().map(|(n, _)| n).collect();
     names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     let mut out = vec![];
     for name in names {
@@ -316,20 +405,35 @@ pub fn inventories(
     out
 }
 
+/// The opened paths that name a declared scalar or an entry of a declared
+/// map, each with the record tag of its value.
+pub fn opened_paths<'a>(program: &Program, opened: &[&'a str]) -> Vec<(&'a str, u8)> {
+    let mut out = vec![];
+    for path in opened {
+        let base = path.split('/').next().unwrap();
+        for (name, ty, tag) in &program.states {
+            let entry = matches!(ty, Ty::StateMap { .. });
+            if (*path == *name && !entry) || (base == *name && entry && path.len() > name.len()) {
+                out.push((*path, *tag));
+            }
+        }
+    }
+    out
+}
+
 pub fn openings(
     program: &Program,
     opened: &[&str],
     world: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
-    let mut names: Vec<&(&str, Ty, u8)> =
-        program.states.iter().filter(|s| opened.contains(&s.0)).collect();
+    let mut names: Vec<(&str, u8)> = opened_paths(program, opened);
     names.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut rows = vec![];
-    for (name, _, tag) in names {
+    for (name, tag) in names {
         rows.extend((name.len() as u16).to_be_bytes());
         rows.extend(name.as_bytes());
-        rows.push(*tag);
-        let value = world.get(*name).cloned().unwrap_or_default();
+        rows.push(tag);
+        let value = world.get(name).cloned().unwrap_or_default();
         rows.extend((value.len() as u32).to_be_bytes());
         rows.extend(value);
     }

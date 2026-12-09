@@ -3674,6 +3674,28 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
         };
         let access = namespace_access(&rows, first, last);
         let mut slot = state_slots::get(&slots, n);
+        let mut slash = first;
+        while slash < last && rows[slash] != 47
+            decreases last - slash
+        {
+            slash += 1;
+        }
+        if slash < last {
+            // A map entry: begin_general matches the base and the key type.
+            let based = iroha_hash::hash_range(&rows, first, slash - first);
+            slot.base = match based {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            slot.entry = true;
+            slot.key_tags = key_types(&rows, slash + 1, last);
+        } else {
+            slot.base = name;
+            slot.entry = false;
+            slot.key_tags = 0;
+        }
         slot.name = name;
         slot.physical = 68 + length;
         slot.tag = tag;
@@ -3731,6 +3753,137 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
     true
 }
 
+// Lowercase hexadecimal text of even, non-zero length.
+fn lower_hex(text: &[u8], start: usize, end: usize) -> bool {
+    if start >= end || end > text.len() || (end - start) % 2 != 0 {
+        return false;
+    }
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        let c = text[i];
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn nibble(c: u8) -> u8 {
+    if c <= 57 { c - 48 } else { c - 87 }
+}
+
+// A map key spelled as hex text against key record tag: 0 malformed
+// (NoritoInvalid), 1 a canonical key record of that type, 2 above the
+// 1,024-byte record workspace (local). CoreHost reports every key record
+// failure, a numeric envelope included, as NoritoInvalid.
+fn key_check(tag: u8, text: &[u8], start: usize, end: usize) -> u8 {
+    if !lower_hex(&text, start, end) || (end - start) / 2 > 4096 {
+        return 0;
+    }
+    let n = (end - start) / 2;
+    if n > 1024 {
+        return 2;
+    }
+    let mut key = [0u8; 1024];
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        key[i] = nibble(text[start + 2 * i]) * 16 + nibble(text[start + 2 * i + 1]);
+        i += 1;
+    }
+    let mut record = state_record::empty();
+    let parsed = state_record::decode(tag, &key, 0, n, &mut record);
+    if parsed == Check::Valid { 1 } else { 0 }
+}
+
+// The scalar record tags (Unit excluded) whose canonical record is the key
+// spelled by the hex text, as a bit set.
+fn key_types(text: &[u8], start: usize, end: usize) -> u32 {
+    let mut tags = 0u32;
+    let mut t = 0u32;
+    while t < 32
+        decreases 32 - t
+    {
+        let tag = t as u8;
+        if tag != 20
+            && contract_binding::record_type(tag)
+            && key_check(tag, &text, start, end) == 1 {
+            tags = tags | (1u32 << t);
+        }
+        t += 1;
+    }
+    tags
+}
+
+// The declared state named exactly text[start..end].
+fn declared_named(
+    image: &[u8],
+    after_interface: usize,
+    text: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<contract_binding::Declared> {
+    let declared = contract_binding::declared_count(&image, after_interface);
+    let mut j = 0usize;
+    while j < declared
+        decreases declared - j
+    {
+        let found = contract_binding::declared(&image, after_interface, j);
+        let d = match found {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let n = d.name.end - d.name.start;
+        if end - start == n {
+            let mut k = 0usize;
+            while k < n && image[d.name.start + k] == text[start + k]
+                decreases n - k
+            {
+                k += 1;
+            }
+            if k == n {
+                return Some(d);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+// Resolve a path against the declarations as CoreHost does before it reads
+// a value: 0 undeclared or malformed (NoritoInvalid), 1 a declared scalar,
+// 3 a declared map base, 4 a canonical entry of a declared map, 6 an entry
+// key above the record workspace (local Workspace).
+fn resolve_path(image: &[u8], after_interface: usize, text: &[u8], start: usize, end: usize) -> u8 {
+    let mut slash = start;
+    while slash < end && text[slash] != 47
+        decreases end - slash
+    {
+        slash += 1;
+    }
+    let found = declared_named(&image, after_interface, &text, start, slash);
+    let d = match found {
+        Some(v) => v,
+        None => {
+            return 0;
+        }
+    };
+    if slash == end {
+        return if d.map { 3u8 } else { 1u8 };
+    }
+    if !d.map {
+        return 0;
+    }
+    let checked = key_check(d.key, &text, slash + 1, end);
+    if checked == 1 { 4 } else if checked == 2 { 6 } else { 0 }
+}
+
 fn other_record(
     tag: u8,
     rows: &[u8],
@@ -3780,7 +3933,13 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Fail
             };
             let mut slot = state_slots::get(&host.general, i);
             if iroha_hash::hash_range(&image, d.name.start, d.name.end - d.name.start)
-                == Some(slot.name) {
+                == Some(slot.base) {
+                // A scalar row names a scalar; an entry row names a map
+                // whose key type its key is a canonical record of.
+                if d.map != slot.entry
+                    || (d.map && (slot.key_tags & (1u32 << (d.key as u32))) == 0) {
+                    return Failure::UndeclaredOpening;
+                }
                 if d.tag != slot.tag {
                     return Failure::OpeningType;
                 }
@@ -3802,48 +3961,6 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Fail
     state_slots::begin(&mut host.general);
     host.general_access = best;
     Failure::Clear
-}
-
-// 0: the first path segment names no declared state; 1: exactly one declared
-// scalar; 2: a declared scalar followed by a suffix.
-fn declared_path(
-    image: &[u8],
-    after_interface: usize,
-    text: &[u8],
-    start: usize,
-    end: usize,
-) -> u8 {
-    let declared = contract_binding::declared_count(&image, after_interface);
-    let mut j = 0usize;
-    while j < declared
-        decreases declared - j
-    {
-        let d = match contract_binding::declared(&image, after_interface, j) {
-            Some(v) => v,
-            None => {
-                return 0;
-            }
-        };
-        let n = d.name.end - d.name.start;
-        if end - start >= n {
-            let mut k = 0usize;
-            while k < n && image[d.name.start + k] == text[start + k]
-                decreases n - k
-            {
-                k += 1;
-            }
-            if k == n {
-                if end - start == n {
-                    return 1;
-                }
-                if text[start + n] == 47 {
-                    return 2;
-                }
-            }
-        }
-        j += 1;
-    }
-    0
 }
 
 fn load_slot(
@@ -3955,20 +4072,21 @@ fn general_call(
         None => {
             // SET and DEL check the namespace, the scoped key length and the
             // fee keys before the declaration. GET resolves the declaration
-            // before the opaque roots and the scoped key length.
-            let declared = declared_path(
-                &image,
-                host.general_interface,
-                &framed,
-                text.start,
-                text.end,
-            )
-                == 1;
+            // before the opaque roots and the scoped key length. A value
+            // call names a scalar or a map entry; COUNT may name a map base.
+            let class = resolve_path(&image, host.general_interface, &framed, text.start, text.end);
+            let declared = class == 1 || class == 4 || (number == STATE_COUNT && class == 3);
             if writing {
                 let failure = written_path_failure(&framed, text.start, text.end);
                 if failure != Failure::Clear {
                     return pointer_failure(&mut host, failure, reserved);
                 }
+            }
+            if class == 6 {
+                // The key record exceeds the workspace this crate decodes.
+                return pointer_failure(&mut host, Failure::Workspace, 0);
+            }
+            if writing {
                 if !declared {
                     return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
                 }
@@ -5248,6 +5366,21 @@ pub fn map_path(
             return pointer_failure(&mut host, Failure::DecodeError, quote);
         }
     };
+    if deployed && general_bound(&host) {
+        let general = general_map_path(
+            &framed,
+            span.start,
+            span.end,
+            record,
+            input,
+            quote,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+        );
+        return general;
+    }
     if !deployed || !host.map_ready || record.length != 88 {
         return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
     }
@@ -5269,6 +5402,84 @@ pub fn map_path(
         }
     };
     let mut envelope = [0u8; 513];
+    let tlv = pointer_abi::encode(Kind::NoritoBytes, &path, size, &mut envelope);
+    let used = match tlv {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&envelope, 0, used, quote, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(input + size as u64, true, published.value);
+    }
+    published
+}
+
+// BUILD_PATH_KEY_NORITO in general State: the base names a declared map,
+// the key is a canonical record of its key type, and the path is the base,
+// a slash and the lowercase hex of the key record.
+fn general_map_path(
+    framed: &[u8],
+    start: usize,
+    end: usize,
+    record: Value,
+    input: u64,
+    quote: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+) -> Effect {
+    let found = declared_named(&image, host.general_interface, &framed, start, end);
+    let d = match found {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+    };
+    if !d.map {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    if record.length > 1024 {
+        // A key record above the record workspace this crate decodes.
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let mut key = [0u8; 1024];
+    copy_blob(&mut key, record, &backing, &image);
+    let mut decoded = state_record::empty();
+    let parsed = state_record::decode(d.key, &key, 0, record.length, &mut decoded);
+    if parsed != Check::Valid {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+    }
+    let mut text = [0u8; 2360];
+    let n = end - start;
+    let mut i = 0usize;
+    while i < n && i < 310
+        decreases n - i
+    {
+        text[i] = framed[start + i];
+        i += 1;
+    }
+    text[n] = 47;
+    let digits = b"0123456789abcdef";
+    let mut j = 0usize;
+    while j < record.length && j < 1024
+        decreases record.length - j
+    {
+        text[n + 1 + 2 * j] = digits[(key[j] / 16) as usize];
+        text[n + 2 + 2 * j] = digits[(key[j] % 16) as usize];
+        j += 1;
+    }
+    let mut path = [0u8; 2600];
+    let encoded = state_path::encode(&text, 0, n + 1 + 2 * record.length, &mut path);
+    let size = match encoded {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
+        }
+    };
+    let mut envelope = [0u8; 2640];
     let tlv = pointer_abi::encode(Kind::NoritoBytes, &path, size, &mut envelope);
     let used = match tlv {
         Some(v) => v,
