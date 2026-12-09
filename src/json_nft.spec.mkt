@@ -1,7 +1,9 @@
 /// JSON_GET_NFT_ID accepts the exact display spelling name$domain.dataspace.
 /// The Name is canonical UTF-8. The two labels must already be lowercase
 /// ASCII DNS labels, with underscore permitted. An xn-- label needs a
-/// full IDNA round trip and defers execution. It must never be classified
+/// full IDNA round trip. Rust accepts canonical labels such as
+/// xn--bcher-kva and traps DecodeError on invalid labels such as xn--a.
+/// Both defer here with Failure::NeedsIdna, preserving PC, gas and memory. It must never be classified
 /// as a guest decoding fault on the basis of the local subset.
 pub enum NftStatus {
     Invalid,

@@ -18,6 +18,7 @@ pub fn handles(n: u32) -> bool;
 pub enum Form {
     Invalid,
     Deferred,
+    NeedsIdna,
     Corrupt,
     Missing,
     Word,

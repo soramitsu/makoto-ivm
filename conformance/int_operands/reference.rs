@@ -50,13 +50,21 @@ fn run(
     vm.set_gas_limit(gas);
     vm.load_program_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
         .unwrap();
-    let mut initial = memory.to_vec();
+    let split = reserve < memory.len();
+    let (input_bytes, memory) = if split {
+        memory.split_at(reserve)
+    } else {
+        (memory, memory)
+    };
+    let mut initial = input_bytes.to_vec();
     initial.resize(reserve, 0);
     vm.alloc_input_tlv(&initial).unwrap();
     vm.memory.set_heap_max_limit(heap_limit).unwrap();
     vm.memory.set_heap_limit(heap_limit).unwrap();
     let heap = vm
-        .alloc_heap(if memory.len() > 352 {
+        .alloc_heap(if memory.len() > 640 {
+            memory.len().next_multiple_of(8) as u64
+        } else if memory.len() > 352 {
             640
         } else if memory.len() > 320 {
             352
@@ -108,9 +116,10 @@ fn run(
     } else {
         output.extend([0; 11]);
     }
-    let mut read = vec![0; memory.len()];
+    let mut read = vec![0; input_bytes.len()];
     vm.load_bytes(Memory::INPUT_START, &mut read).unwrap();
-    assert_eq!(read, memory);
+    assert_eq!(read, input_bytes);
+    read.resize(memory.len(), 0);
     vm.load_bytes(heap, &mut read).unwrap();
     assert_eq!(read, memory);
     let input_end = vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START;
@@ -147,11 +156,16 @@ fn run(
     // Report every nonzero byte in the two mapped regions. All omitted
     // positions are zero. Original aliases and allocation padding are included.
     if json(number) || matches!(number,0x10120..=0x10130 | 0x10140..=0x10150) {
-        for (address, length) in [(Memory::INPUT_START, input_end.min(704)), (heap, heap_end)] {
+        for (address, length) in [(Memory::INPUT_START, input_end.min(4096)), (heap, heap_end)] {
             let mut region = vec![0; length as usize];
             vm.load_bytes(address, &mut region).unwrap();
             for (i, byte) in region.into_iter().enumerate() {
-                if byte != 0 {
+                let original_len = if address == heap {
+                    memory.len()
+                } else {
+                    input_bytes.len()
+                };
+                if byte != 0 && (!split || i >= original_len) {
                     output.extend([address + i as u64, u64::from(byte)]);
                 }
             }

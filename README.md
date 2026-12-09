@@ -309,8 +309,9 @@ The standalone and signed dispatchers share JSON_ENCODE, JSON_DECODE,
 JSON_OBJECT, JSON_SET_I64 and the JSON_GET_JSON, GET_NAME, GET_BLOB_HEX,
 GET_NFT_ID, GET_ASSET_DEFINITION_ID, GET_STRING, GET_BOOL, GET_INT,
 GET_DECIMAL and GET_QUANTITY selectors. NFT identifiers require the
-canonical name$domain.dataspace spelling. The current handler defers
-punycode A-labels for a full IDNA round trip.
+canonical name$domain.dataspace spelling. A punycode A-label stops with
+the local `Failure::NeedsIdna` deferral, leaving PC and gas at the call.
+Rust accepts canonical A-labels and traps DecodeError on invalid ones.
 Literal admission and runtime reopening use the same Norito frame and
 canonical JSON checks. Object keys are ordered by decoded UTF-8. A selected
 subtree retains its exact canonical bytes, including escaped controls,
@@ -364,15 +365,18 @@ with matching Iroha core and IVM builds for the signed query comparison.
 ### Typed utility calls
 
 VALUE_TO_STRING renders all six public scalar kinds from a single aligned
-word in owned HEAP. VALUE_ENCODE binds that same domain to the exact
-schema and retains the canonical atom in a return record. Both calls
+word in owned HEAP. VALUE_ENCODE binds that same domain, canonical Json,
+Blob and Single Ed25519 AccountId leaves to the exact schema and retains
+the canonical atom in a return record. Another account controller stops
+with the local `Failure::UnsupportedController` deferral. Both calls
 currently bound pointer payloads to 32 KiB. Input and output reservations
 use the same metering order as the Rust host. An underfunded 32-unit
 base traps before malformed operand headers are read. This rule also
 applies to BLOB_CONCAT and UTF8_VALIDATE.
 
 DECODE_ARGUMENT_RECORD verifies one to sixteen named Boolean fields,
-the schema hash and ordered atoms. It funds the full raw syscall quote
+the schema hash and ordered atoms. An empty field list traps DecodeError
+after the full quote, as in Rust. It funds the full raw syscall quote
 before opening either payload. Successful materialization publishes
 one contiguous public table, returns its address and width, and refunds
 unused gas. Larger and composite schemas require the general decoder.

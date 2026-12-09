@@ -173,7 +173,7 @@ pub fn reserve(record: usize, schema: usize) -> Option<u64> {
     let copies = record + 7 * (record / 39);
     Some(32 + (record + schema + copies + 8192 * 8 + 1048576) as u64)
 }
-pub fn valid_frame(bytes: &[u8], used: usize) -> bool {
+pub fn may_have_fields(bytes: &[u8], used: usize) -> bool {
     let id = SCHEMA_ID;
     let body = match frame::open_frame(&bytes, used, &id, 8) {
         Some(v) => v,
@@ -181,7 +181,17 @@ pub fn valid_frame(bytes: &[u8], used: usize) -> bool {
             return false;
         }
     };
-    body.layout == Layout::Compact
+    if body.layout != Layout::Compact {
+        return false;
+    }
+    let fields = match payload::read_field(&bytes, body.start, used, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let count = byteorder::read_uint(&bytes, fields.start, fields.end, 8, Endian::Little);
+    fields.end == used && count != None && count != Some(0)
 }
 pub fn open_schema(bytes: &[u8], used: usize) -> Option<Arguments> {
     let id = SCHEMA_ID;

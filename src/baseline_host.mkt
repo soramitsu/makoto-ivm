@@ -4118,6 +4118,9 @@ pub fn json_field(
         Form::Corrupt => {
             return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
         }
+        Form::NeedsIdna => {
+            return pointer_failure(&mut host, Failure::NeedsIdna, 0);
+        }
         Form::Deferred => {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
@@ -4599,6 +4602,9 @@ pub fn render_entry(
             return pointer_failure(&mut host, Failure::NoritoInvalid, first);
         }
     };
+    if text && entry_value::record_only(tag) {
+        return pointer_failure(&mut host, Failure::DecodeError, first);
+    }
     if tag != 3 && entry_value::pointer(tag) == None {
         if text {
             return pointer_failure(&mut host, Failure::DecodeError, first);
@@ -4679,6 +4685,9 @@ pub fn render_entry(
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
     let mut payload = [0u8; 33024];
+    if tag == 7 && !entry_value::known_controller(&bytes, size) {
+        return pointer_failure(&mut host, Failure::UnsupportedController, 0);
+    }
     let rendered = entry_value::render(text, &schema, tag, word, &bytes, size, &mut payload);
     let n = match rendered {
         Some(v) => v,
@@ -4779,7 +4788,7 @@ pub fn decode_arguments(
     let args = match argument_record::open_schema(&schema_bytes, ty.length) {
         Some(v) => v,
         None => {
-            if !argument_record::valid_frame(&schema_bytes, ty.length) {
+            if !argument_record::may_have_fields(&schema_bytes, ty.length) {
                 return pointer_failure(&mut host, Failure::DecodeError, quote);
             }
             return pointer_failure(&mut host, Failure::Workspace, 0);

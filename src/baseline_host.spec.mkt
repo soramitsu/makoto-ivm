@@ -69,6 +69,9 @@ pub enum Failure {
     AbiTypeNotAllowed,
     OutOfGas,
     Workspace,
+    // Local refusals preserve the instruction and never become guest traps.
+    NeedsIdna,
+    UnsupportedController,
     StagedOutOfGas,
     NumericFault,
     PointerAbiFault,
@@ -211,6 +214,8 @@ pub fn signature(
 ) -> Effect;
 
 /// Execute the public byte-value and pointer codec calls after pricing the instruction.
+/// BLOB_CONCAT and UTF8_VALIDATE first require the 32-unit base. Any smaller
+/// reservation is consumed before operand headers are inspected.
 /// Name decoding follows the ledger CoreHost. Transport validates every nested digest,
 /// type selector and nominal numeric frame before committing an output allocation.
 pub fn value_call(
@@ -556,6 +561,9 @@ pub fn read_balance(
     image: &[u8],
     view: &View,
 ) -> Effect;
+/// VALUE_ENCODE and VALUE_TO_STRING first require 32 units after SYSTEM. If less remains,
+/// the call consumes that remainder and traps OutOfGas without inspecting
+/// a pointer. Once funded, even the first bad operand costs the base.
 /// Quote the schema, owned table and active leaf before validating pointer
 /// contents. Failed traversal keeps only work visited up to the available
 /// budget. The final publication charge counts the rendered payload.
@@ -570,6 +578,8 @@ pub fn render_entry(
     view: &View,
 ) -> Effect;
 /// Materialize a validated Boolean argument table atomically into owned HEAP.
+/// The Rust raw decoder rejects an empty field list with DecodeError after
+/// reserving the full quote, before publishing a table or changing registers.
 pub fn decode_arguments(
     record: u64,
     schema: u64,

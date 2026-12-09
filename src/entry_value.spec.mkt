@@ -2,14 +2,24 @@ use pointer_abi::Kind;
 /// The scalar return utilities consume a canonical EntrypointValueTypeV1
 /// and one aligned, owned public HEAP word. The admitted text domain is
 /// Bool, Int, Decimal, Quantity, String and Name. The same domain supports
-/// exact single-leaf return records. Aggregate and other nominal records
-/// require a schema walker and defer to the owner.
+/// exact single-leaf return records. Records also accept canonical Json,
+/// arbitrary Blob and Single Ed25519 AccountId. These three have no
+/// VALUE_TO_STRING spelling and Rust traps DecodeError at schema decode.
+/// Rust VALUE_ENCODE also records an AccountId leaf with a multisig
+/// controller (conformance/int_operands/value_records.py pins one). Here any
+/// AccountId payload other than the 119-byte Single Ed25519 frame stops with
+/// Failure::UnsupportedController before the leaf is charged, leaving PC, gas
+/// and registers at the call. That is a local deferral, never a guest trap.
+/// Aggregate and other nominal records require a schema walker and defer to
+/// the owner.
 pub const ENCODE: u32 = 0x10050;
 pub const TEXT: u32 = 0x10053;
 pub fn handles(number: u32) -> bool;
 /// Check the schema frame before deferring a shape that needs a recursive decoder.
 pub fn framed(data: &[u8], used: usize) -> bool;
 pub fn leaf(schema: &[u8; 59]) -> Option<u8>;
+pub fn record_only(tag: u8) -> bool;
+pub fn known_controller(data: &[u8], size: usize) -> bool;
 pub fn pointer(tag: u8) -> Option<Kind>;
 /// Reopen the nominal value after funding its complete envelope. For text,
 /// write the public UTF-8 spelling. For a record, preserve the authenticated

@@ -8,7 +8,7 @@ import tempfile
 
 from compare import BASE, HERE, Row, envelope, frame, integer, runtime_rows
 from decimals import decimal
-from json_values import compact, name
+from json_values import account, compact, framed, name
 from quantities import quantity
 
 ENCODE, TEXT = 0x10050, 0x10053
@@ -52,7 +52,7 @@ def arguments(count):
 
 
 def argument_cases():
-    for count in (1, 2, 4, 6):
+    for count in (0, 1, 2, 4, 6):
         record, types = arguments(count)
         quote = 32 + len(types) + 2 * len(record) + 7 * (len(record) // 39) + 65536 + 1048576
         first, second = envelope(record, 9), envelope(types, 9)
@@ -107,6 +107,14 @@ def construction_cases():
         # 32nd enclosing array would produce a pointer JSON_ENCODE rejects.
         for wrappers in (30, 31, 32, 33):
             yield construction([array_node(1)] * wrappers + [flag], [1], base=base)
+        # 31 wrappers publish 720 and 904 byte envelopes. One more
+        # wrapper must trap before publishing anything.
+        for wrappers in (31, 32):
+            for width, bonus in ((15, 13), (21, 11)):
+                nodes = [object_node(b'k' * (width + bonus))]
+                nodes.extend([object_node(b'k' * width)] * (wrappers - 1))
+                nested = construction(nodes + [flag], [1], base=base)
+                yield replace(nested, heap=4096)
         row = construction([flag], [1], base=base)
         for gas in (0, 4, 5, 6, 19, 20, 21, 22, 36, 37, 38, *range(148, 161), 5000):
             yield replace(row, gas=gas)
@@ -180,6 +188,15 @@ def cases():
             (2, quantity(-1)),
         ]:
             yield sample(op, tag, BASE + 106, data)
+        for kind, tag, value in [
+            (5, 4, framed(b'{"a":true}')), (7, 1, account()[7:-32]),
+            (13, 6, b'\x00\xff'), (13, 6, b''),
+            (5, 4, framed(b'{')), (7, 1, b''),
+        ]:
+            row = sample(op, kind, BASE + 106, envelope(value, tag))
+            for budget in (5, 36, 37, 95, 96, 128, 218, 5000):
+                yield replace(row, gas=budget)
+            yield replace(row, memory=row.memory[:106] + envelope(value, 9))
         row = sample(op, 3)
         for malformed in [
             envelope(b'', 9), envelope(schema(255), 9), envelope(schema(3)[:-1], 9),
@@ -205,6 +222,34 @@ def cases():
                     yield replace(row, gas=5 + cost + delta)
 
 
+# Canonical framed AccountId with a two-member multisig controller (threshold 3,
+# Ed25519 seeds 21 and 22 at weights 2 and 1), produced by Rust iroha_data_model.
+MULTISIG = bytes.fromhex(
+    '4e525430000060e81473aed0a1276f1c5776d0f69c3800b3000000000000004222c24029f062f6'
+    '0201000000ad010101020300a60102000000000000004e4a210000000000000001000151011c01'
+    '3401a101a201cb0152011d01f1016b01b2014601b801de018e0179019701ce0123015c017e0176'
+    '01b2012a013d0175010301a20148011901dd018a0201004e4a2100000000000000010001d50142'
+    '010701da01190149017701dc01f4016a01db01fe01c201bc012e017501b5012d015a018a014201'
+    '18014f01ed01fd01c00100012401f001e301e801da020200')
+
+
+def check_controllers(oracle, driver, images):
+    """Rust records a multisig AccountId leaf. Makoto keeps it outside the profile."""
+    for op in (ENCODE, TEXT):
+        for ptr in (BASE + 106, HEAP + 106):
+            row = sample(op, 7, ptr, envelope(MULTISIG, 1))
+            rust = runtime_rows([oracle], [row], images)[0].split()
+            local = runtime_rows([driver], [row], images)[0].split()
+            if op == TEXT:
+                # AccountId has no text spelling. Both trap DecodeError at schema decode.
+                assert rust == local and int(rust[0]) != 0, (rust[:6], local[:6])
+                continue
+            assert int(rust[0]) == 0, rust[:6]
+            # UnsupportedController: PC, gas and registers stay at the call.
+            assert list(map(int, local[:6])) == [301, 108, row.gas, 0, *row.regs[:2]], local[:6]
+    print('4 multisig AccountId controls pinned the local refusal and Rust acceptance or trap.')
+
+
 def compare_rows(oracle, driver):
     images = {op: subprocess.check_output([oracle, str(op)], input=integer(-1))
               for op in (TEXT, ENCODE, DECODE, BUILD)}
@@ -215,6 +260,7 @@ def compare_rows(oracle, driver):
         actual = runtime_rows([driver], group, images)
         for j, (a, b) in enumerate(zip(expected, actual, strict=True)):
             assert a == b, (i + j, group[j], a[:120], b[:120])
+    check_controllers(oracle, driver, images)
     print(f'{len(rows)} Rust scalar table results, faults, gas and memory matched checked native.')
 
 

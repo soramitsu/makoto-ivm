@@ -7,13 +7,54 @@ use numeric_frame::IntBody;
 pub fn handles(number: u32) -> bool {
     number == ENCODE || number == TEXT
 }
+pub fn record_only(tag: u8) -> bool {
+    tag == 5 || tag == 7 || tag == 13
+}
+pub fn known_controller(data: &[u8], size: usize) -> bool {
+    if size < 40 || size > data.len() {
+        return true;
+    }
+    if size != 119 {
+        return false;
+    }
+    peer_id::ed25519_key(&data, 44, 119) != None
+}
+fn account(data: &[u8], size: usize) -> bool {
+    if size != 119 || size > data.len() {
+        return false;
+    }
+    let key = match peer_id::ed25519_key(&data, 44, 119) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut canonical = [0u8; 119];
+    let written = authority_account::encode(key, &mut canonical);
+    if written != Some(119) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 119
+        decreases 119 - i
+    {
+        if canonical[i] != data[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 pub fn pointer(tag: u8) -> Option<Kind> {
     match tag {
         0 => Some(Kind::Int),
         1 => Some(Kind::Decimal),
         2 => Some(Kind::Quantity),
         4 => Some(Kind::Blob),
+        5 => Some(Kind::Json),
         6 => Some(Kind::Name),
+        7 => Some(Kind::AccountId),
+        13 => Some(Kind::Blob),
         _ => None,
     }
 }
@@ -123,6 +164,7 @@ pub fn scalar(tag: u8, word: u64, data: &[u8], size: usize, out: &mut [u8]) -> O
     if size > data.len()
         || size > 32768
         || out.len() < 32768
+        || record_only(tag)
         || (tag != 3 && pointer(tag) == None) {
         return None;
     }
@@ -250,9 +292,17 @@ pub fn render(
     if size > data.len() || size > 32768 || out.len() < 33024 {
         return None;
     }
-    let valid = scalar(tag, word, &data, size, &mut out);
-    if valid == None || text {
-        return valid;
+    if record_only(tag) {
+        if text
+            || (tag == 5 && json_document::open(&data, 0, size) == None)
+            || (tag == 7 && !account(&data, size)) {
+            return None;
+        }
+    } else {
+        let valid = scalar(tag, word, &data, size, &mut out);
+        if valid == None || text {
+            return valid;
+        }
     }
     let written = record(&schema, tag, word, &data, size, &mut out);
     written

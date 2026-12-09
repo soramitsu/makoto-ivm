@@ -265,7 +265,7 @@ pub fn select(
         return match value.status {
             NftStatus::Framed => pointer(Kind::NftId, value.size),
             NftStatus::Invalid => plain(Form::Invalid, 0),
-            NftStatus::NeedsIdna => plain(Form::Deferred, 0),
+            NftStatus::NeedsIdna => plain(Form::NeedsIdna, 0),
         };
     }
     if n == GET_ASSET {

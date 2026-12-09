@@ -711,7 +711,9 @@ fn execute(
                 );
                 invoked
             };
-            if host.fault == Failure::Workspace {
+            if host.fault == Failure::Workspace
+                || host.fault == Failure::NeedsIdna
+                || host.fault == Failure::UnsupportedController {
                 return Stop::HostFault;
             }
             machine.gas -= price;

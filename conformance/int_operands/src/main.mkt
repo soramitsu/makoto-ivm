@@ -44,6 +44,23 @@ fn one() -> bool
         };
         i += 1;
     }
+    if input[9] > 640 {
+        let done = execute(input, &mut scratch_bytes(1052672), &mut scratch_bytes(1052672));
+        return done;
+    }
+    let mut bytes = [0u8; 4736];
+    let mut before = [0u8; 4736];
+    let done = execute(input, &mut bytes, &mut before);
+    done
+}
+// Ordinary rows duplicate the original into both public regions. A row
+// with reserve < size splits the wire at reserve, placing its remaining
+// bytes in HEAP. This makes an entire 1 MiB envelope addressable.
+const WINDOW: usize = 4096;
+fn execute(input: [u64; 10], bytes: &mut [u8], before: &mut [u8]) -> bool
+    uses io
+{
+    let mut i = 0usize;
     let number = input[0] as u32;
     let json = number == json_build::BUILD
         || number == argument_record::DECODE
@@ -68,36 +85,47 @@ fn one() -> bool
     } else {
         0u64
     };
-    let allocated_size = if size > 352 {
+    let split = reserve < size;
+    let input_size = if split { reserve } else { size };
+    let heap_size = if split { size - reserve } else { size };
+    let allocated_size = if heap_size > 640 {
+        (heap_size + 7) / 8 * 8
+    } else if heap_size > 352 {
         640usize
-    } else if size > 320 {
+    } else if heap_size > 320 {
         352usize
     } else {
         320usize
     };
-    if size > allocated_size
-        || reserve < size
+    if input_size > WINDOW
+        || heap_size > 1048576
         || reserve > 65536
         || heap_limit < allocated_size
-        || heap_limit > 640
+        || heap_limit > bytes.len() - WINDOW
         || (!decimal
             && !codec
             && !baseline_host::int_read_call(number)
             && !baseline_host::int_arithmetic(number)) {
         return false;
     }
-    let mut bytes = [0u8; 1344];
+
     i = 0;
     while i < size
         decreases size - i
     {
         let byte = read_byte();
-        bytes[i] = match byte {
+        let at = if split && i >= input_size { WINDOW + i - input_size } else { i };
+        bytes[at] = match byte {
             Some(v) => v,
             None => {
                 return false;
             }
         };
+        before[at] = bytes[at];
+        if !split {
+            bytes[WINDOW + i] = bytes[at];
+            before[WINDOW + i] = bytes[at];
+        }
         i += 1;
     }
     let length = read_word();
@@ -125,7 +153,7 @@ fn one() -> bool
         i += 1;
     }
     let mut layout = baseline_memory::windowed_layout(512, heap_limit, false);
-    let window = baseline_memory::add_window(&mut layout, 0x200000, 704);
+    let window = baseline_memory::add_window(&mut layout, 0x200000, WINDOW);
     let heap = baseline_memory::add_window(&mut layout, 0x100000, heap_limit);
     if !heap {
         return false;
@@ -136,7 +164,7 @@ fn one() -> bool
     let allocated = baseline_host::invoke(
         0xf0,
         allocated_size as u64,
-        10000,
+        u64::MAX,
         &mut host,
         &mut layout,
         &bytes,
@@ -144,13 +172,6 @@ fn one() -> bool
     );
     if allocated.value != 0x100000 {
         return false;
-    }
-    i = 0;
-    while i < size
-        decreases size - i
-    {
-        bytes[704 + i] = bytes[i];
-        i += 1;
     }
     let ready = baseline_host::reserve_input(&mut host, reserve);
     if !window || !ready {
@@ -167,7 +188,7 @@ fn one() -> bool
     vm.registers[15] = last;
     let registers = vm.registers;
     let mut stdout = [0u8; 0];
-    let before = bytes;
+
     let execution = baseline_run::run_image(
         &image,
         used,
@@ -192,10 +213,19 @@ fn one() -> bool
         i += 1;
     }
     i = 0;
-    while i < size
-        decreases size - i
+    while i < input_size
+        decreases input_size - i
     {
-        if bytes[i] != before[i] || bytes[704 + i] != before[704 + i] {
+        if bytes[i] != before[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < heap_size
+        decreases heap_size - i
+    {
+        if bytes[WINDOW + i] != before[WINDOW + i] {
             return false;
         }
         i += 1;
@@ -206,6 +236,10 @@ fn one() -> bool
         1u64
     } else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory {
         2u64
+    } else if stop == Stop::HostFault && host.fault == Failure::NeedsIdna {
+        300u64
+    } else if stop == Stop::HostFault && host.fault == Failure::UnsupportedController {
+        301u64
     } else if codec && stop == Stop::HostFault && host.fault == Failure::NoritoInvalid {
         3u64
     } else if codec && stop == Stop::HostFault && host.fault == Failure::DecodeError {
@@ -275,19 +309,28 @@ fn one() -> bool
             field(bytes[first + i] as u64);
             i += 1;
         }
-    } else if !json && bytes != before {
-        return false;
+    } else if !json {
+        i = 0;
+        while i < WINDOW + heap_limit
+            decreases WINDOW + heap_limit - i
+        {
+            if bytes[i] != before[i] {
+                return false;
+            }
+            i += 1;
+        }
     }
     if decimal || json {
         i = 0;
-        while i < bytes.len()
-            decreases bytes.len() - i
+        while i < WINDOW + heap_limit
+            decreases WINDOW + heap_limit - i
         {
-            if bytes[i] != 0 {
-                let address = if i < 704 {
+            let original = i < input_size || (i >= WINDOW && i < WINDOW + heap_size);
+            if bytes[i] != 0 && (!split || !original) {
+                let address = if i < WINDOW {
                     0x200000u64 + i as u64
                 } else {
-                    0x100000u64 + (i - 704) as u64
+                    0x100000u64 + (i - WINDOW) as u64
                 };
                 field(address);
                 field(bytes[i] as u64);

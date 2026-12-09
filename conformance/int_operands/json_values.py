@@ -158,8 +158,55 @@ def members():
             yield call(valid, gas=gas)
 
 
+def boundaries():
+    # The key occupies INPUT. HEAP holds the complete JSON envelope,
+    # including the 39-byte pointer overhead at the 1 MiB boundary.
+    key = name(b'b')
+    for op, limit, output_limit in ((0x10167, 32768, 65536), (0x79, 1048537, 1048537)):
+        for length in (limit - 1, limit, limit + 1):
+            if length > 1048537:
+                # HEAP is exactly 1 MiB. Prepare must reject the oversized
+                # declaration while it can still read the seven-byte header.
+                value = envelope(b'', 4, size=length)
+            else:
+                head = b'{"b":true,"z":"'
+                tail = b'"}'
+                pad = length - len(framed(head + tail))
+                while len(framed(head + b'x' * pad + tail)) > length:
+                    pad -= 1
+                wire = framed(head + b'x' * pad + tail)
+                assert len(wire) == length
+                value = envelope(wire, 4)
+            quote = 16 + length + len(key) - 39 + output_limit + 16
+            for gas in (5 + quote - 1, 5 + quote, 5 + quote + 1, 5 + quote + 4):
+                yield Row(op, gas, (0x100000, BASE, 0, 0, 0), key + value, len(key), 1048576)
+
+
+def idna_cases():
+    key = name(b'b')
+    for label, stock, local in [(b'xn--bcher-kva', 0, 300), (b'xn--a', 4, 300),
+                                        (b'xn--invalid-', 4, 4), (b'xn--caf-dma', 0, 300)]:
+        doc = envelope(framed(b'{"b":"token$' + label + b'.universal"}'), 4)
+        yield Row(0x7c, 100000, (BASE, BASE + len(doc), 0, 0, 0),
+                  doc + key, len(doc + key), 640), stock, local
+
+
+def check_idna(oracle, driver, images):
+    for row, rust_status, local_status in idna_cases():
+        rust = runtime_rows([oracle], [row], images)[0].split()
+        local = runtime_rows([driver], [row], images)[0].split()
+        assert int(rust[0]) == rust_status, rust[:6]
+        if local_status == 300:
+            assert list(map(int, local[:6])) == [300, 108, row.gas, 0, *row.regs[:2]], local[:6]
+        else:
+            assert rust == local
+    print('4 NFT IDNA controls pinned the local refusal and Rust acceptance or trap.')
+
+
+
 def cases():
     yield from members()
+    yield from boundaries()
     def row(op, data, ptr=BASE, gas=100000, reserve=None, heap=640):
         return Row(op, gas, (ptr, 19, 0, 0, 0), data,
                    len(data) if reserve is None else reserve, heap)
@@ -213,6 +260,7 @@ def check(oracle):
         for i, (rust, makoto) in enumerate(zip(expected, got, strict=True)):
             assert rust == makoto, (start+i, group[i], rust[:150], makoto[:150])
             statuses.add(int(rust.split()[0]))
+    check_idna(oracle, HERE / "target/debug/int_operand_cases", images)
     assert {0, 1, 2, 3, 4} <= statuses
     print(f'{len(rows)} Rust JSON results, fault codes, gas and original bytes matched native.')
 
