@@ -277,7 +277,13 @@ through the production `iroha_core` CoreHost (built with the
 the checked-native Makoto driver in `conformance/general_state`. It
 compares status, PC, gas, registers, retained items and bytes, the drained
 journal in order and the INPUT region. The WsvHost mock is reported as a
-diagnostic control only. `python3 conformance/prove_scalar_overlay.py
+diagnostic control only. Add `--suite order` for the State check-order cases of
+`conformance/state_order.rs`: every check of the ordered list at
+`record_call` in `src/baseline_host.spec.mkt` alone and in every pair that
+can apply to one GET, SET or DEL, single-slot and general. The generator
+predicts the first failing check from that list and reports every case where
+CoreHost disagrees, so the list is itself compared with Rust; cases where
+Makoto stops locally are pinned. `python3 conformance/prove_scalar_overlay.py
 --kamotsu PATH --state-reserve` replays the reservation proofs.
 `conformance/bench_general_state.py` times the heaviest of these calls in
 the checked Makoto build (`conformance/general_bench`) against the release

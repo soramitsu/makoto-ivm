@@ -3074,14 +3074,32 @@ fn check_scalar_path(
         }
     };
     if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(name) {
-        // CoreHost checks the namespace policy of a written path before its
-        // declaration; reads resolve the declaration first.
-        if writing
-            && (namespace_access(&framed, text.start, text.end) != 0
-                || fee_reserved(&framed, text.start, text.end)) {
-            return Failure::PermissionDenied;
+        // Reads resolve the declaration first. Writes check the namespace,
+        // the scoped key length and the consensus fee keys before it.
+        if writing {
+            let failure = written_path_failure(&framed, text.start, text.end);
+            if failure != Failure::Clear {
+                return failure;
+            }
         }
         return Failure::NoritoInvalid;
+    }
+    Failure::Clear
+}
+
+/// CoreHost checks of a written path before its declaration, in order: the
+/// namespace policy (PermissionDenied), the scoped key sc/<64 hex>/<path>
+/// within the 16,384-byte StatePath bound (NoritoInvalid) and the consensus
+/// fee keys (PermissionDenied). Clear when the declaration decides next.
+fn written_path_failure(text: &[u8], start: usize, end: usize) -> Failure {
+    if namespace_access(&text, start, end) != 0 {
+        return Failure::PermissionDenied;
+    }
+    if end - start > 16384 - 68 {
+        return Failure::NoritoInvalid;
+    }
+    if fee_reserved(&text, start, end) {
+        return Failure::PermissionDenied;
     }
     Failure::Clear
 }
@@ -3428,6 +3446,36 @@ fn fee_reserved(text: &[u8], start: usize, end: usize) -> bool {
 }
 
 #[test]
+fn written_paths_check_the_scoped_bound_between_namespace_and_fee_keys() {
+    let mut text = [120u8; 16317];
+    let fee = b"ValidationFeeRewards/";
+    let opaque = b"multisig/";
+    let mut i = 0usize;
+    while i < fee.len()
+        decreases fee.len() - i
+    {
+        text[i] = fee[i];
+        i += 1;
+    }
+    let long_fee = written_path_failure(&text, 0, 16317);
+    let edge_fee = written_path_failure(&text, 0, 16316);
+    let mut j = 0usize;
+    while j < opaque.len()
+        decreases opaque.len() - j
+    {
+        text[j] = opaque[j];
+        j += 1;
+    }
+    let long_opaque = written_path_failure(&text, 0, 16317);
+    let short = b"delta";
+    let plain = written_path_failure(&short, 0, short.len());
+    assert long_fee == Failure::NoritoInvalid
+        && edge_fee == Failure::PermissionDenied
+        && long_opaque == Failure::PermissionDenied
+        && plain == Failure::Clear;
+}
+
+#[test]
 fn fee_keys_cover_the_first_segment_only() {
     let a = b"ValidationFeeRewards";
     let b = b"ValidationFeeConversion/x/y";
@@ -3757,19 +3805,35 @@ fn general_call(
     let index = match state_slots::find(&host.general, name) {
         Some(v) => v,
         None => {
-            // GET resolves the declaration before the namespace policy.
-            // SET and DEL apply the namespace policy and the fee keys first.
-            let space_access = namespace_access(&framed, text.start, text.end);
-            let denied = space_access == 2
-                || (writing && (space_access == 1 || fee_reserved(&framed, text.start, text.end)));
-            if writing && denied {
-                return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
-            }
-            if declared_path(&image, host.general_interface, &framed, text.start, text.end) != 1 {
-                return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
-            }
-            if denied {
-                return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+            // SET and DEL check the namespace, the scoped key length and the
+            // fee keys before the declaration. GET resolves the declaration
+            // before the opaque roots and the scoped key length.
+            let declared = declared_path(
+                &image,
+                host.general_interface,
+                &framed,
+                text.start,
+                text.end,
+            )
+                == 1;
+            if writing {
+                let failure = written_path_failure(&framed, text.start, text.end);
+                if failure != Failure::Clear {
+                    return pointer_failure(&mut host, failure, reserved);
+                }
+                if !declared {
+                    return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
+                }
+            } else {
+                if !declared {
+                    return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
+                }
+                if namespace_access(&framed, text.start, text.end) == 2 {
+                    return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+                }
+                if text.end - text.start > 16384 - 68 {
+                    return pointer_failure(&mut host, Failure::NoritoInvalid, reserved);
+                }
             }
             // The World value of a declared or merely readable path is not
             // opened. The owner reruns the entry with a wider opening.

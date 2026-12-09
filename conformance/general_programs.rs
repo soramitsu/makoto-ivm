@@ -108,36 +108,44 @@ pub fn tag_of(ty: &Ty) -> u8 {
     }
 }
 
+/// Signed-image builder shared by every generated State program: the CNTR
+/// declarations and entry hints are replaced, then the literal table and the
+/// instruction words follow the original header.
+pub fn build_image(
+    original: &[u8],
+    states: &[(&str, Ty, u8)],
+    hints: Option<(Vec<String>, Vec<String>)>,
+    literals: &[Vec<u8>],
+    words: &[u32],
+) -> Vec<u8> {
+    let meta =
+        ivm::ProgramMetadata::parse_for_profile(original, IvmProfileId::BASELINE_ABI_V1).unwrap();
+    let mut cntr = meta.contract_interface.clone().unwrap();
+    cntr.states = states
+        .iter()
+        .map(|(name, ty, _)| ivm::EmbeddedStateDescriptor { name: (*name).into(), ty: ty.clone() })
+        .collect();
+    let named: Vec<String> = states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
+    let (read, write) = hints.unwrap_or((named.clone(), named));
+    cntr.entrypoints[0].read_keys = read;
+    cntr.entrypoints[0].write_keys = write;
+    let mut base = original[..meta.header_len].to_vec();
+    base.extend(cntr.encode_section());
+    base.extend(&original[meta.code_offset..]);
+    let mut all = words.to_vec();
+    all.extend(END);
+    literal_workload(&base, &all, literals)
+}
+
+pub fn path_payload(path: &str) -> Vec<u8> {
+    let path: iroha_model_base::state_path::StatePath = path.parse().unwrap();
+    norito::encode_canonical(&path).unwrap()
+}
+
 impl Program {
     pub fn image(&self, original: &[u8], ops: &[Op]) -> Vec<u8> {
-        let meta =
-            ivm::ProgramMetadata::parse_for_profile(original, IvmProfileId::BASELINE_ABI_V1)
-                .unwrap();
-        let mut cntr = meta.contract_interface.clone().unwrap();
-        cntr.states = self
-            .states
-            .iter()
-            .map(|(name, ty, _)| ivm::EmbeddedStateDescriptor {
-                name: (*name).into(),
-                ty: ty.clone(),
-            })
-            .collect();
-        let hints: Vec<String> = self.states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
-        let (read, write) = self.hints.clone().unwrap_or((hints.clone(), hints));
-        cntr.entrypoints[0].read_keys = read;
-        cntr.entrypoints[0].write_keys = write;
-        let mut base = original[..meta.header_len].to_vec();
-        base.extend(cntr.encode_section());
-        base.extend(&original[meta.code_offset..]);
         let packed = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
-        let mut literals: Vec<Vec<u8>> = self
-            .paths
-            .iter()
-            .map(|p| {
-                let path: iroha_model_base::state_path::StatePath = p.parse().unwrap();
-                packed(&norito::encode_canonical(&path).unwrap())
-            })
-            .collect();
+        let mut literals: Vec<Vec<u8>> = self.paths.iter().map(|p| packed(&path_payload(p))).collect();
         literals.extend(self.values.iter().map(|v| packed(v)));
         let call = |n: u32| 0x62000000u32 | n;
         let p = self.paths.len() as u32;
@@ -153,8 +161,7 @@ impl Program {
                 Op::Del(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_DEL)]),
             }
         }
-        words.extend(END);
-        literal_workload(&base, &words, &literals)
+        build_image(original, &self.states, self.hints.clone(), &literals, &words)
     }
 }
 
@@ -165,8 +172,13 @@ pub struct Signed {
 }
 
 pub fn sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
+    try_sign(image, keys).unwrap_or_else(|e| panic!("artifact refused: {e}"))
+}
+
+/// Sign an image, or report why Rust refuses the artifact.
+pub fn try_sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Result<Signed, String> {
     let verified = ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
-        .unwrap_or_else(|e| panic!("artifact refused: {e:?}"));
+        .map_err(|e| format!("{e:?}"))?;
     let budget = iroha_allocation::AllocationBudget::new(10_485_760);
     let _scratch = budget.try_reserve_bytes(8_388_608).unwrap();
     let ctx = norito::core::DecodeBudgetContext::try_new_owned(
@@ -178,11 +190,11 @@ pub fn sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
     let frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
     let prov = signed.provenance.as_ref().unwrap();
     prov.signature.verify(&prov.signer, &frame).unwrap();
-    Signed {
+    Ok(Signed {
         frame,
         public: prov.signer.to_bytes().1.to_vec(),
         signature: prov.signature.payload().to_vec(),
-    }
+    })
 }
 
 

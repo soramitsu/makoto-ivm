@@ -335,15 +335,15 @@ fn run_one(
 fn main() -> u8
     uses io
 {
-    run_cases(&mut scratch_bytes(65536))
+    run_cases(&mut scratch_bytes(1048576))
 }
 
 fn run_cases(image: &mut [u8]) -> u8
     uses io
 {
     let mut count: u64 = 0;
-    while count < 4096
-        decreases 4096 - count
+    while count < 65536
+        decreases 65536 - count
     {
         let length = number();
         if length == 0 {

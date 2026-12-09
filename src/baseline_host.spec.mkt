@@ -418,12 +418,60 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 /// the exact returned length. Absence returns zero. A present GET publishes a
 /// fresh NoritoBytes pointer. Mutations keep the argument registers intact.
 /// A verified path can reach only its signed, address-scoped declaration.
-/// Another path traps NoritoInvalid, except that SET and DEL of a path under
-/// an opaque or read-only system root, or whose first segment is
-/// ValidationFeeRewards or ValidationFeeConversion, trap PermissionDenied
-/// first, as CoreHost checks the namespace of a written path and then the
-/// consensus fee keys before its declaration. A declared state with such a
-/// name is readable and never writable.
+///
+/// State check order. Every check that can stop STATE_SET, STATE_DEL or
+/// STATE_GET, single-slot or general, in iroha_core CoreHost order
+/// (prepare_syscall, then the STATE_* handler). conformance/state_order.rs
+/// generates each variant alone and every pair of variants that can apply to
+/// one call, predicts the first failing check from this list, and compares
+/// with CoreHost. A prepare failure (P) charges nothing. A handler failure
+/// charges the quote (GET: all gas reserved). Points marked local are
+/// Makoto's own and never guest-visible.
+/// SET:
+///   local: the owner opening is refused (bind_states, bind_record), or the
+///     entry is not admitted; both stop before execution.
+///   1 P. The path TLV is not NoritoBytes: NoritoInvalid.
+///   2 P. The path payload exceeds 16,439 bytes: NoritoInvalid.
+///   3 P. The value TLV is not NoritoBytes: NoritoInvalid.
+///   4 P. The value payload exceeds 524,288 bytes: NoritoInvalid.
+///   5 P. Gas is below 16 + path + value: OutOfGas.
+///   6. The path envelope digest is wrong (pointer ABI).
+///   7. The path is not a canonical StatePath: DecodeError.
+///   8. The logical path is under an opaque or read-only system root
+///      (contract_state_namespace_access): PermissionDenied.
+///   9. The scoped key sc/<64 hex>/<path> exceeds the 16,384-byte StatePath
+///      bound, so the path exceeds 16,316 bytes: NoritoInvalid.
+///   10. Native multisig, escrow-scope and SoraFS reserve keys
+///      (validate_reserve_durable_state_path) and retail fee keys: never
+///      reached, as every scoped key starts with sc/<64 hex>/.
+///   11. Validation fee keys: the first segment is ValidationFeeRewards or
+///      ValidationFeeConversion (is_consensus_fee_state_key):
+///      PermissionDenied.
+///   12. Declaration: the first segment must name exactly one declared
+///      scalar with no suffix: NoritoInvalid.
+///   local: the declared state is not opened: UnopenedState, no charge.
+///   13. The value envelope digest is wrong (pointer ABI).
+///   local: a record above 1,024 bytes: Workspace, no charge. Unit and
+///      Boolean first check their fixed encoded length (DecodeError).
+///   14. The value is not a canonical record of the declared type:
+///      DecodeError (NoritoInvalid for a non-canonical frame).
+///   15. A first touch of the state needs one output item:
+///      HostOutputItemsExceeded.
+///   16. The byte delta of state_reserve: HostOutputBytesExceeded.
+/// DEL: SET without 3, 4, 13, 14 and the record size.
+/// GET: local points as SET; 1, 2; 5 with the quote 16 + path; 6, 7, 12;
+///   8 for opaque roots only; 9; local: not opened; then 17: gas below
+///   16 + path + stored length against everything reserved: OutOfGas,
+///   charging all reserved gas; 18: the stored value is not a record of the
+///   declared type: DecodeError, charging all reserved gas.
+/// Entry hints never stop a call. CoreHost does not consult them while it
+/// runs, and Rust refuses at artifact verification an entry whose complete
+/// hints under-report a reachable StateWrite, so the single-slot and general
+/// write gates on hint access are never reached by an artifact Rust accepts.
+/// Literal envelope digests are checked at artifact verification (Rust
+/// refuses the artifact), so 6 and 13 are reached only by guest-built
+/// pointers. Prepass access logging (with_access_logging) also reserves
+/// output for each logged key; consensus execution runs without it.
 pub fn record_call(
     number: u32,
     pointer: u64,
@@ -481,15 +529,9 @@ pub fn scan(
 /// slots of the bound deployed address; see the implementation for the row
 /// layout. The slots replace the single scalar opening for this address, so
 /// STATE_HAS, STATE_LEN, STATE_COUNT, STATE_SCAN and map paths stay refused
-/// before execution. GET, SET and DEL follow iroha_core CoreHost. After path
-/// decoding (DecodeError), SET and DEL check the namespace policy of the
-/// logical path (PermissionDenied for opaque and read-only system roots),
-/// then the consensus fee keys (PermissionDenied when the first segment is
-/// ValidationFeeRewards or ValidationFeeConversion) and then the CNTR
-/// declaration of its first segment (NoritoInvalid when it names no declared
-/// state, or a declared scalar followed by a suffix). GET checks the
-/// declaration first and then the opaque roots. Writes then check the value
-/// against the declared record type and reserve as state_reserve says. The
+/// before execution. GET, SET and DEL follow iroha_core CoreHost in the
+/// State check order stated at record_call. Writes reserve as state_reserve
+/// says. The
 /// entry hints decide admission only: any state hint admits GET and a write
 /// hint admits SET and DEL, after which every opened declared state is
 /// readable and writable, as CoreHost does not consult hints per state.

@@ -8,6 +8,7 @@
 //! argv[1]: one expected result line per case.
 use iroha_core::smartcontracts::ivm::host::{CoreHost, HostOutputLimits};
 mod general_programs;
+mod state_order;
 use general_programs::*;
 use ivm::{EmbeddedStateType as Ty, IvmProfileId, Memory, VMError, VmTrap};
 use std::collections::BTreeMap;
@@ -80,9 +81,13 @@ fn run_core(
     vm.memory.set_heap_max_limit(256).unwrap();
     vm.memory.set_heap_limit(256).unwrap();
     vm.set_gas_limit(gas);
-    vm.load_program_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
-        .unwrap();
-    vm.select_entrypoint("run").unwrap();
+    if let Err(error) = vm
+        .load_program_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
+        .and_then(|()| vm.select_entrypoint("run"))
+    {
+        eprintln!("CoreHost refuses to load: {error:?}");
+        return Ran { line: "990 - - - - - - - - -".into(), status: 990, remaining: gas, items: 0, bytes: 0 };
+    }
     let status = status_of(vm.run());
     let mut input = vec![0; 4096];
     vm.load_bytes(Memory::INPUT_START, &mut input).unwrap();
@@ -204,28 +209,45 @@ impl Emitter<'_> {
             }
         }
         let rows = openings(program, opened, world);
-        let hash = ivm::contract_code_hash(&image);
-        for f in [
-            image.len() as u64,
-            signed.frame.len() as u64,
-            gas,
-            limits.0,
-            limits.1,
-            rows.len() as u64,
-            kind,
-        ] {
-            self.out.write_all(&f.to_le_bytes())?;
-        }
-        for v in [&image, &signed.frame, &signed.public, &signed.signature, &hash.as_ref().to_vec(), &rows] {
-            self.out.write_all(v)?;
-        }
-        if kind != 0 {
-            self.pinned.push(format!("{label} gas {gas}: Rust {}", ran.line));
-        }
-        let _ = writeln!(self.expected, "{kind} {}", ran.line);
-        self.cases += 1;
+        write_case(self, &image, &signed, &rows, gas, limits, kind, &ran.line, label)?;
         Ok(ran)
     }
+}
+
+/// Append one case to the driver stream and its CoreHost line to the
+/// expected file.
+fn write_case(
+    e: &mut Emitter<'_>,
+    image: &[u8],
+    signed: &Signed,
+    rows: &[u8],
+    gas: u64,
+    limits: (u64, u64),
+    kind: u64,
+    line: &str,
+    label: &str,
+) -> io::Result<()> {
+    let hash = ivm::contract_code_hash(image);
+    for f in [
+        image.len() as u64,
+        signed.frame.len() as u64,
+        gas,
+        limits.0,
+        limits.1,
+        rows.len() as u64,
+        kind,
+    ] {
+        e.out.write_all(&f.to_le_bytes())?;
+    }
+    for v in [image, signed.frame.as_slice(), signed.public.as_slice(), signed.signature.as_slice(), hash.as_ref(), rows] {
+        e.out.write_all(v)?;
+    }
+    if kind != 0 {
+        e.pinned.push(format!("{label} gas {gas}: Rust {line}"));
+    }
+    let _ = writeln!(e.expected, "{kind} {line}");
+    e.cases += 1;
+    Ok(())
 }
 
 fn main() -> io::Result<()> {
@@ -246,6 +268,28 @@ fn main() -> io::Result<()> {
         mock_differ: vec![],
         pinned: vec![],
     };
+
+    if std::env::args().nth(2).as_deref() == Some("order") {
+        let totals = state_order::emit(&mut e)?;
+        e.out.write_all(&0u64.to_le_bytes())?;
+        std::fs::write(&expected_path, &e.expected)?;
+        let labels = std::path::Path::new(&expected_path).with_extension("labels");
+        std::fs::write(labels, totals.labels.join("\n") + "\n")?;
+        eprintln!(
+            "check-order cases: {} generated, {} refused by Rust admission, {} where CoreHost differs from the predicted first check",
+            totals.cases,
+            totals.refused_by_rust,
+            totals.order_mismatches.len()
+        );
+        for line in &totals.order_mismatches {
+            eprintln!("  order {line}");
+        }
+        for line in &e.pinned {
+            eprintln!("pinned {line}");
+        }
+        eprintln!("{}", e.cases);
+        return Ok(());
+    }
 
     // Three declared states. CNTR order is not path order: publication must
     // follow the overlay's byte order alpha, beta, gamma.
