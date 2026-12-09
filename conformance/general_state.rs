@@ -219,7 +219,8 @@ impl Emitter<'_> {
             }
         }
         let rows = openings(program, opened, world);
-        write_case(self, &image, &signed, &rows, gas, limits, kind, &ran.line, label)?;
+        let prefixes = inventories(program, opened, world);
+        write_case(self, &image, &signed, &rows, &prefixes, gas, limits, kind, &ran.line, label)?;
         Ok(ran)
     }
 }
@@ -231,6 +232,7 @@ fn write_case(
     image: &[u8],
     signed: &Signed,
     rows: &[u8],
+    prefixes: &[u8],
     gas: u64,
     limits: (u64, u64),
     kind: u64,
@@ -246,10 +248,11 @@ fn write_case(
         limits.1,
         rows.len() as u64,
         kind,
+        prefixes.len() as u64,
     ] {
         e.out.write_all(&f.to_le_bytes())?;
     }
-    for v in [image, signed.frame.as_slice(), signed.public.as_slice(), signed.signature.as_slice(), hash.as_ref(), rows] {
+    for v in [image, signed.frame.as_slice(), signed.public.as_slice(), signed.signature.as_slice(), hash.as_ref(), rows, prefixes] {
         e.out.write_all(v)?;
     }
     if kind != 0 {
@@ -303,9 +306,9 @@ fn main() -> io::Result<()> {
     if suite == "order" || suite == "order-query" {
         use state_order::Call;
         let calls: &[Call] = if suite == "order" {
-            &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len]
+            &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len, Call::Count]
         } else {
-            &[Call::Has, Call::Len]
+            &[Call::Has, Call::Len, Call::Count]
         };
         let totals = state_order::emit(&mut e, calls)?;
         e.out.write_all(&0u64.to_le_bytes())?;
@@ -423,6 +426,36 @@ fn main() -> io::Result<()> {
     ] {
         e.emit(label, &program, &ops, &all, &world, 100_000, UNLIMITED, 0)?;
     }
+    // COUNT on declared scalars whose paths share a text prefix: the bound
+    // inventories, the exact key and other opened slots as written in the run.
+    let counted = Program {
+        states: vec![("a", Ty::Int, 0), ("ab", Ty::Bool, 3), ("abc", Ty::Bytes, 5)],
+        paths: ["a", "ab", "abc", "azz", "a/x"].iter().map(|s| s.to_string()).collect(),
+        values: vec![int_record(1), bool_record(true), bytes_record(&[1, 2])],
+        ops: vec![],
+        hints: None,
+    };
+    let mut count_world = BTreeMap::new();
+    count_world.insert("a".to_owned(), int_record(3));
+    count_world.insert("ab".to_owned(), bool_record(false));
+    count_world.insert("a/x".to_owned(), bytes_record(&[9]));
+    count_world.insert("azz".to_owned(), bytes_record(&[8]));
+    let three = ["a", "ab", "abc"];
+    for (label, ops) in [
+        ("count-world", vec![Op::Count(0), Op::Count(1), Op::Count(2)]),
+        ("count-after-del-other", vec![Op::Del(1), Op::Count(0), Op::Count(1)]),
+        ("count-after-set-unseen", vec![Op::Set(2, 2), Op::Count(0), Op::Count(1), Op::Count(2)]),
+        ("count-after-del-exact", vec![Op::Del(0), Op::Count(0), Op::Set(0, 0), Op::Count(0)]),
+        ("count-undeclared", vec![Op::Count(3)]),
+        ("count-descendant-path", vec![Op::Count(4)]),
+        ("count-then-trap", vec![Op::Set(2, 2), Op::Count(0), Op::Count(3)]),
+    ] {
+        e.emit(label, &counted, &ops, &three, &count_world, 100_000, UNLIMITED, 0)?;
+    }
+    let mut sparse = BTreeMap::new();
+    sparse.insert("abc".to_owned(), bytes_record(&[7]));
+    e.emit("count-sparse", &counted, &[Op::Count(0), Op::Set(0, 0), Op::Del(2), Op::Count(0), Op::Count(1)], &three, &sparse, 100_000, UNLIMITED, 0)?;
+    e.emit("count-unopened", &counted, &[Op::Count(2)], &["a", "ab"], &count_world, 100_000, UNLIMITED, 1)?;
     let read_only = Program { hints: Some((vec!["state:alpha".into()], vec![])), ..program.clone() };
     e.emit("has-len-read-hints", &read_only, &[Op::Has(0), Op::Len(2)], &all, &world, 100_000, UNLIMITED, 0)?;
     e.emit("has-unopened", &program, &[Op::Has(2)], &["alpha", "beta"], &world, 100_000, UNLIMITED, 1)?;
@@ -601,7 +634,48 @@ fn opening_contract(e: &mut Emitter<'_>) -> io::Result<()> {
     ];
     for (label, rows, kind) in cases {
         eprintln!("contract {label}: CoreHost {}", ran.line.split(' ').take(3).collect::<Vec<_>>().join(" "));
-        write_case(e, &image, &signed, &rows, 100_000, UNLIMITED, kind, &ran.line, label)?;
+        write_case(e, &image, &signed, &rows, &[], 100_000, UNLIMITED, kind, &ran.line, label)?;
+    }
+    // bind_state_prefix refuses an inventory that disagrees with the
+    // openings (kind 3, 902); the intact inventory runs and is compared.
+    let counted = Program {
+        states: vec![("a", Ty::Int, 0), ("ab", Ty::Bool, 3)],
+        paths: vec!["a".into(), "ab".into()],
+        values: vec![],
+        ops: vec![],
+        hints: None,
+    };
+    let mut world = BTreeMap::new();
+    world.insert("a".to_owned(), int_record(3));
+    world.insert("ab".to_owned(), bool_record(false));
+    let image = counted.image(e.original, &[Op::Count(0), Op::Count(1)]);
+    let signed = sign(&image, &e.keys);
+    let ran = run_core(&image, &e.keys, &world, 100_000, UNLIMITED);
+    let rows = openings(&counted, &["a", "ab"], &world);
+    let inventory = |name: &str, entries: &[(u8, &str)]| {
+        let mut r = vec![];
+        for (live, key) in entries {
+            r.push(*live);
+            r.extend((key.len() as u16).to_be_bytes());
+            r.extend(key.as_bytes());
+        }
+        let mut out = (name.len() as u16).to_be_bytes().to_vec();
+        out.extend(name.as_bytes());
+        out.extend((r.len() as u32).to_be_bytes());
+        out.extend(r);
+        out
+    };
+    for (label, prefixes, kind) in [
+        ("inventory-intact", [inventory("a", &[(1, "a"), (1, "ab")]), inventory("ab", &[(1, "ab")])].concat(), 0),
+        ("inventory-missing-live-slot", inventory("a", &[(1, "a")]), 3),
+        ("inventory-slot-as-tombstone", inventory("a", &[(1, "a"), (0, "ab")]), 3),
+        ("inventory-missing-exact", inventory("a", &[(1, "ab")]), 3),
+        ("inventory-unopened-name", inventory("b", &[]), 3),
+        ("inventory-twice", [inventory("a", &[(1, "a"), (1, "ab")]), inventory("ab", &[(1, "ab")]), inventory("ab", &[(1, "ab")])].concat(), 0),
+        ("inventory-withheld-for-count", inventory("ab", &[(1, "ab")]), 1),
+    ] {
+        eprintln!("contract {label}: CoreHost {}", ran.line.split(' ').take(3).collect::<Vec<_>>().join(" "));
+        write_case(e, &image, &signed, &rows, &prefixes, 100_000, UNLIMITED, kind, &ran.line, label)?;
     }
     Ok(())
 }
@@ -640,7 +714,8 @@ fn traps(e: &mut Emitter<'_>) -> io::Result<()> {
             }
         };
         let rows = rows_of(program);
-        write_case(e, image, &signed, &rows, gas, UNLIMITED, kind, &ran.line, label)?;
+        let prefixes = inventories(program, &all, &world);
+        write_case(e, image, &signed, &rows, &prefixes, gas, UNLIMITED, kind, &ran.line, label)?;
         Ok(Some(ran))
     };
     let patched = |image: &[u8], zk: bool, cycles: u64| {

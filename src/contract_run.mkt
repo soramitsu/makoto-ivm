@@ -76,7 +76,9 @@ fn body(
                 || (record != BoolAccess::Unavailable && n == baseline_host::STATE_GET)
                 || (general
                     && record != BoolAccess::Unavailable
-                    && (n == baseline_host::STATE_HAS || n == baseline_host::STATE_LEN))
+                    && (n == baseline_host::STATE_HAS
+                        || n == baseline_host::STATE_LEN
+                        || n == baseline_host::STATE_COUNT))
                 || (record == BoolAccess::Write
                     && (n == baseline_host::STATE_SET || n == baseline_host::STATE_DEL));
             if n == balance_read::GET_ACCOUNT_BALANCE && !balances {

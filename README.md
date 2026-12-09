@@ -267,7 +267,8 @@ any trap discards every slot. After a protected return, iterate
 `general_count`, `general_changed` and `write_general` to publish the
 touched rows and tombstones in iroha_core overlay order. A declared state
 that was not opened stops with the local `Failure::UnopenedState` before any
-charge; open it and run again. HAS and LEN run on the slots. COUNT, SCAN, maps and nested calls
+charge; open it and run again. HAS, LEN and COUNT run on the slots (COUNT
+with the text-prefix inventory from `bind_state_prefix`). SCAN, maps and nested calls
 remain outside this profile.
 
 `python3 conformance/compare_general_state.py --iroha RUST --ivm-rlib IVM_RLIB
@@ -280,8 +281,8 @@ journal in order and the INPUT region. The WsvHost mock is reported as a
 diagnostic control only. Add `--suite order` for the State check-order cases of
 `conformance/state_order.rs`: every check of the ordered list at
 `record_call` in `src/baseline_host.spec.mkt` alone and in every pair that
-can apply to one GET, SET, DEL, HAS or LEN, single-slot and general
-(`--suite order-query` runs only HAS and LEN). The generator
+can apply to one GET, SET, DEL, HAS, LEN or COUNT, single-slot and general
+(`--suite order-query` runs only HAS, LEN and COUNT). The generator
 predicts the first failing check from that list and reports every case where
 CoreHost disagrees, so the list is itself compared with Rust; cases where
 Makoto stops locally are pinned. `--suite traps` compares the cycle bound

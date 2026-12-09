@@ -198,6 +198,58 @@ fn journal(host: &baseline_host::State, rows: &[u8], size: usize)
     }
 }
 
+// Bind each supplied text-prefix inventory: u16 name length, name, u32 row
+// length, rows.
+fn bind_prefixes(host: &mut baseline_host::State, data: &[u8], size: usize) -> bool {
+    let mut at = 0usize;
+    while at < size
+        decreases size - at
+    {
+        if size - at < 2 {
+            return false;
+        }
+        let n = (data[at] as usize) * 256 + data[at + 1] as usize;
+        let name = at + 2;
+        if size - name < n + 4 {
+            return false;
+        }
+        let r = name + n;
+        let length = ((data[r] as usize) << 24)
+            + ((data[r + 1] as usize) << 16)
+            + ((data[r + 2] as usize) << 8)
+            + data[r + 3] as usize;
+        let first = r + 4;
+        if size - first < length {
+            return false;
+        }
+        let mut label = [0u8; 256];
+        let mut rows = [0u8; 4096];
+        if n > 256 || length > 4096 {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < n
+            decreases n - i
+        {
+            label[i] = data[name + i];
+            i += 1;
+        }
+        i = 0;
+        while i < length
+            decreases length - i
+        {
+            rows[i] = data[first + i];
+            i += 1;
+        }
+        let bound = baseline_host::bind_state_prefix(&mut host, &label, n, &rows, length);
+        if !bound {
+            return false;
+        }
+        at = first + length;
+    }
+    true
+}
+
 fn record_length(rows: &[u8], last: usize) -> usize {
     if last + 5 > rows.len() {
         return 0;
@@ -234,6 +286,8 @@ fn run_one(
     hash: &[u8; 32],
     rows: &[u8],
     rows_length: usize,
+    prefixes: &[u8],
+    prefix_length: usize,
     gas: u64,
     items: u64,
     bytes: u64,
@@ -282,7 +336,8 @@ fn run_one(
         opened = scalar && record;
     } else {
         let general = baseline_host::bind_states(&mut host, scope, &rows, rows_length);
-        opened = general;
+        let inventories = bind_prefixes(&mut host, &prefixes, prefix_length);
+        opened = general && inventories;
     }
     if !named {
         return false;
@@ -405,6 +460,7 @@ fn run_cases(image: &mut [u8]) -> u8
         let bytes = number();
         let rows_length = number();
         let kind = number();
+        let prefix_length = number();
         let mut frame = [0u8; 4096];
         let mut key = [0u8; 32];
         let mut sig = [0u8; 64];
@@ -416,7 +472,9 @@ fn run_cases(image: &mut [u8]) -> u8
         let e = fill(&mut sig, 64);
         let f = fill(&mut hash, 32);
         let g = fill(&mut rows, rows_length as usize);
-        if !a || !b || !d || !e || !f || !g {
+        let mut prefixes = [0u8; 16384];
+        let h = fill(&mut prefixes, prefix_length as usize);
+        if !a || !b || !d || !e || !f || !g || !h {
             return 2;
         }
         let ok = run_one(
@@ -429,6 +487,8 @@ fn run_cases(image: &mut [u8]) -> u8
             &hash,
             &rows,
             rows_length as usize,
+            &prefixes,
+            prefix_length as usize,
             gas,
             items,
             bytes,

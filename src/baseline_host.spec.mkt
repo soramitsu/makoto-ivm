@@ -521,6 +521,16 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 ///   writes r10 = 1 when a value is stored (a record of another type
 ///   included), else 0. LEN writes r10 = the stored payload length and r11 =
 ///   1, or 0 and 0 when absent.
+/// COUNT (general State): HAS without 8: keys in opaque namespaces are not
+///   visible, so they are skipped rather than refused. It reserves
+///   everything available after the quote. Local: the slot or its
+///   text-prefix inventory (bind_state_prefix) is not opened. Then the work
+///   is one plus the physical length (68 + logical) of every visible key
+///   whose logical text starts with the path text and that the inventory
+///   lists (live or tombstone) or the invocation wrote (a deletion still
+///   counts as work); work above the reserve less the quote is OutOfGas,
+///   charging all reserved gas. r10 = the live exact key and live slash
+///   descendants. Charge: 16 + path + work.
 /// GET: local points as SET; 1, 2; 5 with the quote 16 + path; 6, 7, 12;
 ///   8 for opaque roots only; 9; local: not opened; then 17: gas below
 ///   16 + path + stored length against everything reserved: OutOfGas,
@@ -592,10 +602,10 @@ pub fn scan(
 /// General contract State (state_slots). Open two to eight declared scalar
 /// slots of the bound deployed address; see the implementation for the row
 /// layout. The slots replace the single scalar opening for this address, so
-/// STATE_COUNT, STATE_SCAN and map paths stay refused before execution. GET,
-/// SET, DEL, HAS and LEN follow iroha_core CoreHost in the State check order
-/// stated at record_call, and HAS and LEN see the invocation's own writes.
-/// HAS and LEN are admitted by any state hint, like GET. Writes reserve as state_reserve
+/// STATE_SCAN and map paths stay refused before execution. GET, SET, DEL,
+/// HAS, LEN and COUNT follow iroha_core CoreHost in the State check order
+/// stated at record_call, and the reads see the invocation's own writes.
+/// HAS, LEN and COUNT are admitted by any state hint, like GET. Writes reserve as state_reserve
 /// says. The
 /// entry hints decide admission only: any state hint admits GET and a write
 /// hint admits SET and DEL, after which every opened declared state is
@@ -631,6 +641,18 @@ pub fn scan(
 ///    result: open the missing declared states and run again; never commit it
 ///    as a trap. Its slots are restored and nothing is published (rule 5).
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
+/// Bind the complete visible text-prefix inventory (state_candidates rows) of
+/// one opened general slot's logical path, after bind_states and before the
+/// run, for STATE_COUNT on that path. The inventory must agree with the
+/// opening of that slot and of every opened slot it lists, and list every
+/// live opened slot under the path. A failure leaves the slot without one.
+pub fn bind_state_prefix(
+    host: &mut State,
+    name: &[u8],
+    used: usize,
+    rows: &[u8],
+    size: usize,
+) -> bool;
 /// True after begin_scalar refused a general binding (rules 2 and 4); fault
 /// names the violation.
 pub fn opening_refused(host: &State) -> bool;

@@ -40,6 +40,16 @@ pub struct Slot {
     /// counts as present for writes; GET traps DecodeError while the slot is
     /// untouched, as CoreHost does when it decodes the stored value.
     pub foreign: bool,
+    /// Opened slots (bit j) whose logical path has this slot's path as a
+    /// text prefix, and the subset that continues with a slash.
+    pub under: u8,
+    pub nested: u8,
+    /// The complete visible text-prefix inventory of this path for
+    /// STATE_COUNT (bind_state_prefix), and which slots of under appear in
+    /// it, live or as tombstones, and live.
+    pub prefix: state_candidates::Prefix,
+    pub seen: u8,
+    pub seen_live: u8,
 }
 
 /// Arrays hold scalars only, so the eight slots are separate fields.

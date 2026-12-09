@@ -90,6 +90,8 @@ pub enum Op {
     Has(usize),
     /// r5 = 2 * r5 + length + presence.
     Len(usize),
+    /// r5 = 2 * r5 + count.
+    Count(usize),
 }
 
 #[derive(Clone)]
@@ -166,6 +168,12 @@ impl Program {
                 Op::Has(a) => words.extend([
                     0x340a0000 | a as u32,
                     call(ivm::syscalls::SYSCALL_STATE_HAS),
+                    0x01050505,
+                    0x0105050a,
+                ]),
+                Op::Count(a) => words.extend([
+                    0x340a0000 | a as u32,
+                    call(ivm::syscalls::SYSCALL_STATE_COUNT),
                     0x01050505,
                     0x0105050a,
                 ]),
@@ -259,6 +267,55 @@ pub fn main_program() -> (Program, Vec<Op>, std::collections::BTreeMap<String, V
 }
 
 /// Owner opening rows for the Makoto driver: sorted logical paths.
+/// Logical keys that iroha_core keeps in opaque system namespaces.
+pub fn opaque_key(key: &str) -> bool {
+    key == "multisig"
+        || key.starts_with("multisig/")
+        || key == "sc"
+        || key.starts_with("sc/")
+        || key == "merge_lane_frontier_v1"
+        || key.starts_with("merge_lane_frontier_v1_")
+        || key == "sorafs/provider_admission"
+        || key.starts_with("sorafs/provider_admission/")
+        || key.starts_with("sorafs/provider_admission_")
+        || key == "sorafs_final_promotion_authority_v1"
+        || key.starts_with("sorafs_final_promotion_authority_v1/")
+        || key.starts_with("sorafs_final_promotion_authority_v1_")
+}
+
+/// The complete text-prefix inventory of each opened state, for
+/// baseline_host::bind_state_prefix: per state, a big-endian u16 name length,
+/// the name, a big-endian u32 row length and the state_candidates rows (live
+/// flag, big-endian u16 length, logical path) of every World key that starts
+/// with the name, in byte order.
+pub fn inventories(
+    program: &Program,
+    opened: &[&str],
+    world: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    let mut names: Vec<&str> =
+        program.states.iter().map(|s| s.0).filter(|n| opened.contains(n)).collect();
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut out = vec![];
+    for name in names {
+        // Keys in opaque system namespaces are not visible to STATE_COUNT.
+        let mut keys: Vec<&String> =
+            world.keys().filter(|k| k.starts_with(name) && !opaque_key(k)).collect();
+        keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        let mut rows = vec![];
+        for k in keys {
+            rows.push(1);
+            rows.extend((k.len() as u16).to_be_bytes());
+            rows.extend(k.as_bytes());
+        }
+        out.extend((name.len() as u16).to_be_bytes());
+        out.extend(name.as_bytes());
+        out.extend((rows.len() as u32).to_be_bytes());
+        out.extend(rows);
+    }
+    out
+}
+
 pub fn openings(
     program: &Program,
     opened: &[&str],

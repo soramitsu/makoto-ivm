@@ -12,6 +12,11 @@ fn empty_slot() -> Slot {
         current: state_record::empty(),
         journal: scalar_overlay::start(Cell::Missing),
         foreign: false,
+        under: 0,
+        nested: 0,
+        prefix: state_candidates::unavailable(),
+        seen: 0,
+        seen_live: 0,
     }
 }
 

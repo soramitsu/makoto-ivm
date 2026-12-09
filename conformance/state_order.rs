@@ -12,7 +12,8 @@
 use super::*;
 use ivm::pointer_abi::{PointerType, encode_tlv};
 use ivm::syscalls::{
-    SYSCALL_STATE_DEL, SYSCALL_STATE_GET, SYSCALL_STATE_HAS, SYSCALL_STATE_LEN, SYSCALL_STATE_SET,
+    SYSCALL_STATE_COUNT, SYSCALL_STATE_DEL, SYSCALL_STATE_GET, SYSCALL_STATE_HAS, SYSCALL_STATE_LEN,
+    SYSCALL_STATE_SET,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +23,7 @@ pub enum Call {
     Del,
     Has,
     Len,
+    Count,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +77,10 @@ fn rust_order(call: Call) -> &'static [Check] {
         Call::Has | Call::Len => &[
             PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared, Namespace, Scoped,
         ],
+        // COUNT skips keys in opaque namespaces instead of refusing them.
+        Call::Count => &[
+            PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared, Scoped, GasActual,
+        ],
     }
 }
 
@@ -97,6 +103,10 @@ fn makoto_order(call: Call) -> &'static [Check] {
         Call::Has | Call::Len => &[
             Opening, Admission, PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared,
             Namespace, Scoped, Opened,
+        ],
+        Call::Count => &[
+            Opening, Admission, PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared,
+            Scoped, Opened, GasActual,
         ],
     }
 }
@@ -196,6 +206,11 @@ struct Case {
     gas: Gas,
     limits: Limits,
     hints: Hints,
+    /// Undeclared World keys next to the target: a slash descendant and a
+    /// text neighbour (bits 1 and 2).
+    neighbours: u8,
+    /// The owner binds the text-prefix inventories (bind_state_prefix).
+    inventory: bool,
 }
 
 const TARGET: &str = "beta";
@@ -248,6 +263,8 @@ impl Case {
             gas: Gas::Ample,
             limits: Limits::Unlimited,
             hints: Hints::Named,
+            neighbours: 0,
+            inventory: true,
         }
     }
 
@@ -295,7 +312,33 @@ impl Case {
         if let Some(v) = stored {
             world.insert(self.third().to_owned(), v);
         }
+        if self.neighbours & 1 != 0 {
+            world.insert(format!("{}/x", self.third()), bytes_record(&[4]));
+        }
+        if self.neighbours & 2 != 0 {
+            world.insert(format!("{}zz", self.third()), bytes_record(&[5]));
+        }
         world
+    }
+
+    /// STATE_COUNT work: one plus the physical length of every World key
+    /// whose logical text starts with the path text.
+    fn count_work(&self) -> u64 {
+        let Some(text) = self.text() else { return 0 };
+        self.world_map()
+            .keys()
+            .filter(|k| k.starts_with(&text) && !OPAQUE.iter().any(|p| matches_namespace(k, p)))
+            .map(|k| 1 + 68 + k.len() as u64)
+            .sum()
+    }
+
+    /// Gas charged after the quote: GET's World value, COUNT's work.
+    fn actual_extra(&self) -> u64 {
+        match self.call {
+            Call::Get => self.world_len() as u64,
+            Call::Count => self.count_work(),
+            _ => 0,
+        }
     }
 
     fn text(&self) -> Option<String> {
@@ -364,8 +407,8 @@ impl Case {
             Gas::Ample => 2_000_000,
             Gas::QuoteShort => prefix + self.quote() - 1,
             Gas::QuoteExact => prefix + self.quote(),
-            Gas::ActualShort => prefix + self.quote() + self.world_len() as u64 - 1,
-            Gas::ActualExact => prefix + self.quote() + self.world_len() as u64,
+            Gas::ActualShort => prefix + self.quote() + self.actual_extra() - 1,
+            Gas::ActualExact => prefix + self.quote() + self.actual_extra(),
         }
     }
 
@@ -417,6 +460,7 @@ impl Case {
             Call::Has => vec![0x340a0000, call(SYSCALL_STATE_HAS), 0x20050a00],
             // r5 = 2 * r10 + r11: the stored length and the presence word.
             Call::Len => vec![0x340a0000, call(SYSCALL_STATE_LEN), 0x01050a0a, 0x0105050b],
+            Call::Count => vec![0x340a0000, call(SYSCALL_STATE_COUNT), 0x20050a00],
         }
     }
 
@@ -461,7 +505,9 @@ impl Case {
         }
         // GET quotes the path only, so a World-value shortfall on an absent
         // value is a quote shortfall.
-        let absent_short = self.call == Call::Get && self.gas == Gas::ActualShort && self.world_len() == 0;
+        let absent_short = matches!(self.call, Call::Get | Call::Count)
+            && self.gas == Gas::ActualShort
+            && self.actual_extra() == 0;
         if gas_reaches && (self.gas == Gas::QuoteShort || absent_short) {
             f.push(GasQuote);
         }
@@ -483,7 +529,7 @@ impl Case {
                 if !resolves {
                     f.push(Declared);
                 }
-                if resolves && self.mode == Mode::General && !self.opened {
+                if resolves && self.mode == Mode::General && (!self.opened || (self.call == Call::Count && !self.inventory)) {
                     f.push(Opened);
                 }
             }
@@ -493,6 +539,10 @@ impl Case {
                 Limits::NoItem => f.push(Items),
                 Limits::BytesShort => f.push(Bytes),
                 _ => {}
+            }
+        } else if self.call == Call::Count {
+            if matches!(self.gas, Gas::ActualShort | Gas::QuoteExact) && self.count_work() > 0 {
+                f.push(GasActual);
             }
         } else if self.call == Call::Get {
             // GET quotes the path only; the World value is charged at the
@@ -540,7 +590,9 @@ struct Dimension {
     variants: Vec<(String, Box<dyn Fn(&mut Case)>)>,
 }
 
-const ALL: &[Call] = &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len];
+const ALL: &[Call] = &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len, Call::Count];
+const COUNT: &[Call] = &[Call::Count];
+const GET_COUNT: &[Call] = &[Call::Get, Call::Count];
 const WRITES: &[Call] = &[Call::Set, Call::Del];
 const SET: &[Call] = &[Call::Set];
 const GET: &[Call] = &[Call::Get];
@@ -562,6 +614,8 @@ const F_LIMITS: u32 = 2048;
 const F_HINTS: u32 = 4096;
 const F_WORLD: u32 = 8192;
 const F_TYPE: u32 = 16384;
+const F_NEIGHBOURS: u32 = 32768;
+const F_INVENTORY: u32 = 65536;
 
 fn variant(label: impl Into<String>, f: impl Fn(&mut Case) + 'static) -> (String, Box<dyn Fn(&mut Case)>) {
     (label.into(), Box::new(f))
@@ -670,7 +724,7 @@ fn dimensions() -> Vec<Dimension> {
         Dimension {
             name: "gas_actual",
             mask: F_GAS,
-            calls: GET,
+            calls: GET_COUNT,
             modes: BOTH,
             variants: vec![
                 variant("actual-1", |c| c.gas = Gas::ActualShort),
@@ -710,6 +764,24 @@ fn dimensions() -> Vec<Dimension> {
                 variant("wrong", |c| c.world = World::Wrong),
                 variant("big1100", |c| c.world = World::Big(1100)),
             ],
+        },
+        Dimension {
+            name: "neighbours",
+            mask: F_NEIGHBOURS,
+            calls: COUNT,
+            modes: GENERAL,
+            variants: vec![
+                variant("descendant", |c| c.neighbours = 1),
+                variant("text", |c| c.neighbours = 2),
+                variant("both", |c| c.neighbours = 3),
+            ],
+        },
+        Dimension {
+            name: "inventory",
+            mask: F_INVENTORY,
+            calls: COUNT,
+            modes: GENERAL,
+            variants: vec![variant("withheld", |c| c.inventory = false)],
         },
     ]
 }
@@ -755,9 +827,11 @@ pub fn emit(e: &mut Emitter<'_>, calls: &[Call]) -> io::Result<Totals> {
             let mid = (lo + hi) / 2;
             if passes(mid) { hi = mid } else { lo = mid }
         }
-        let needed = if call == Call::Get { base.quote() + base.world_len() as u64 } else { base.quote() };
+        let needed = base.quote() + base.actual_extra();
         let prefix = hi - needed;
-        for mode in [Mode::General, Mode::Single] {
+        // The single-slot COUNT needs its own prefix opening (bind_scalar_prefix).
+        let modes: &[Mode] = if call == Call::Count { &[Mode::General] } else { &[Mode::General, Mode::Single] };
+        for &mode in modes {
             let applicable: Vec<&Dimension> =
                 dims.iter().filter(|d| d.calls.contains(&call) && d.modes.contains(&mode)).collect();
             let mut cases = vec![Case::base(mode, call)];
@@ -793,7 +867,7 @@ pub fn emit(e: &mut Emitter<'_>, calls: &[Call]) -> io::Result<Totals> {
 
 fn call_offset(case: &Case, image: &[u8]) -> u64 {
     let after = match case.call {
-        Call::Get | Call::Has => 1,
+        Call::Get | Call::Has | Call::Count => 1,
         Call::Len => 2,
         Call::Set | Call::Del => 0,
     };
@@ -840,7 +914,8 @@ fn emit_case(
         ));
     }
     let kind = local.unwrap_or(0);
-    write_case(e, &image, &signed, &rows, gas, limits, kind, &ran.line, &label)?;
+    let prefixes = if case.inventory { inventories(&program, &case.opened_names(), &world) } else { vec![] };
+    write_case(e, &image, &signed, &rows, &prefixes, gas, limits, kind, &ran.line, &label)?;
     totals.labels.push(label);
     totals.cases += 1;
     Ok(())
