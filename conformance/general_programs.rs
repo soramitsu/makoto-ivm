@@ -86,6 +86,10 @@ pub enum Op {
     Get(usize),
     Set(usize, usize),
     Del(usize),
+    /// r5 = 2 * r5 + presence.
+    Has(usize),
+    /// r5 = 2 * r5 + length + presence.
+    Len(usize),
 }
 
 #[derive(Clone)]
@@ -159,6 +163,19 @@ impl Program {
                     call(SYSCALL_STATE_SET),
                 ]),
                 Op::Del(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_DEL)]),
+                Op::Has(a) => words.extend([
+                    0x340a0000 | a as u32,
+                    call(ivm::syscalls::SYSCALL_STATE_HAS),
+                    0x01050505,
+                    0x0105050a,
+                ]),
+                Op::Len(a) => words.extend([
+                    0x340a0000 | a as u32,
+                    call(ivm::syscalls::SYSCALL_STATE_LEN),
+                    0x01050505,
+                    0x0105050a,
+                    0x0105050b,
+                ]),
             }
         }
         build_image(original, &self.states, self.hints.clone(), &literals, &words)

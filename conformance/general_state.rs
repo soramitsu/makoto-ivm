@@ -299,8 +299,15 @@ fn main() -> io::Result<()> {
         eprintln!("{}", e.cases);
         return Ok(());
     }
-    if std::env::args().nth(2).as_deref() == Some("order") {
-        let totals = state_order::emit(&mut e)?;
+    let suite = std::env::args().nth(2).unwrap_or_default();
+    if suite == "order" || suite == "order-query" {
+        use state_order::Call;
+        let calls: &[Call] = if suite == "order" {
+            &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len]
+        } else {
+            &[Call::Has, Call::Len]
+        };
+        let totals = state_order::emit(&mut e, calls)?;
         e.out.write_all(&0u64.to_le_bytes())?;
         std::fs::write(&expected_path, &e.expected)?;
         let labels = std::path::Path::new(&expected_path).with_extension("labels");
@@ -399,9 +406,27 @@ fn main() -> io::Result<()> {
         ("foreign-del-get", vec![Op::Del(1), Op::Get(1)]),
         ("foreign-set-bytes", vec![Op::Set(2, 3), Op::Get(2), Op::Get(0)]),
         ("foreign-write-then-read-other", vec![Op::Set(1, 1), Op::Get(2)]),
+        ("foreign-has-len", vec![Op::Has(1), Op::Len(1), Op::Has(2), Op::Len(2)]),
     ] {
         e.emit(label, &program, &ops, &all, &foreign, 100_000, UNLIMITED, 0)?;
     }
+    // HAS and LEN see the run's own writes; a failed run publishes nothing.
+    for (label, ops) in [
+        ("has-len-world", vec![Op::Has(0), Op::Has(1), Op::Has(2), Op::Len(0), Op::Len(1), Op::Len(2)]),
+        ("has-len-after-set", vec![Op::Set(2, 3), Op::Has(2), Op::Len(2), Op::Set(2, 4), Op::Len(2)]),
+        ("has-len-after-del", vec![Op::Del(0), Op::Has(0), Op::Len(0), Op::Set(0, 0), Op::Has(0), Op::Len(0)]),
+        ("has-undeclared", vec![Op::Has(3)]),
+        ("len-suffix", vec![Op::Len(5)]),
+        ("has-opaque", vec![Op::Has(6)]),
+        ("len-multisig", vec![Op::Len(7)]),
+        ("has-len-then-trap", vec![Op::Set(2, 3), Op::Has(2), Op::Has(3)]),
+    ] {
+        e.emit(label, &program, &ops, &all, &world, 100_000, UNLIMITED, 0)?;
+    }
+    let read_only = Program { hints: Some((vec!["state:alpha".into()], vec![])), ..program.clone() };
+    e.emit("has-len-read-hints", &read_only, &[Op::Has(0), Op::Len(2)], &all, &world, 100_000, UNLIMITED, 0)?;
+    e.emit("has-unopened", &program, &[Op::Has(2)], &["alpha", "beta"], &world, 100_000, UNLIMITED, 1)?;
+    e.emit("len-unopened", &program, &[Op::Len(2)], &["alpha", "beta"], &world, 100_000, UNLIMITED, 1)?;
 
     // One declared state runs on the single-slot opening (bind_scalar and
     // bind_record). Writes to other paths check the namespace first.

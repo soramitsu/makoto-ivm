@@ -434,7 +434,9 @@ fn execute(
             let record = deployed_entry
                 && (number == baseline_host::STATE_GET
                     || number == baseline_host::STATE_SET
-                    || number == baseline_host::STATE_DEL);
+                    || number == baseline_host::STATE_DEL
+                    || (baseline_host::general_bound(&host)
+                        && baseline_host::general_number(number)));
             let scan = deployed_entry && number == baseline_host::STATE_SCAN;
             let state_query = scan
                 || (deployed_entry && (record || baseline_host::scalar_query(number)));

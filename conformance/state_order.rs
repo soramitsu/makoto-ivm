@@ -11,13 +11,17 @@
 //! cases are pinned to the local status, all others must match CoreHost.
 use super::*;
 use ivm::pointer_abi::{PointerType, encode_tlv};
-use ivm::syscalls::{SYSCALL_STATE_DEL, SYSCALL_STATE_GET, SYSCALL_STATE_SET};
+use ivm::syscalls::{
+    SYSCALL_STATE_DEL, SYSCALL_STATE_GET, SYSCALL_STATE_HAS, SYSCALL_STATE_LEN, SYSCALL_STATE_SET,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Call {
     Get,
     Set,
     Del,
+    Has,
+    Len,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +72,9 @@ fn rust_order(call: Call) -> &'static [Check] {
             PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared, Namespace, Scoped,
             GasActual, WorldRecord,
         ],
+        Call::Has | Call::Len => &[
+            PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared, Namespace, Scoped,
+        ],
     }
 }
 
@@ -86,6 +93,10 @@ fn makoto_order(call: Call) -> &'static [Check] {
         Call::Get => &[
             Opening, Admission, PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared,
             Namespace, Scoped, Opened, GasActual, WorldRecord,
+        ],
+        Call::Has | Call::Len => &[
+            Opening, Admission, PathType, PathFrame, GasQuote, PathHash, PathDecode, Declared,
+            Namespace, Scoped, Opened,
         ],
     }
 }
@@ -403,6 +414,9 @@ impl Case {
             Call::Get => vec![0x340a0000, call(SYSCALL_STATE_GET), 0x20050a00],
             Call::Set => vec![0x340a0000, 0x340b0001, call(SYSCALL_STATE_SET)],
             Call::Del => vec![0x340a0000, call(SYSCALL_STATE_DEL)],
+            Call::Has => vec![0x340a0000, call(SYSCALL_STATE_HAS), 0x20050a00],
+            // r5 = 2 * r10 + r11: the stored length and the presence word.
+            Call::Len => vec![0x340a0000, call(SYSCALL_STATE_LEN), 0x01050a0a, 0x0105050b],
         }
     }
 
@@ -417,7 +431,7 @@ impl Case {
     /// Every check of either list that this case fails.
     fn failing(&self, gas_reaches: bool) -> Vec<Check> {
         let mut f = vec![];
-        let writing = self.call != Call::Get;
+        let writing = matches!(self.call, Call::Set | Call::Del);
         let text = self.text();
         if self.path_type != PointerType::NoritoBytes {
             f.push(PathType);
@@ -480,7 +494,7 @@ impl Case {
                 Limits::BytesShort => f.push(Bytes),
                 _ => {}
             }
-        } else {
+        } else if self.call == Call::Get {
             // GET quotes the path only; the World value is charged at the
             // preflight against everything reserved.
             if matches!(self.gas, Gas::ActualShort | Gas::QuoteExact) && self.world_len() > 0 {
@@ -526,7 +540,7 @@ struct Dimension {
     variants: Vec<(String, Box<dyn Fn(&mut Case)>)>,
 }
 
-const ALL: &[Call] = &[Call::Get, Call::Set, Call::Del];
+const ALL: &[Call] = &[Call::Get, Call::Set, Call::Del, Call::Has, Call::Len];
 const WRITES: &[Call] = &[Call::Set, Call::Del];
 const SET: &[Call] = &[Call::Set];
 const GET: &[Call] = &[Call::Get];
@@ -715,10 +729,10 @@ fn pc_of(line: &str) -> u64 {
     line.split(' ').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-pub fn emit(e: &mut Emitter<'_>) -> io::Result<Totals> {
+pub fn emit(e: &mut Emitter<'_>, calls: &[Call]) -> io::Result<Totals> {
     let mut totals = Totals { cases: 0, labels: vec![], order_mismatches: vec![], refused_by_rust: 0 };
     let dims = dimensions();
-    for call in [Call::Get, Call::Set, Call::Del] {
+    for &call in calls {
         // The gas spent before the call: the smallest budget that passes the
         // base call is this prefix plus the call's quote.
         let base = Case::base(Mode::General, call);
@@ -778,7 +792,11 @@ pub fn emit(e: &mut Emitter<'_>) -> io::Result<Totals> {
 }
 
 fn call_offset(case: &Case, image: &[u8]) -> u64 {
-    let after = if case.call == Call::Get { 1 } else { 0 };
+    let after = match case.call {
+        Call::Get | Call::Has => 1,
+        Call::Len => 2,
+        Call::Set | Call::Del => 0,
+    };
     (image.len() - END.len() * 4 - 4 - 4 * after) as u64
 }
 

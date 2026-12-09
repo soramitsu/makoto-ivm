@@ -53,6 +53,7 @@ pub fn start(heap_ceiling: usize) -> State {
         general_access: BoolAccess::Unavailable,
         general_interface: 0,
         general_phase: GeneralPhase::Unbound,
+        general_present: false,
         queried_has: false,
         queried_len: false,
         contract_subject: [0u8; 32],
@@ -3076,7 +3077,19 @@ pub fn has_scalar_length(host: &State) -> bool {
     host.state_name != [0u8; 32] && (!host.state_present || host.state_length_known)
 }
 pub fn scalar_present(host: &State) -> bool {
-    host.state_present
+    if host.general.bound { host.general_present } else { host.state_present }
+}
+
+pub fn general_number(number: u32) -> bool {
+    number == STATE_GET
+        || number == STATE_SET
+        || number == STATE_DEL
+        || number == STATE_HAS
+        || number == STATE_LEN
+}
+
+pub fn general_bound(host: &State) -> bool {
+    host.general.bound
 }
 pub fn observed_scalar(host: &State) -> bool {
     host.queried_has && host.queried_len
@@ -3877,7 +3890,8 @@ fn general_call(
     if budget < cost {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
-    let reserved = if writing { cost } else { budget };
+    // GET reserves everything available; HAS and LEN charge their quote.
+    let reserved = if number == STATE_GET { budget } else { cost };
     let mut source = path;
     let fault = authenticate_value(&mut source, pointer, &space, &backing);
     if fault != Failure::Clear {
@@ -3946,6 +3960,16 @@ fn general_call(
     // CoreHost does not consult the entry hints of a particular state while
     // it runs. The hints decide only admission (begin_general), so an opened
     // declared state is readable and writable once the entry is admitted.
+    if number == STATE_HAS || number == STATE_LEN {
+        // A present slot holds a record (or a foreign World value) of at
+        // least 87 bytes, so size zero is absence.
+        let size = slot.current.size;
+        host.general_present = size != 0;
+        if number == STATE_HAS {
+            return effect(cost, true, if size != 0 { 1u64 } else { 0u64 });
+        }
+        return effect(cost, true, size as u64);
+    }
     if !writing {
         let loaded = load_slot(&mut host, index, cost, budget, &space, &mut backing);
         return loaded;
@@ -4106,7 +4130,7 @@ pub fn record_call(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    if host.general.bound && (number == STATE_GET || number == STATE_SET || number == STATE_DEL) {
+    if host.general.bound && general_number(number) {
         let general = general_call(
             number,
             pointer,

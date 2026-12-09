@@ -21,6 +21,7 @@ fn body(
     registrations: bool,
     balances: bool,
     record: BoolAccess,
+    general: bool,
 ) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
@@ -73,6 +74,9 @@ fn body(
                         || (n == baseline_host::STATE_LEN && length_bound)
                         || (n == baseline_host::STATE_COUNT && prefix_bound)))
                 || (record != BoolAccess::Unavailable && n == baseline_host::STATE_GET)
+                || (general
+                    && record != BoolAccess::Unavailable
+                    && (n == baseline_host::STATE_HAS || n == baseline_host::STATE_LEN))
                 || (record == BoolAccess::Write
                     && (n == baseline_host::STATE_SET || n == baseline_host::STATE_DEL));
             if n == balance_read::GET_ACCOUNT_BALANCE && !balances {
@@ -125,6 +129,7 @@ fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     assert stage == Stage::Bytecode;
 }
@@ -282,6 +287,7 @@ fn execute(
         baseline_host::balance_bound(&host)
             && contract_binding::ledger_read(&image, selected.after_interface),
         access,
+        baseline_host::general_bound(&host),
     );
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
@@ -563,6 +569,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let b = body(
         &beyond,
@@ -579,6 +586,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let c = body(
         &replaced,
@@ -595,6 +603,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let d = body(
         &late,
@@ -611,6 +620,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     assert a == Stage::Execution
         && b == Stage::Bytecode
@@ -637,6 +647,7 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let supplied = body(
         &image,
@@ -653,6 +664,7 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     assert missing == Stage::RequiresHost && supplied == Stage::Execution;
 }
@@ -676,6 +688,7 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let deployed = body(
         &code,
@@ -692,6 +705,7 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         false,
         BoolAccess::Unavailable,
+        false,
     );
     let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
     let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);

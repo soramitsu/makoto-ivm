@@ -40,6 +40,7 @@ pub struct State {
     general_access: contract_binding::BoolAccess,
     general_interface: usize,
     general_phase: GeneralPhase,
+    general_present: bool,
     queried_has: bool,
     queried_len: bool,
     contract_subject: [u8; 32],
@@ -515,6 +516,11 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 ///      HostOutputItemsExceeded.
 ///   16. The byte delta of state_reserve: HostOutputBytesExceeded.
 /// DEL: SET without 3, 4, 13, 14 and the record size.
+/// HAS and LEN: GET up to and including the local not-opened point, with
+///   the quote 16 + path charged and nothing reserved; no World checks. HAS
+///   writes r10 = 1 when a value is stored (a record of another type
+///   included), else 0. LEN writes r10 = the stored payload length and r11 =
+///   1, or 0 and 0 when absent.
 /// GET: local points as SET; 1, 2; 5 with the quote 16 + path; 6, 7, 12;
 ///   8 for opaque roots only; 9; local: not opened; then 17: gas below
 ///   16 + path + stored length against everything reserved: OutOfGas,
@@ -586,9 +592,10 @@ pub fn scan(
 /// General contract State (state_slots). Open two to eight declared scalar
 /// slots of the bound deployed address; see the implementation for the row
 /// layout. The slots replace the single scalar opening for this address, so
-/// STATE_HAS, STATE_LEN, STATE_COUNT, STATE_SCAN and map paths stay refused
-/// before execution. GET, SET and DEL follow iroha_core CoreHost in the
-/// State check order stated at record_call. Writes reserve as state_reserve
+/// STATE_COUNT, STATE_SCAN and map paths stay refused before execution. GET,
+/// SET, DEL, HAS and LEN follow iroha_core CoreHost in the State check order
+/// stated at record_call, and HAS and LEN see the invocation's own writes.
+/// HAS and LEN are admitted by any state hint, like GET. Writes reserve as state_reserve
 /// says. The
 /// entry hints decide admission only: any state hint admits GET and a write
 /// hint admits SET and DEL, after which every opened declared state is
