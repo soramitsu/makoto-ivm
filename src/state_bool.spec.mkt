@@ -1,0 +1,8 @@
+use scalar_overlay::Cell;
+
+/// Canonical KSV1 is one Bool leaf. Its V1 domain-separated Iroha hash binds
+/// the KRV1 single Bool atom independently of the outer pointer envelope.
+pub const SIZE: usize = 88;
+pub fn encode(value: Cell, out: &mut [u8]) -> Option<usize>;
+/// Accept exactly the canonical fixed Norito frame and the two Boolean atoms.
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Cell>;

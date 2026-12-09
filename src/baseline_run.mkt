@@ -431,7 +431,11 @@ fn execute(
                 && baseline_host::has_contract_address(&host)
                 && baseline_host::identity_sysvar(number)
                 && baseline_surface::allows(number, true);
-            let state_query = deployed_entry && baseline_host::scalar_query(number);
+            let record = deployed_entry
+                && (number == baseline_host::STATE_GET
+                    || number == baseline_host::STATE_SET
+                    || number == baseline_host::STATE_DEL);
+            let state_query = deployed_entry && (record || baseline_host::scalar_query(number));
             if !baseline_surface::allows(number, false) && !deployed_identity && !state_query {
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
@@ -493,6 +497,19 @@ fn execute(
                     );
                     read
                 }
+            } else if record {
+                let changed = baseline_host::record_call(
+                    number,
+                    argument,
+                    reg(&machine, 11),
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                );
+                changed
             } else if state_query {
                 baseline_host::read_scalar(
                     number,

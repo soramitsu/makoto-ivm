@@ -1,0 +1,31 @@
+-- @goal scalar_overlay::finish#s1.postcondition.1 sha256:2fe09e65f71f58b4d773988d581da6d335cd4b54b3858e8a6eaf404feb61a3d4
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s1.postcondition.2 sha256:6e7e5dd4328e968544e97393c424c0e2f501fe6225e9c5b58c1426e05e281b1a
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s1.postcondition.3 sha256:b1870cbacfdfb4d5454232e9edb3a63c1139ae7d3b61fef5b627ac64f2c2e0cb
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s1.postcondition.4 sha256:e3d146448c69a296e51715373c40de7c3517a29eb8fbf01ebe5559fb7d33c259
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s4.postcondition.1 sha256:bb4c45167ac4d510bb8699373f0198942ca7da32d7df74bbcb1251d0e3982ff2
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s4.postcondition.2 sha256:f9772d38681d37a141e3ad050829694e7408a4c79e4cb28bf47836ec6ca8b64f
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s4.postcondition.3 sha256:3152a16e84aff9f91959453374976043a3868b96a267ace0110e8ff6ecd2dbe2
+intros
+simp_all
+
+-- @goal scalar_overlay::finish#s4.postcondition.4 sha256:9992ca5872739b7355c40db4a7a69af4385ff687c1ffd23d3b003d8f1f41b7e7
+intros
+simp_all

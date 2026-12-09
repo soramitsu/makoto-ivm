@@ -1,0 +1,104 @@
+use payload::Layout;
+// Norito schema IDs for StateValueSchemaV1 and StateValueRecordV1.
+const SCHEMA_TYPE: [u8; 16] = [
+    252,
+    83,
+    211,
+    223,
+    56,
+    243,
+    180,
+    187,
+    186,
+    181,
+    81,
+    94,
+    100,
+    22,
+    131,
+    19,
+];
+const RECORD_TYPE: [u8; 16] = [
+    24,
+    116,
+    185,
+    197,
+    165,
+    45,
+    228,
+    62,
+    55,
+    180,
+    67,
+    53,
+    163,
+    201,
+    125,
+    59,
+];
+
+fn schema_hash() -> [u8; 32] {
+    let mut schema = [0u8; 56];
+    // The fixed frame has a 40-byte header and one length-delimited
+    // byte field. KSV1 encodes one node, Leaf (5), of kind Bool (3).
+    schema[40] = 8;
+    let magic = b"KSV1";
+    pointer_transport::copy_literal(&mut schema, &magic, 0, 48, 4);
+    schema[52] = 1;
+    schema[54] = 5;
+    schema[55] = 3;
+    let id = SCHEMA_TYPE;
+    let framed = frame::seal_frame(&mut schema, &id, Layout::Fixed, 8, 56);
+    assert framed == Some(56);
+    let domain = b"KOTODAMA_STATE_VALUE_SCHEMA_V1";
+    let mut material = [0u8; 87];
+    pointer_transport::copy_literal(&mut material, &domain, 0, 0, domain.len());
+    pointer_transport::copy_literal(&mut material, &schema, 0, domain.len() + 1, 56);
+    iroha_hash::hash_bytes(&material)
+}
+
+pub fn encode(value: Cell, out: &mut [u8]) -> Option<usize> {
+    if value == Cell::Missing || out.len() < SIZE {
+        return None;
+    }
+    let mut frame_bytes = [0u8; 88];
+    // KRV1 stores the schema hash, a little-endian atom count and one
+    // tagged Bool atom. Byte equality also checks the header and checksum.
+    frame_bytes[40] = 40;
+    let magic = b"KRV1";
+    pointer_transport::copy_literal(&mut frame_bytes, &magic, 0, 48, 4);
+    let hash = schema_hash();
+    pointer_transport::copy_literal(&mut frame_bytes, &hash, 0, 52, 32);
+    frame_bytes[84] = 1;
+    frame_bytes[86] = 1;
+    frame_bytes[87] = if value == Cell::On { 1u8 } else { 0u8 };
+    let id = RECORD_TYPE;
+    let sealed = frame::seal_frame(&mut frame_bytes, &id, Layout::Fixed, 8, SIZE);
+    if sealed != Some(SIZE) {
+        return None;
+    }
+    pointer_transport::copy_literal(&mut out, &frame_bytes, 0, 0, SIZE);
+    Some(SIZE)
+}
+
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Cell> {
+    if start > end || end > data.len() || end - start != SIZE {
+        return None;
+    }
+    let value = if data[end - 1] == 0 { Cell::Off } else { Cell::On };
+    let mut canonical = [0u8; 88];
+    let n = encode(value, &mut canonical);
+    if n != Some(SIZE) {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < SIZE
+        decreases SIZE - i
+    {
+        if canonical[i] != data[start + i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(value)
+}

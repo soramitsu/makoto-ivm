@@ -46,6 +46,7 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--state-writes", action="store_true", help="compare protected scalar mutation, reads and rollback")
     selected.add_argument("--state-reads", action="store_true", help="compare protected scalar state presence and length")
     selected.add_argument("--pointer-codecs", action="store_true", help="compare signed pointer transport and Name decoding")
     selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
@@ -55,6 +56,8 @@ def main():
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     selected.add_argument("--sm4-gcm", action="store_true", help="run signed GCM calls and gas controls")
     args = parser.parse_args()
+    if args.state_writes and args.compiler_deps:
+        parser.error("the interpreter reader accepts fixed-size records; use checked native for the variable state originals")
     root = args.iroha.resolve(strict=True)
     ivm = args.ivm_rlib.resolve(strict=True)
     if args.arguments:
@@ -81,6 +84,8 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.state_writes:
+            selection = ["--state-writes"]
         if args.state_reads:
             selection = ["--state-reads"]
         if args.pointer_codecs:

@@ -172,7 +172,7 @@ Run `conformance/compare_literals.py --state-path` and
 compiler paths documented above. `lean conformance/StatePathGas.lean` checks the
 frame and escrow bounds at the compact length transition.
 
-### Read-only durable scalars
+### Durable scalars
 
 A deployed public Unit entry can query `STATE_HAS` and `STATE_LEN` for one
 declared scalar. The ledger owner authenticates its address, row and original
@@ -192,3 +192,35 @@ comparison supplies a separate end-to-end check of the deployed gas receipt.
 `kamotsu --package . prove --item baseline_host::scalar_word` checks the word
 projection and size bound. The World opening and scoped key live in
 `iroha_core::contract_state_rows`.
+
+For a deployed Boolean scalar the ledger owner can additionally install the
+authenticated KRV1 original with `baseline_host::bind_bool_record`. Pass an empty
+range for proved absence. A stored false requires its complete record. GET reads
+the staged value. SET and DEL require a matching signed write hint and the same
+address-scoped declaration as reads. A wildcard covers only this installed row.
+After a successful protected return, `scalar_changed` reports even a write that
+restores the opening value. Use `scalar_present` and `write_bool_record` to
+publish the resulting row or deletion in the caller's transaction. Every failed
+execution discards its staged mutations. The caller owns World authentication,
+outer transaction rollback and publication.
+
+Run `conformance/compare_contracts.py --state-writes` with the same Rust and
+Kamotsu paths. The native comparison checks the signed projection, machine and
+memory, and every closing record against the transactional Rust WsvHost. It
+includes absent, false and true openings, staged reads, deletions, replacements,
+malformed records, short gas, early exit and re-signed hint substitution.
+`python3 conformance/prove_scalar_overlay.py --kamotsu PATH` replays the
+production journal's staging and rollback obligations in isolation.
+
+For a certified comparison, build the Rust `iroha_core` example
+`makoto_certified_world_execution` with features `dev-tools,iroha-core-tests`.
+Run it with `WRITE_DIR --contract-state-write`, `CLEAR_DIR --contract-state-clear`
+and `RESERVED_DIR --contract-state-reserved`. Then run
+`python3 conformance/compare_certified_scalar.py --kamotsu PATH WRITE_DIR CLEAR_DIR RESERVED_DIR`.
+The Rust Worker deploys at height two, executes two funded calls and checks the
+typed failure at the first underfunded SET after a provisional deletion. A
+separate deployment reads a native-owned underscore namespace, then receives
+`PermissionDenied` on deletion. The native comparison reopens the signed guest under its deployment address and
+checks the decision, charged gas, code-relative failure offset, exact record
+and the scalar table changes extracted from consecutive Worker Worlds. The
+peer owns the remaining World changes and the executed block encoding.

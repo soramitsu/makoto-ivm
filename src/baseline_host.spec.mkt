@@ -20,6 +20,10 @@ pub struct State {
     state_length: usize,
     state_length_known: bool,
     state_read_denied: bool,
+    state_write_denied: bool,
+    record_bound: bool,
+    record_access: contract_binding::BoolAccess,
+    journal: scalar_overlay::Journal,
     queried_has: bool,
     queried_len: bool,
     contract_subject: [u8; 32],
@@ -363,3 +367,41 @@ pub fn read_scalar(
 /// Derive the runtime subject key from an already validated canonical deployed
 /// address, using the same public hash-to-point rule as SYSVAR_CONTRACT_SUBJECT.
 pub fn subject_key(address: &[u8; 60]) -> Option<[u8; 32]>;
+
+pub const STATE_GET: u32 = 0x50;
+pub const STATE_SET: u32 = 0x51;
+pub const STATE_DEL: u32 = 0x52;
+
+/// Call after binding the contract address and the authenticated scalar presence and length.
+/// An empty range represents proved absence. A present slot requires its original KRV1 frame.
+pub fn bind_bool_record(host: &mut State, data: &[u8], start: usize, end: usize) -> bool;
+
+/// After protected execution, distinguish a published deletion from an untouched slot.
+/// A failed entry restores the authenticated opening value and clears this flag.
+pub fn scalar_changed(host: &State) -> bool;
+pub fn write_bool_record(host: &State, out: &mut [u8]) -> Option<usize>;
+
+/// Intersect the authenticated slot with signed entry permissions for this invocation.
+pub fn begin_scalar(
+    host: &mut State,
+    image: &[u8],
+    after_interface: usize,
+) -> contract_binding::BoolAccess;
+pub fn finish_scalar(host: &mut State, returned: bool);
+/// State prices use the two Norito payload lengths, excluding outer pointer TLVs.
+/// DEL reserves 16 plus the path length. SET also reserves the record length.
+/// GET reserves the available balance after its path minimum, then settles on
+/// the exact returned length. Absence returns zero. A present GET publishes a
+/// fresh NoritoBytes pointer. Mutations keep the argument registers intact.
+/// A verified path can reach only its signed, address-scoped declaration.
+pub fn record_call(
+    number: u32,
+    pointer: u64,
+    value: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

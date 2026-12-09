@@ -2,6 +2,8 @@ use baseline_run::Stop;
 use baseline_host::Failure;
 use contract_binding::Binding;
 use contract_run::Stage;
+use contract_binding::Selected;
+use literal_admission::LiteralStatus;
 
 fn number() -> u64
     uses io
@@ -70,12 +72,40 @@ fn check_machine(
         return false;
     }
     if fields[16] != 0 {
-        let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        let mut address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        // The certified Worker cases carry the actual deployed address and
+        // either an absent (7) or present (8) predecessor value.
+        if fields[16] >= 7 {
+            let read = fill(&mut address, 60);
+            if !read {
+                return false;
+            }
+        }
         let named = baseline_host::set_contract_address(&mut host, &address);
         let scope = iroha_hash::hash_bytes(&address);
-        let slot = b"balance";
-        let size = if fields[16] == 1 {
+        let mut slot = [0u8; 128];
+        let mut slot_len = 7usize;
+        if fields[16] >= 7 {
+            slot_len = number() as usize;
+            let got = fill(&mut slot, slot_len);
+            if !got {
+                return false;
+            }
+        } else {
+            let balance = b"balance";
+            let mut at = 0usize;
+            while at < 7
+                decreases 7 - at
+            {
+                slot[at] = balance[at];
+                at += 1;
+            }
+        }
+        let absent = fields[16] == 1 || fields[16] == 4 || fields[16] == 7;
+        let size = if absent {
             None
+        } else if fields[16] >= 5 {
+            Some(88usize)
         } else if fields[16] == 2 {
             Some(0usize)
         } else {
@@ -86,10 +116,19 @@ fn check_machine(
             scope,
             &slot,
             0,
-            slot.len(),
-            fields[16] != 1,
+            slot_len,
+            !absent,
             size,
         );
+        if fields[16] >= 4 {
+            let mut bytes = [0u8; 88];
+            let n = if absent { 0usize } else { 88usize };
+            let read = fill(&mut bytes, n);
+            let bound_record = baseline_host::bind_bool_record(&mut host, &bytes, 0, n);
+            if !read || !bound_record {
+                return false;
+            }
+        }
         if !named || !installed {
             return false;
         }
@@ -140,6 +179,10 @@ fn check_machine(
         && invocation.stop == Stop::HostFault
         && host.fault == Failure::DecodeError {
         10
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::PermissionDenied {
+        13
     } else if invocation.stage == Stage::InvalidResult {
         10
     } else if invocation.binding == Binding::BadSignature {
@@ -157,6 +200,73 @@ fn check_machine(
     } else {
         255
     };
+    if fields[16] >= 4 {
+        let touched = number();
+        let n = number();
+        let mut expected = [0u8; 88];
+        let mut actual = [0u8; 88];
+        if n > 88 {
+            return false;
+        }
+        let got = fill(&mut expected, n as usize);
+        let size = baseline_host::write_bool_record(&host, &mut actual);
+        let changed = baseline_host::scalar_changed(&host);
+        if !got
+            || changed != (touched == 1)
+            || actual != expected
+            || size != (if n == 0 { None } else { Some(88usize) }) {
+            print_uint(99);
+            println();
+            return false;
+        }
+    }
+    if fields[16] >= 7 {
+        // The Worker receipt supplies charged gas and the fault PC. The
+        // standalone WsvHost cases below additionally compare all registers.
+        if status == 1 || status == 13 {
+            // The ledger's Execute fault offset starts after CNTR and LTLB.
+            // A raw VM PC includes both. Derive the origin from the signed image.
+            let mut selected = Selected { after_interface: 0, cycles: 0 };
+            let binding = contract_binding::select(
+                &image,
+                fields[0] as usize,
+                &manifest,
+                fields[1] as usize,
+                &key,
+                &signature,
+                &hash,
+                &name,
+                fields[2] as usize,
+                &mut selected,
+            );
+            if binding != Binding::Accepted {
+                return false;
+            }
+            let mut view = baseline_image::raw(0);
+            let checked = baseline_image::contract(
+                &image,
+                fields[0] as usize,
+                selected.after_interface,
+                selected.cycles,
+                &mut view,
+            );
+            let segment = baseline_image::segment(&view);
+            let first = segment.first as u64;
+            if checked != LiteralStatus::Checked || vm.pc < first || vm.pc - first != fields[5] {
+                return false;
+            }
+        }
+        if status != fields[4] || vm.gas != fields[6] {
+            print_uint(status);
+            println();
+            print_uint(vm.pc);
+            println();
+            print_uint(vm.gas);
+            println();
+            return false;
+        }
+        return true;
+    }
     let vals = [
         status,
         vm.pc,
@@ -236,12 +346,14 @@ fn main() -> u8
             println();
             return 3;
         }
-        let mut expected = [0u8; 176];
-        let got = fill(&mut expected, 176);
-        if !got || ram != expected {
-            print_uint(count + 1);
-            println();
-            return 4;
+        if fields[16] < 7 {
+            let mut expected = [0u8; 176];
+            let got = fill(&mut expected, 176);
+            if !got || ram != expected {
+                print_uint(count + 1);
+                println();
+                return 4;
+            }
         }
         count += 1;
     }

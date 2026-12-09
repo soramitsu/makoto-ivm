@@ -1,0 +1,29 @@
+/// One authenticated Boolean slot. Absence differs from a stored false atom.
+pub enum Cell {
+    Missing,
+    Off,
+    On,
+}
+
+#[derive(Copy)]
+pub struct Journal {
+    pub original: Cell,
+    pub current: Cell,
+    pub touched: bool,
+}
+
+pub fn start(value: Cell) -> Journal
+    ensures result.original == value && result.current == value && !result.touched;
+
+/// A denied mutation cannot alter the currently visible value or its publication status.
+pub fn stage(journal: Journal, allowed: bool, value: Cell) -> Journal
+    ensures !allowed ==> result == journal
+    ensures result.original == journal.original
+    ensures allowed ==> result.current == value && result.touched;
+
+/// Commit on a protected return. Every other terminal path discards all prior writes.
+pub fn finish(journal: Journal, returned: bool) -> Journal
+    ensures returned ==> result == journal
+    ensures !returned ==> result.current == journal.original && !result.touched
+    ensures result.original == journal.original
+    ensures result.touched ==> returned && journal.touched;

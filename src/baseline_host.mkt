@@ -1,3 +1,5 @@
+use scalar_overlay::Cell;
+use contract_binding::BoolAccess;
 use numeric_frame::FrameStatus;
 use numeric_frame::NumericKind;
 use numeric_frame::IntBody;
@@ -22,6 +24,10 @@ pub fn start(heap_ceiling: usize) -> State {
         state_length: 0,
         state_length_known: false,
         state_read_denied: false,
+        state_write_denied: false,
+        record_bound: false,
+        record_access: BoolAccess::Unavailable,
+        journal: scalar_overlay::start(Cell::Missing),
         queried_has: false,
         queried_len: false,
         contract_subject: [0u8; 32],
@@ -127,6 +133,10 @@ pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.state_length = 0;
     host.state_length_known = false;
     host.state_read_denied = false;
+    host.state_write_denied = false;
+    host.record_bound = false;
+    host.record_access = BoolAccess::Unavailable;
+    host.journal = scalar_overlay::start(Cell::Missing);
     host.queried_has = false;
     host.queried_len = false;
     host.subject_ready = false;
@@ -2758,6 +2768,10 @@ pub fn bind_scalar(
     host.state_length = 0;
     host.state_length_known = false;
     host.state_read_denied = false;
+    host.state_write_denied = false;
+    host.record_bound = false;
+    host.record_access = BoolAccess::Unavailable;
+    host.journal = scalar_overlay::start(Cell::Missing);
     host.queried_has = false;
     host.queried_len = false;
     if !host.address_bound
@@ -2785,6 +2799,11 @@ pub fn bind_scalar(
     };
     host.state_length_known = length != None;
     host.state_read_denied = opaque_scalar(&logical, start, end);
+    let readonly = b"VerifiedLaneRelays|";
+    let descendants = b"pkdeploy_verified_lane_relay|pkdeploy_verified_nexus_fee_budget|pkdeploy_verified_fee_sponsor_vault_allocation|pkdeploy_fee_sponsor_vault_allocation_usage|pkdeploy_fee_sponsor_vault_allocation_settled_usage|";
+    host.state_write_denied = host.state_read_denied
+        || reserved_name(&logical, start, end, &readonly, false)
+        || reserved_name(&logical, start, end, &descendants, true);
     host.state_name != [0u8; 32]
 }
 pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool {
@@ -2827,6 +2846,33 @@ pub fn scalar_word(length_query: bool, present: bool, size: Option<usize>) -> Op
         }
     }
 }
+fn check_scalar_path(
+    source: Value,
+    pointer: u64,
+    name: [u8; 32],
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+) -> Failure {
+    let mut path = source;
+    let fault = authenticate_value(&mut path, pointer, &space, &backing);
+    if fault != Failure::Clear {
+        return fault;
+    }
+    let mut framed = [0u8; 16439];
+    copy_blob(&mut framed, path, &backing, &image);
+    let text = match state_path::open(&framed, path.length) {
+        Some(v) => v,
+        None => {
+            return Failure::DecodeError;
+        }
+    };
+    if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(name) {
+        return Failure::NoritoInvalid;
+    }
+    Failure::Clear
+}
+
 pub fn read_scalar(
     number: u32,
     pointer: u64,
@@ -2843,7 +2889,7 @@ pub fn read_scalar(
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
     let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
-    let mut path = match inspected {
+    let path = match inspected {
         Some(v) => v,
         None => {
             return effect(0, false, 0);
@@ -2856,24 +2902,13 @@ pub fn read_scalar(
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
-    let fault = authenticate_value(&mut path, pointer, &space, &backing);
-    if fault != Failure::Clear {
+    let checked = check_scalar_path(path, pointer, host.state_name, &space, &backing, &image);
+    if checked != Failure::Clear {
         return pointer_failure(
             &mut host,
-            fault,
-            if fault == Failure::Workspace { 0u64 } else { quote },
+            checked,
+            if checked == Failure::Workspace { 0u64 } else { quote },
         );
-    }
-    let mut framed = [0u8; 16439];
-    copy_blob(&mut framed, path, &backing, &image);
-    let text = match state_path::open(&framed, path.length) {
-        Some(v) => v,
-        None => {
-            return pointer_failure(&mut host, Failure::DecodeError, quote);
-        }
-    };
-    if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(host.state_name) {
-        return pointer_failure(&mut host, Failure::NoritoInvalid, quote);
     }
     if host.state_read_denied {
         return pointer_failure(&mut host, Failure::PermissionDenied, quote);
@@ -2938,4 +2973,215 @@ fn rebinding_discards_the_prior_scope_and_observations() {
     assert absent && known;
     let reset = set_contract_address(&mut host, &address);
     assert reset && host.state_name == [0u8; 32];
+}
+
+pub fn bind_bool_record(host: &mut State, data: &[u8], start: usize, end: usize) -> bool {
+    host.record_bound = false;
+    host.record_access = BoolAccess::Unavailable;
+    if host.state_name == [0u8; 32] || start > end || end > data.len() {
+        return false;
+    }
+    let value = if host.state_present {
+        if !host.state_length_known || host.state_length != state_bool::SIZE {
+            return false;
+        }
+        match state_bool::decode(&data, start, end) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        }
+    } else {
+        if start != end {
+            return false;
+        }
+        Cell::Missing
+    };
+    host.journal = scalar_overlay::start(value);
+    host.record_bound = true;
+    true
+}
+
+pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
+    host.record_access = BoolAccess::Unavailable;
+    if host.record_bound && bound_scalar(&host, &image, after_interface) {
+        host.record_access = contract_binding::bool_access(&image, after_interface);
+        if host.record_access != BoolAccess::Unavailable {
+            host.journal = scalar_overlay::start(host.journal.current);
+        }
+    }
+    host.record_access
+}
+
+fn refresh_scalar(host: &mut State) {
+    host.state_present = host.journal.current != Cell::Missing;
+    host.state_length_known = host.state_present;
+    host.state_length = if host.state_present { state_bool::SIZE } else { 0usize };
+}
+
+pub fn finish_scalar(host: &mut State, returned: bool) {
+    let active = host.record_access != BoolAccess::Unavailable;
+    host.record_access = BoolAccess::Unavailable;
+    if active {
+        host.journal = scalar_overlay::finish(host.journal, returned);
+        refresh_scalar(&mut host);
+    }
+}
+
+pub fn scalar_changed(host: &State) -> bool {
+    host.record_bound && host.journal.touched
+}
+
+pub fn write_bool_record(host: &State, out: &mut [u8]) -> Option<usize> {
+    if !host.record_bound {
+        return None;
+    }
+    state_bool::encode(host.journal.current, &mut out)
+}
+
+fn load_record(
+    host: &mut State,
+    cost: u64,
+    budget: u64,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    if !host.state_present {
+        return effect(cost, true, 0);
+    }
+    let actual = cost + state_bool::SIZE as u64;
+    if actual > budget {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut bytes = [0u8; 88];
+    let encoded = write_bool_record(&host, &mut bytes);
+    if encoded != Some(state_bool::SIZE) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut output = [0u8; 127];
+    let n = pointer_abi::encode(Kind::NoritoBytes, &bytes, state_bool::SIZE, &mut output);
+    if n != Some(127) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let published = publish_bytes(&output, 0, 127, budget, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(actual, true, published.value);
+    }
+    published
+}
+
+pub fn record_call(
+    number: u32,
+    pointer: u64,
+    value: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let writing = number == STATE_SET || number == STATE_DEL;
+    if !host.record_bound
+        || (!writing && number != STATE_GET)
+        || host.record_access == BoolAccess::Unavailable
+        || (writing && host.record_access != BoolAccess::Write) {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
+    let path = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if path.type_id != pointer_abi::type_id(Kind::NoritoBytes) || path.length > 16439 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let mut cost = 16 + path.length as u64;
+    let mut data = path;
+    if number == STATE_SET {
+        let quoted = raw_value(value, &mut host, &space, &backing, &image, &view);
+        data = match quoted {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        if data.type_id != pointer_abi::type_id(Kind::NoritoBytes) || data.length > 524288 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        cost += data.length as u64;
+    }
+    if budget < cost {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let reserved = if writing { cost } else { budget };
+    let checked = check_scalar_path(path, pointer, host.state_name, &space, &backing, &image);
+    if checked != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            checked,
+            if checked == Failure::Workspace { 0u64 } else { reserved },
+        );
+    }
+    let permitted = !host.state_read_denied && (!writing || !host.state_write_denied);
+    if !permitted {
+        return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+    }
+    if !writing {
+        let loaded = load_record(&mut host, cost, budget, &space, &mut backing);
+        return loaded;
+    }
+    let mut next = Cell::Missing;
+    if number == STATE_SET {
+        let fault = authenticate_value(&mut data, value, &space, &backing);
+        if fault != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                fault,
+                if fault == Failure::Workspace { 0u64 } else { cost },
+            );
+        }
+        let start = data.first + 7;
+        let decoded = if data.literal {
+            state_bool::decode(&image, start, start + data.length)
+        } else {
+            state_bool::decode(&backing, start, start + data.length)
+        };
+        next = match decoded {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::DecodeError, cost);
+            }
+        };
+    }
+    host.journal = scalar_overlay::stage(host.journal, permitted, next);
+    refresh_scalar(&mut host);
+    effect(cost, false, 0)
+}
+
+#[test]
+fn bool_opening_is_exact_and_rebinding_revokes_mutation_access() {
+    let mut host = start(16);
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let installed = set_contract_address(&mut host, &address);
+    let scope = iroha_hash::hash_bytes(&address);
+    let name = b"balance";
+    let bound = bind_scalar(&mut host, scope, &name, 0, name.len(), true, Some(88));
+    let mut bytes = [0u8; 88];
+    let n = state_bool::encode(Cell::Off, &mut bytes);
+    let loaded = bind_bool_record(&mut host, &bytes, 0, 88);
+    let present = scalar_present(&host);
+    assert installed && bound && loaded && n == Some(88) && present;
+    bytes[87] = 1;
+    let altered = bind_bool_record(&mut host, &bytes, 0, 88);
+    let prior = write_bool_record(&host, &mut bytes);
+    let changed = scalar_changed(&host);
+    assert !altered && prior == None && !changed;
+    let absent = bind_scalar(&mut host, scope, &name, 0, name.len(), false, None);
+    let wrong = bind_bool_record(&mut host, &bytes, 0, 88);
+    let empty = bind_bool_record(&mut host, &bytes, 0, 0);
+    let reset = set_contract_address(&mut host, &address);
+    assert absent && !wrong && empty && reset && !host.record_bound;
 }

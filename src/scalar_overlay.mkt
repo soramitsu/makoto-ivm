@@ -1,0 +1,15 @@
+pub fn start(value: Cell) -> Journal {
+    Journal { original: value, current: value, touched: false }
+}
+pub fn stage(journal: Journal, allowed: bool, value: Cell) -> Journal {
+    if !allowed {
+        return journal;
+    }
+    Journal { original: journal.original, current: value, touched: true }
+}
+pub fn finish(journal: Journal, returned: bool) -> Journal {
+    if returned {
+        return journal;
+    }
+    start(journal.original)
+}

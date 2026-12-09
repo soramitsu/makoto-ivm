@@ -3,15 +3,36 @@
 use ivm::{IvmProfileId, Memory, VMError, VmTrap};
 use std::io::{self, Write};
 
+fn bool_record(value: bool) -> Vec<u8> {
+    use ivm_abi::state_value::*;
+    let schema = norito::encode_canonical(&StateValueSchemaV1 {
+        nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Bool)],
+    })
+    .unwrap();
+    norito::encode_canonical(&StateValueRecordV1 {
+        schema_hash: state_value_schema_hash_v1(&schema),
+        atoms: vec![StateValueAtomV1::Bool(value)],
+    })
+    .unwrap()
+}
+
 fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Result<()> {
     let verified = if mutation == 9 || mutation == 20 {
         let reason =
             ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
                 .unwrap_err();
         if mutation == 9 {
-            assert!(reason.to_string().contains("under-reports transitively reachable Dynamic syscall 0x0000fe"));
+            assert!(
+                reason
+                    .to_string()
+                    .contains("under-reports transitively reachable Dynamic syscall 0x0000fe")
+            );
         } else {
-            assert!(reason.to_string().contains("literal index validation failed"));
+            assert!(
+                reason
+                    .to_string()
+                    .contains("literal index validation failed")
+            );
         }
         ivm::verify_contract_artifact_for_profile(
             &contract_artifact(),
@@ -41,6 +62,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         33 => manifest.states.as_mut().unwrap()[0].name = "another".into(),
         34 => manifest.states.as_mut().unwrap()[0].type_name = "Int".into(),
         35 => manifest.states = None,
+        36 => manifest.entrypoints.as_mut().unwrap()[0].write_keys.clear(),
         _ => {}
     }
     let signed = manifest.try_signed(&ctx, 1_048_576, &keys).unwrap();
@@ -72,7 +94,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
-    if (30..=32).contains(&mutation) {
+    let writing = (40..=42).contains(&mutation);
+    let mut opening = vec![];
+    let mut state_key = None;
+    if (30..=32).contains(&mutation) || writing {
         use ivm::mock_wsv::{MockWorldStateView, WsvHost, contract_state_path};
         let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
         let address = "irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut"
@@ -80,7 +105,13 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             .unwrap();
         let key = contract_state_path(&address, &"balance".parse().unwrap()).unwrap();
         let mut world = MockWorldStateView::new();
-        if mutation != 30 {
+        if writing {
+            if mutation != 40 {
+                opening = bool_record(mutation == 42);
+                world.sc_set(key.as_ref(), opening.clone()).unwrap();
+            }
+            state_key = Some(key);
+        } else if mutation != 30 {
             world
                 .sc_set(
                     key.as_ref(),
@@ -96,6 +127,12 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         ledger
             .bind_contract_runtime_context(authority, address, "run".into())
             .unwrap();
+        if writing {
+            use ivm::host::IVMHost;
+            ledger
+                .begin_tx(&ivm::parallel::StateAccessSet::new())
+                .unwrap();
+        }
         vm.set_host(ledger);
     } else if mutation == 19 {
         vm.set_host(ivm::CoreHost::new());
@@ -123,6 +160,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         }
         5 => {
             assert!(prov.signature.verify(&prov.signer, &frame).is_err());
+            5
+        }
+        36 => {
+            assert_ne!(verified.manifest.entrypoints, signed.entrypoints);
             5
         }
         33..=35 => {
@@ -163,7 +204,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
             vm.select_entrypoint("run").unwrap();
             let result = vm.run();
             if mutation == 16 && gas == 10_000 {
-                assert!(matches!(result, Err(VMError::Trap(VmTrap::AssertionFailed))));
+                assert!(matches!(
+                    result,
+                    Err(VMError::Trap(VmTrap::AssertionFailed))
+                ));
                 assert!(vm.public_call_result_word(0).is_err());
             }
             match result {
@@ -199,7 +243,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     12 + quoted
                 }
                 Err(VMError::Trap(VmTrap::NumericFault(fault))) => 300 + fault.tag(),
-        other => panic!("case {ordinal}, unexpected result {other:?}"),
+                other => panic!("case {ordinal}, unexpected result {other:?}"),
             }
         }
     };
@@ -226,6 +270,8 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         input,
         if (30..=32).contains(&mutation) {
             mutation - 29
+        } else if writing {
+            mutation - 36
         } else {
             0
         },
@@ -234,6 +280,23 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     }
     for v in [&bytes, &frame, &name, &public, &signature, &hash] {
         out.write_all(v)?;
+    }
+    if let Some(key) = state_key {
+        use ivm::host::IVMHost;
+        let ledger = vm
+            .host_mut_any()
+            .unwrap()
+            .downcast_mut::<ivm::mock_wsv::WsvHost>()
+            .unwrap();
+        // Publish only a successful protected return. On refusal the immutable
+        // backing World still holds the predecessor, even after staged writes.
+        let changed = status == 0 && !ledger.finish_tx().unwrap().write_keys.is_empty();
+        let closing = ledger.wsv.sc_get(key.as_ref()).unwrap_or_default();
+        assert!(status == 0 || closing == opening);
+        out.write_all(&opening)?;
+        out.write_all(&u64::from(changed).to_le_bytes())?;
+        out.write_all(&(closing.len() as u64).to_le_bytes())?;
+        out.write_all(&closing)?;
     }
     for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, 160)] {
         let mut mem = vec![0; span];
@@ -377,6 +440,107 @@ fn main() -> io::Result<()> {
         eprintln!("{cases}");
         return Ok(());
     }
+    if selected.as_deref() == Some("--state-writes") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        use ivm::syscalls::*;
+        let meta =
+            ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+        let mut cntr = meta.contract_interface.unwrap();
+        cntr.states = vec![ivm::EmbeddedStateDescriptor {
+            name: "balance".into(),
+            ty: ivm::EmbeddedStateType::Bool,
+        }];
+        #[derive(Clone, Copy, PartialEq)]
+        enum Action {
+            Set,
+            Wildcard,
+            RestoreAbsence,
+            CorruptFrame,
+            WrongSchema,
+            WrongPath,
+            EarlyExit,
+            Delete,
+            Read,
+        }
+        use Action::*;
+        let literal = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
+        for action in [
+            Set,
+            Wildcard,
+            RestoreAbsence,
+            CorruptFrame,
+            WrongSchema,
+            WrongPath,
+            EarlyExit,
+            Delete,
+            Read,
+        ] {
+            let logical = if action == WrongPath {
+                "other"
+            } else {
+                "balance"
+            };
+            let path: iroha_model_base::state_path::StatePath = logical.parse().unwrap();
+            let path = ivm_abi::codec::encode_canonical_norito(&path).unwrap();
+            let key = if action == Wildcard {
+                "*"
+            } else {
+                "state:balance"
+            };
+            cntr.entrypoints[0].read_keys = vec![key.into()];
+            cntr.entrypoints[0].write_keys = if action == Read {
+                vec![]
+            } else {
+                vec![key.into()]
+            };
+            let mut base = original[..meta.header_len].to_vec();
+            base.extend(cntr.encode_section());
+            base.extend(&original[meta.code_offset..]);
+            let mut payload = bool_record(action != Wildcard);
+            if action == CorruptFrame {
+                payload[31] ^= 1;
+            } else if action == WrongSchema {
+                use ivm_abi::state_value::*;
+                payload = norito::encode_canonical(&StateValueRecordV1 {
+                    schema_hash: state_value_schema_hash_v1(b"another schema"),
+                    atoms: vec![StateValueAtomV1::Bool(true)],
+                })
+                .unwrap();
+            }
+            let call = |n| 0x62000000u32 | n;
+            let mut words = vec![];
+            if action != Read {
+                words.extend([0x340a0000, call(SYSCALL_STATE_DEL)]);
+            }
+            if !matches!(action, Delete | Read) {
+                words.extend([0x340a0000, 0x340b0001, call(SYSCALL_STATE_SET)]);
+            }
+            words.extend([0x340a0000, call(SYSCALL_STATE_GET), 0x20050a00]);
+            if action == RestoreAbsence {
+                words.extend([0x340a0000, call(SYSCALL_STATE_DEL)]);
+            }
+            if action == EarlyExit {
+                words.push(call(SYSCALL_EXIT));
+            }
+            words.extend_from_slice(&end);
+            let image = literal_workload(&base, &words, &[literal(&path), literal(&payload)]);
+            if action != Read {
+                run(&image, 10_000, 36)?;
+            }
+            for mutation in [1, 3, 33, 34] {
+                run(&image, 10_000, mutation)?;
+            }
+            for seed in 40..=42 {
+                for gas in [0, 90, 160, 230, 250, 280, 400, 500, 10_000] {
+                    run(&image, gas, seed)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--state-reads") {
         use ivm::EmbeddedStateType::*;
         use ivm::pointer_abi::{PointerType, encode_tlv};
@@ -481,7 +645,11 @@ fn main() -> io::Result<()> {
         for (literal, operations, bound, hosts) in [
             (
                 blob.clone(),
-                vec![0x6200005d, 0x200b0000 | PointerType::Blob as u32, 0x6200005e],
+                vec![
+                    0x6200005d,
+                    0x200b0000 | PointerType::Blob as u32,
+                    0x6200005e,
+                ],
                 16 + blob.len() as u64,
                 &[0, 19][..],
             ),

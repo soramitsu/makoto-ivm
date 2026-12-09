@@ -1,3 +1,4 @@
+use contract_binding::BoolAccess;
 fn outcome(stage: Stage, stop: Stop) -> Outcome {
     Outcome { binding: Binding::Accepted, stage: stage, stop: stop }
 }
@@ -15,6 +16,7 @@ fn body(
     deployed: bool,
     scalar_bound: bool,
     length_bound: bool,
+    record: BoolAccess,
 ) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
@@ -56,8 +58,7 @@ fn body(
             }
         } else if op == 0x60 || op == 0x62 {
             let n = if op == 0x60 { word & 255 } else { word & 0xffffff };
-            // These signed entries declare complete read-only access. COMMIT_OUTPUT
-            // has dynamic access in the stock contract classifier.
+            // COMMIT_OUTPUT has dynamic access in the stock classifier.
             if !baseline_surface::allows(n, true) || n == 0xfe {
                 return Stage::Bytecode;
             }
@@ -65,6 +66,9 @@ fn body(
                 && !(scalar_bound
                     && (n == baseline_host::STATE_HAS
                         || (n == baseline_host::STATE_LEN && length_bound)))
+                && !(record != BoolAccess::Unavailable && n == baseline_host::STATE_GET)
+                && !(record == BoolAccess::Write
+                    && (n == baseline_host::STATE_SET || n == baseline_host::STATE_DEL))
                 && n != baseline_host::STATE_PATH_FROM_NAME
                 && !(deployed && baseline_host::identity_sysvar(n))
                 && !(n == baseline_host::SYSVAR_CHAIN_ID && chain_bound)
@@ -101,7 +105,18 @@ fn body(
 fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
     let image = [1u8, 0, 0, 75, 0, 1, 0, 72];
     let region = Segment { header: 0, first: 0, cycles: 0 };
-    let stage = body(&image, image.len(), region, 0, false, false, false, false, false);
+    let stage = body(
+        &image,
+        image.len(),
+        region,
+        0,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
     assert stage == Stage::Bytecode;
 }
 
@@ -237,6 +252,7 @@ fn execute(
     }
     let region = baseline_image::segment(&view);
     let deployed = baseline_host::has_contract_address(&host);
+    let access = baseline_host::begin_scalar(&mut host, &image, selected.after_interface);
     let admitted = body(
         &image,
         used,
@@ -247,6 +263,7 @@ fn execute(
         deployed,
         baseline_host::bound_scalar(&host, &image, selected.after_interface),
         baseline_host::has_scalar_length(&host),
+        access,
     );
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
@@ -443,7 +460,7 @@ pub fn run(
     published: &mut [u8],
 ) -> Outcome {
     let empty = b"";
-    execute(
+    let outcome = execute(
         &image,
         used,
         &manifest,
@@ -461,7 +478,9 @@ pub fn run(
         &mut backing,
         &mut host,
         &mut published,
-    )
+    );
+    baseline_host::finish_scalar(&mut host, outcome.stage == Stage::Returned);
+    outcome
 }
 pub fn run_with_arguments(
     image: &[u8],
@@ -481,7 +500,7 @@ pub fn run_with_arguments(
     host: &mut State,
     published: &mut [u8],
 ) -> Outcome {
-    execute(
+    let outcome = execute(
         &image,
         used,
         &manifest,
@@ -499,7 +518,9 @@ pub fn run_with_arguments(
         &mut backing,
         &mut host,
         &mut published,
-    )
+    );
+    baseline_host::finish_scalar(&mut host, outcome.stage == Stage::Returned);
+    outcome
 }
 
 #[test]
@@ -509,10 +530,54 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
     let beyond = [16u8, 10, 5, 0x30, 0, 1, 0, 0x48];
     let replaced = [0u8, 10, 12, 0x20, 0, 0, 12, 0x31, 0, 1, 0, 0x48];
     let late = [0u8, 0, 5, 0x20, 0, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let a = body(&accepted, accepted.len(), region, 2, false, false, false, false, false);
-    let b = body(&beyond, beyond.len(), region, 2, false, false, false, false, false);
-    let c = body(&replaced, replaced.len(), region, 2, false, false, false, false, false);
-    let d = body(&late, late.len(), region, 2, false, false, false, false, false);
+    let a = body(
+        &accepted,
+        accepted.len(),
+        region,
+        2,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
+    let b = body(
+        &beyond,
+        beyond.len(),
+        region,
+        2,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
+    let c = body(
+        &replaced,
+        replaced.len(),
+        region,
+        2,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
+    let d = body(
+        &late,
+        late.len(),
+        region,
+        2,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
     assert a == Stage::Execution
         && b == Stage::Bytecode
         && c == Stage::Bytecode
@@ -523,8 +588,30 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
 fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
     let image = [0x20u8, 0, 1, 0x62, 0, 1, 0, 0x48];
     let region = Segment { header: 0, first: 0, cycles: 0 };
-    let missing = body(&image, image.len(), region, 0, false, false, false, false, false);
-    let supplied = body(&image, image.len(), region, 0, false, true, false, false, false);
+    let missing = body(
+        &image,
+        image.len(),
+        region,
+        0,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
+    let supplied = body(
+        &image,
+        image.len(),
+        region,
+        0,
+        false,
+        true,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
     assert missing == Stage::RequiresHost && supplied == Stage::Execution;
 }
 
@@ -532,8 +619,30 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
 fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
     let region = Segment { header: 0, first: 0, cycles: 10 };
     let code = [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 1, 0, 72];
-    let generic = body(&code, code.len(), region, 0, false, false, false, false, false);
-    let deployed = body(&code, code.len(), region, 0, false, false, true, false, false);
+    let generic = body(
+        &code,
+        code.len(),
+        region,
+        0,
+        false,
+        false,
+        false,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
+    let deployed = body(
+        &code,
+        code.len(),
+        region,
+        0,
+        false,
+        false,
+        true,
+        false,
+        false,
+        BoolAccess::Unavailable,
+    );
     let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
     let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);
     assert !separate

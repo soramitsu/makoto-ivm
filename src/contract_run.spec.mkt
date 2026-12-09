@@ -36,6 +36,9 @@ pub struct Outcome {
 /// guest state and host publications if the image or supported authority scope is refused.
 /// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
 /// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
+/// A typed durable scalar becomes eligible for caller publication only after a
+/// protected return. The caller enforces the transaction output budget and
+/// publishes the slot together with all other effects, or discards them all.
 pub fn run(
     image: &[u8],
     used: usize,
