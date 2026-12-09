@@ -283,7 +283,10 @@ diagnostic control only. Add `--suite order` for the State check-order cases of
 can apply to one GET, SET or DEL, single-slot and general. The generator
 predicts the first failing check from that list and reports every case where
 CoreHost disagrees, so the list is itself compared with Rust; cases where
-Makoto stops locally are pinned. `python3 conformance/prove_scalar_overlay.py
+Makoto stops locally are pinned. `--suite traps` compares the cycle bound
+(with the pipeline header policy applied), CONTRACT_ABORT descriptor frames,
+registers and gas, and records what Rust reports for a declared error type.
+`python3 conformance/prove_scalar_overlay.py
 --kamotsu PATH --state-reserve` replays the reservation proofs.
 `conformance/bench_general_state.py` times the heaviest of these calls in
 the checked Makoto build (`conformance/general_bench`) against the release

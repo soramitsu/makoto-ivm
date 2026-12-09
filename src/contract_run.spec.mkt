@@ -36,6 +36,24 @@ pub struct Outcome {
 /// guest state and host publications if the image or supported authority scope is refused.
 /// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
 /// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
+///
+/// Trap rules settled against CoreHost (conformance general_state --suite traps):
+/// - ExceededMaxCycles. The pipeline baseline header policy refuses max_cycles
+///   zero (MissingMaxCycles, here BadImage) and accepts a nonzero bound in
+///   any mode, which the deployed entry then enforces: an instruction that
+///   would start with cycles at or above the bound stops with CycleLimit at
+///   its own PC, its gas not charged, and the run is rolled back. A ZK mode bit
+///   without the CNTR feature bit is refused at artifact verification; ZK
+///   artifacts are refused here (Unsupported).
+/// - CONTRACT_ABORT (AssertionFailed with details in Rust). See
+///   baseline_host::contract_abort. Makoto admits no CNTR error types, so a
+///   funded call traps NoritoInvalid charged 16 + descriptor bytes. The Rust
+///   ContractAbort trap for a declared type, halting at the next PC and
+///   charged 16 + descriptor + message bytes, is refused before execution.
+/// - AbiTypeNotAllowed. ABI v1 allows every production pointer type, so a
+///   contract entry cannot reach it; only the test-gated type 0x0FFE and the
+///   C10 generic carrier policy restrict types. pointer_abi::allowed keeps
+///   that rule for the C10 profile only.
 /// A typed durable scalar becomes eligible for caller publication only after a
 /// protected return. The caller installs the effective output limits before entry. The host
 /// reserves retained output before staging each mutation. On failure the caller

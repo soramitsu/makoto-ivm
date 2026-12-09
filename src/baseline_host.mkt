@@ -639,6 +639,51 @@ fn authenticate_value(blob: &mut Value, pointer: u64, space: &Layout, backing: &
     blob.first = first;
     Failure::Clear
 }
+pub fn contract_abort(
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let inspected = raw_value(args[0], &mut host, &space, &backing, &image, &view);
+    let descriptor = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if descriptor.type_id != pointer_abi::type_id(Kind::NoritoBytes) || descriptor.length > 65536 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let mut source = descriptor;
+    let fault = authenticate_value(&mut source, args[0], &space, &backing);
+    if fault != Failure::Clear {
+        return pointer_failure(&mut host, fault, 0);
+    }
+    let first = source.first + 7;
+    let framed = if source.literal {
+        let checked = error_descriptor::canonical(&image, first, first + source.length);
+        checked
+    } else {
+        let checked = error_descriptor::canonical(&backing, first, first + source.length);
+        checked
+    };
+    if !framed || args[1] > 0xffffffff {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    // No interface admitted by contract_binding carries error messages.
+    let cost = 16 + source.length as u64;
+    if budget < cost {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    // The handler refuses nonzero r12 to r15 and then any descriptor that is
+    // not one of the CNTR error types; admitted interfaces declare none.
+    pointer_failure(&mut host, Failure::NoritoInvalid, cost)
+}
+
 fn copy_blob(out: &mut [u8], blob: Value, backing: &[u8], image: &[u8]) {
     let mut i: usize = 0;
     while i < blob.length && i < out.len()

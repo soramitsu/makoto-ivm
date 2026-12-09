@@ -453,6 +453,9 @@ fn execute(
                 && (!deployed_entry || !baseline_host::registrations_enabled(&host)) {
                 return Stop::ExternalInstruction;
             }
+            if number == baseline_host::CONTRACT_ABORT && !deployed_entry {
+                return Stop::ExternalInstruction;
+            }
             if !host_enabled
                 || !has_handler(
                     number,
@@ -533,6 +536,25 @@ fn execute(
                     &view,
                 );
                 changed
+            } else if number == baseline_host::CONTRACT_ABORT {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                    reg(&machine, 15),
+                ];
+                let aborted = baseline_host::contract_abort(
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &backing,
+                    &code,
+                    &view,
+                );
+                aborted
             } else if scan {
                 let args = [
                     argument,
@@ -1200,6 +1222,7 @@ fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
 pub fn has_handler(number: u32, identity: bool, state: bool, chain: bool, authority: bool) -> bool {
     number == signature_syscall::NUMBER
         || (identity && baseline_host::identity_sysvar(number))
+        || number == baseline_host::CONTRACT_ABORT
         || (state
             && (baseline_host::scalar_query(number)
                 || number == baseline_host::STATE_SCAN

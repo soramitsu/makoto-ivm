@@ -1,0 +1,132 @@
+use payload::Layout;
+
+fn schema_id() -> [u8; 16] {
+    let label = b"iroha_data_model::smart_contract::manifest::ContractErrorTypeDescriptor";
+    sha256::schema_hash(&label)
+}
+
+fn exact_text(data: &[u8], start: usize, end: usize, layout: Layout) -> bool {
+    match payload::read_string(&data, start, end, layout) {
+        Some(s) => s.end == end,
+        None => false,
+    }
+}
+
+pub fn canonical(data: &[u8], start: usize, end: usize) -> bool {
+    if start > end || end > data.len() || end - start < 40 {
+        return false;
+    }
+    let mut head = [0u8; 40];
+    let mut k = 0usize;
+    while k < 40
+        decreases 40 - k
+    {
+        head[k] = data[start + k];
+        k += 1;
+    }
+    let id = schema_id();
+    let header = match frame::inspect_header(&head, &id) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    // The canonical encoder writes compact lengths with no alignment padding.
+    if header.layout != Layout::Compact || header.size != end - start - 40 {
+        return false;
+    }
+    if frame::extend_crc_range(0, &data, start + 40, end) != Some(header.checksum) {
+        return false;
+    }
+    let used = end;
+    let layout = header.layout;
+    let identity = match payload::read_field(&data, start + 40, used, layout) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if !exact_text(&data, identity.start, identity.end, layout) {
+        return false;
+    }
+    let variants = match payload::read_field(&data, identity.end, used, layout) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if variants.end != used {
+        return false;
+    }
+    let count = match payload::read_count(&data, variants.start, variants.end, layout) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut at = count.next;
+    let mut i = 0u64;
+    while i < count.value && at < variants.end
+        decreases variants.end - at
+    {
+        let element = match payload::read_field(&data, at, variants.end, layout) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if element.end <= at {
+            return false;
+        }
+        let name = match payload::read_field(&data, element.start, element.end, layout) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if !exact_text(&data, name.start, name.end, layout) {
+            return false;
+        }
+        let code = match payload::read_field(&data, name.end, element.end, layout) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if code.end != element.end || code.end - code.start != 4 {
+            return false;
+        }
+        at = element.end;
+        i += 1;
+    }
+    i == count.value && at == variants.end
+}
+
+#[test]
+fn rust_descriptor_frames_are_canonical_and_edits_are_not() {
+    let one = b"\x4e\x52\x54\x30\x00\x00\x5b\x18\x0e\x67\xce\x29\xea\x51\x00\xaf\x75\x7f\x1a\x14\xa5\x55\x00\x29\x00\x00\x00\x00\x00\x00\x00\x5d\x6f\xf5\xe9\x9f\xa0\xe2\x4e\x02\x11\x10\x70\x6b\x67\x3a\x75\x6e\x69\x74\x2f\x46\x61\x69\x6c\x75\x72\x65\x16\x01\x00\x00\x00\x00\x00\x00\x00\x0d\x07\x06\x44\x65\x6e\x69\x65\x64\x04\x01\x00\x00\x00";
+    let two = b"\x4e\x52\x54\x30\x00\x00\x5b\x18\x0e\x67\xce\x29\xea\x51\x00\xaf\x75\x7f\x1a\x14\xa5\x55\x00\x1f\x00\x00\x00\x00\x00\x00\x00\x6b\x54\xdf\x22\xad\xf2\x6a\x88\x02\x02\x01\x61\x1b\x02\x00\x00\x00\x00\x00\x00\x00\x08\x02\x01\x42\x04\x01\x00\x00\x00\x09\x03\x02\x43\x64\x04\x2c\x01\x00\x00";
+    let a = canonical(&one, 0, one.len());
+    let b = canonical(&two, 0, two.len());
+    let short = canonical(&one, 0, one.len() - 1);
+    let mut edited = [0u8; 81];
+    let mut i = 0usize;
+    while i < 81
+        decreases 81 - i
+    {
+        edited[i] = one[i];
+        i += 1;
+    }
+    edited[45] = 0xff;
+    let corrupt = canonical(&edited, 0, 81);
+    let mut shifted = [0u8; 84];
+    let mut j = 0usize;
+    while j < 81
+        decreases 81 - j
+    {
+        shifted[j + 3] = one[j];
+        j += 1;
+    }
+    let offset = canonical(&shifted, 3, 84);
+    assert a && b && !short && !corrupt && offset;
+}

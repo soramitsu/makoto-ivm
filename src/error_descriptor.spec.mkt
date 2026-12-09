@@ -1,0 +1,17 @@
+/// The canonical Norito frame of iroha_data_model ContractErrorTypeDescriptor,
+/// the r10 argument of CONTRACT_ABORT. CoreHost decodes it with
+/// decode_canonical_norito while quoting the call, so a frame refused here
+/// stops the call before any charge.
+///
+/// Wire form (Rust evidence, flags 0x02): a 40-byte header naming the schema
+/// iroha_data_model::smart_contract::manifest::ContractErrorTypeDescriptor,
+/// then two compact length-prefixed fields: identity, a compact
+/// length-prefixed UTF-8 string, and variants, a fixed u64 count followed by
+/// that many compact length-prefixed elements. Each element holds two fields:
+/// name, a compact length-prefixed UTF-8 string, and code, exactly four bytes
+/// of little-endian u32. Every field and element must be consumed exactly and
+/// the struct must end the frame. The descriptor rules themselves (identity
+/// characters, variant names, increasing nonzero codes) are checked by
+/// CoreHost after the charge and are not part of this predicate.
+/// The frame occupies data[start..end].
+pub fn canonical(data: &[u8], start: usize, end: usize) -> bool;

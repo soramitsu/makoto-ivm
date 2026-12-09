@@ -101,6 +101,32 @@ pub struct StagedGas {
 /// Both retire after the five-gas instruction and sixteen-gas host charges are funded.
 pub const EXIT: u32 = 1;
 pub const ABORT: u32 = 2;
+pub const CONTRACT_ABORT: u32 = 4;
+/// CONTRACT_ABORT, r10 = &NoritoBytes(ContractErrorTypeDescriptor), r11 = code,
+/// r12 to r15 = 0, in deployed entries. CoreHost forwards it to DefaultHost.
+/// The quote, which charges nothing when it fails, checks in order: the r10
+/// envelope header (pointer ABI), its type is NoritoBytes and its payload at
+/// most 65,536 bytes (NoritoInvalid), the envelope digest, the canonical
+/// descriptor frame (error_descriptor::canonical, else NoritoInvalid), r11 at
+/// most u32::MAX (NoritoInvalid), and then gas: 16 + payload + the length of
+/// the interface error message for (identity, code), else OutOfGas. The
+/// handler, charging the quote, refuses nonzero r12 to r15, a descriptor that
+/// fails its own rules, a code it does not name, or a descriptor absent from
+/// the CNTR error types (all NoritoInvalid). Otherwise the VM halts with
+/// ContractAbort { contract: seiyaku name, name: variant name, error_type:
+/// identity, schema_hash, code, message } at the next PC, charged the quote.
+/// contract_binding admits only interfaces without error types or messages,
+/// so every funded CONTRACT_ABORT that Makoto runs traps NoritoInvalid,
+/// charged 16 + payload, exactly as CoreHost does for such an interface.
+pub fn contract_abort(
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
 pub fn terminates(number: u32) -> bool;
 
 pub const INT_FROM_I64: u32 = 0x010100;

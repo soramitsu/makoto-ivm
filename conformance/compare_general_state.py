@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--kamotsu", type=Path, required=True)
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--keep", type=Path, help="write the Rust binary and case stream here")
-    parser.add_argument("--suite", choices=["general", "order"], default="general",
+    parser.add_argument("--suite", choices=["general", "order", "traps"], default="general",
                         help="order: the mechanical State check-order cases")
     args = parser.parse_args()
     root = args.iroha.resolve(strict=True)

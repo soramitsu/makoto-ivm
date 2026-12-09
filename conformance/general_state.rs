@@ -11,6 +11,7 @@ mod general_programs;
 mod state_order;
 use general_programs::*;
 use ivm::{EmbeddedStateType as Ty, IvmProfileId, Memory, VMError, VmTrap};
+use ivm::pointer_abi::{PointerType, encode_tlv};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -25,6 +26,9 @@ fn status_of(result: Result<(), VMError>) -> u64 {
             ivm::HostOutputResource::Bytes => 26,
         },
         Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
+        Err(VMError::Trap(VmTrap::ExceededMaxCycles)) => 3,
+        Err(VMError::Trap(VmTrap::ContractAbort { .. })) => 4,
+        Err(VMError::Trap(VmTrap::AbiTypeNotAllowed { .. })) => 5,
         Err(VMError::Trap(VmTrap::SyscallOutOfGas { phase, .. })) => 100 + u64::from(phase),
         Err(VMError::Trap(VmTrap::AssertionFailed)) => 2,
         Err(VMError::Trap(VmTrap::PermissionDenied)) => 13,
@@ -46,6 +50,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 struct Ran {
+    detail: String,
     line: String,
     status: u64,
     remaining: u64,
@@ -86,9 +91,14 @@ fn run_core(
         .and_then(|()| vm.select_entrypoint("run"))
     {
         eprintln!("CoreHost refuses to load: {error:?}");
-        return Ran { line: "990 - - - - - - - - -".into(), status: 990, remaining: gas, items: 0, bytes: 0 };
+        return Ran { detail: format!("{error:?}"), line: "990 - - - - - - - - -".into(), status: 990, remaining: gas, items: 0, bytes: 0 };
     }
-    let status = status_of(vm.run());
+    let result = vm.run();
+    let detail = match &result {
+        Ok(()) => String::new(),
+        Err(error) => format!("{error:?}"),
+    };
+    let status = status_of(result);
     let mut input = vec![0; 4096];
     vm.load_bytes(Memory::INPUT_START, &mut input).unwrap();
     let digest = iroha_crypto::Hash::new(&input);
@@ -128,7 +138,7 @@ fn run_core(
     } else {
         format!("{status} {pc} {remaining} - - - - - - -")
     };
-    Ran { line, status, remaining, items, bytes }
+    Ran { detail, line, status, remaining, items, bytes }
 }
 
 /// Diagnostic control: the WsvHost mock has no output meter and no ledger
@@ -269,6 +279,16 @@ fn main() -> io::Result<()> {
         pinned: vec![],
     };
 
+    if std::env::args().nth(2).as_deref() == Some("traps") {
+        traps(&mut e)?;
+        e.out.write_all(&0u64.to_le_bytes())?;
+        std::fs::write(&expected_path, &e.expected)?;
+        for line in &e.pinned {
+            eprintln!("pinned {line}");
+        }
+        eprintln!("{}", e.cases);
+        return Ok(());
+    }
     if std::env::args().nth(2).as_deref() == Some("order") {
         let totals = state_order::emit(&mut e)?;
         e.out.write_all(&0u64.to_le_bytes())?;
@@ -492,5 +512,214 @@ fn main() -> io::Result<()> {
         eprintln!("pinned {line}");
     }
     eprintln!("{}", e.cases);
+    Ok(())
+}
+
+/// The traps the peer cannot publish yet, at library level against CoreHost:
+/// the program-header cycle bound (ZK mode only in Rust) and CONTRACT_ABORT.
+/// Every Rust trap is printed with its details.
+fn traps(e: &mut Emitter<'_>) -> io::Result<()> {
+    use iroha_data_model::smart_contract::manifest::{
+        ContractErrorMessage, ContractErrorTypeDescriptor, ContractErrorVariantDescriptor,
+    };
+    let (program, ops, world) = main_program();
+    let all = ["alpha", "beta", "gamma"];
+    let rows_of = |p: &Program| openings(p, &all, &world);
+    let mut emit_image = |e: &mut Emitter<'_>, label: &str, image: &[u8], program: &Program, gas: u64, kind: u64| -> io::Result<Option<Ran>> {
+        let signed = match try_sign(image, &e.keys) {
+            Ok(s) => s,
+            Err(reason) => {
+                eprintln!("traps {label}: Rust refuses the artifact: {reason}");
+                return Ok(None);
+            }
+        };
+        let ran = run_core(image, &e.keys, &world, gas, UNLIMITED);
+        eprintln!("traps {label} gas {gas}: CoreHost {} {}", ran.line.split(' ').take(3).collect::<Vec<_>>().join(" "), ran.detail);
+        // The pipeline applies the baseline header policy before CoreHost
+        // runs anything; an artifact it refuses must be refused by Makoto.
+        let meta = ivm_abi::metadata::ProgramMetadata {
+            version_major: image[4],
+            version_minor: image[5],
+            mode: image[6],
+            max_cycles: u64::from_le_bytes(image[8..16].try_into().unwrap()),
+            abi_version: image[16],
+        };
+        let kind = match ivm_abi::baseline::validate_header_policy(&meta, image[7]) {
+            Ok(()) => kind,
+            Err(reason) => {
+                eprintln!("traps {label}: pipeline header policy refuses: {reason:?}");
+                2
+            }
+        };
+        let rows = rows_of(program);
+        write_case(e, image, &signed, &rows, gas, UNLIMITED, kind, &ran.line, label)?;
+        Ok(Some(ran))
+    };
+    let patched = |image: &[u8], zk: bool, cycles: u64| {
+        let mut image = image.to_vec();
+        if zk {
+            image[6] |= 1;
+        }
+        image[8..16].copy_from_slice(&cycles.to_le_bytes());
+        image
+    };
+    let base = program.image(e.original, &ops);
+    // A deployed entry enforces the header bound outside ZK mode too: the
+    // smallest bound that completes, one below it, and small bounds.
+    let plain = |cycles: u64| run_core(&patched(&base, false, cycles), &e.keys, &world, 100_000, UNLIMITED).status;
+    let (mut low, mut high) = (0u64, 4096u64);
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if plain(mid) == 0 { high = mid } else { low = mid }
+    }
+    for cycles in [1u64, 2, 10, high - 1, high, high + 1, 0] {
+        emit_image(e, &format!("cycles-plain {cycles}"), &patched(&base, false, cycles), &program, 100_000, 0)?;
+    }
+    // ZK mode: find the smallest bound that completes.
+    let probe = |cycles: u64| run_core(&patched(&base, true, cycles), &e.keys, &world, 100_000, UNLIMITED);
+    let unbounded = probe(0);
+    eprintln!("traps zk unbounded: {} {}", unbounded.line.split(' ').take(3).collect::<Vec<_>>().join(" "), unbounded.detail);
+    let (mut lo, mut hi) = (0u64, 4096u64);
+    if probe(hi).status == 0 {
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if probe(mid).status == 0 { hi = mid } else { lo = mid }
+        }
+    }
+    for cycles in [0u64, 1, hi - 1, hi, hi + 1] {
+        emit_image(e, &format!("cycles-zk {cycles}"), &patched(&base, true, cycles), &program, 100_000, 0)?;
+    }
+
+    // CONTRACT_ABORT: r10 = &NoritoBytes(ContractErrorTypeDescriptor),
+    // r11 = code, r12..r15 = 0.
+    let descriptor = ContractErrorTypeDescriptor {
+        identity: "pkg:unit/Failure".into(),
+        variants: vec![ContractErrorVariantDescriptor { name: "Denied".into(), code: 1 }],
+    };
+    let encoded = norito::encode_canonical(&descriptor).unwrap();
+    let two = ContractErrorTypeDescriptor {
+        identity: "a".into(),
+        variants: vec![
+            ContractErrorVariantDescriptor { name: "B".into(), code: 1 },
+            ContractErrorVariantDescriptor { name: "Cd".into(), code: 300 },
+        ],
+    };
+    eprintln!("traps descriptor {}", hex(&encoded));
+    eprintln!("traps descriptor-two {}", hex(&norito::encode_canonical(&two).unwrap()));
+    let abort = |payload: &[u8], ty: PointerType, code: u32, r12: u32, declared: bool| {
+        let literal = encode_tlv(ty, payload).unwrap();
+        let words = vec![
+            0x340a0000,
+            0x200b0000 | code,
+            0x200c0000 | r12,
+            0x200d0000,
+            0x200e0000,
+            0x200f0000,
+            0x62000000 | ivm::syscalls::SYSCALL_CONTRACT_ABORT,
+        ];
+        let meta = ivm::ProgramMetadata::parse_for_profile(e.original, IvmProfileId::BASELINE_ABI_V1).unwrap();
+        let mut cntr = meta.contract_interface.clone().unwrap();
+        cntr.states = program.states.iter().map(|(n, t, _)| ivm::EmbeddedStateDescriptor { name: (*n).into(), ty: t.clone() }).collect();
+        let named: Vec<String> = program.states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
+        cntr.entrypoints[0].read_keys = named.clone();
+        cntr.entrypoints[0].write_keys = named;
+        if declared {
+            cntr.error_types = vec![descriptor.clone()];
+            cntr.error_messages = vec![ContractErrorMessage {
+                error_type: descriptor.identity.clone(),
+                code: 1,
+                message: "denied by policy".into(),
+            }];
+        }
+        let mut image = e.original[..meta.header_len].to_vec();
+        image.extend(cntr.encode_section());
+        image.extend(&e.original[meta.code_offset..]);
+        let mut all_words = words;
+        all_words.extend(END);
+        literal_workload(&image, &all_words, &[literal])
+    };
+    // Frame edits with a recomputed CRC64-XZ checksum: each decides whether
+    // the quote refuses the descriptor (no charge) or the handler does.
+    fn crc64(data: &[u8]) -> u64 {
+        let mut crc = !0u64;
+        for &b in data {
+            crc ^= u64::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xc96c_5795_d787_0f42 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let reframe = |payload: &[u8], flags: u8| {
+        let mut f = encoded[..40].to_vec();
+        f[23..31].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        f[31..39].copy_from_slice(&crc64(payload).to_le_bytes());
+        f[39] = flags;
+        f.extend(payload);
+        f
+    };
+    assert_eq!(reframe(&encoded[40..], 2), encoded, "CRC64-XZ reproduces the Rust frame");
+    let body = encoded[40..].to_vec();
+    let identity = &body[2..18];
+    let element = [&[0x0du8, 0x07, 0x06][..], b"Denied", &[0x04, 1, 0, 0, 0]].concat();
+    let variants = |count: u64, elements: &[u8]| {
+        let mut v = count.to_le_bytes().to_vec();
+        v.extend(elements);
+        let mut f = vec![v.len() as u8];
+        f.extend(v);
+        f
+    };
+    let ident = |text: &[u8]| {
+        let mut f = vec![text.len() as u8 + 1, text.len() as u8];
+        f.extend(text);
+        f
+    };
+    let mut bad_utf8 = identity.to_vec();
+    bad_utf8[0] = 0xff;
+    let code3 = [&[0x0cu8, 0x07, 0x06][..], b"Denied", &[0x03, 1, 0, 0]].concat();
+    let edits: Vec<(&str, Vec<u8>)> = vec![
+        ("frame-identity-slack", [vec![0x12, 0x10], identity.to_vec(), vec![0], variants(1, &element)].concat()),
+        ("frame-trailing", [body.clone(), vec![0]].concat()),
+        ("frame-count2", [ident(identity), variants(2, &element)].concat()),
+        ("frame-code3", [ident(identity), variants(1, &code3)].concat()),
+        ("frame-utf8", [ident(&bad_utf8), variants(1, &element)].concat()),
+        ("frame-no-variants", [ident(identity), variants(0, &[])].concat()),
+        ("frame-empty-identity", [ident(b""), variants(1, &element)].concat()),
+        ("frame-long-length", [vec![0x91, 0x00, 0x10], identity.to_vec(), variants(1, &element)].concat()),
+    ];
+    let mut framed: Vec<(String, Vec<u8>)> =
+        edits.into_iter().map(|(l, p)| (l.to_string(), reframe(&p, 2))).collect();
+    framed.push(("frame-fixed-flags".into(), reframe(&body, 0)));
+    let mut bad_crc = encoded.clone();
+    bad_crc[31] ^= 1;
+    framed.push(("frame-checksum".into(), bad_crc));
+    let mut cases: Vec<(String, Vec<u8>, u64)> = framed
+        .iter()
+        .map(|(l, f)| (l.clone(), abort(f, PointerType::NoritoBytes, 1, 0, false), 0))
+        .collect();
+    let fixed: Vec<(&str, Vec<u8>, u64)> = vec![
+        ("abort-undeclared", abort(&encoded, PointerType::NoritoBytes, 1, 0, false), 0),
+        ("abort-code0", abort(&encoded, PointerType::NoritoBytes, 0, 0, false), 0),
+        ("abort-r12", abort(&encoded, PointerType::NoritoBytes, 1, 5, false), 0),
+        ("abort-blob", abort(&encoded, PointerType::Blob, 1, 0, false), 0),
+        ("abort-garbage", abort(&[1, 2, 3], PointerType::NoritoBytes, 1, 0, false), 0),
+        ("abort-65537", abort(&vec![0; 65_537], PointerType::NoritoBytes, 1, 0, false), 0),
+        ("abort-declared", abort(&encoded, PointerType::NoritoBytes, 1, 0, true), 2),
+        ("abort-declared-code2", abort(&encoded, PointerType::NoritoBytes, 2, 0, true), 2),
+    ];
+    cases.extend(fixed.into_iter().map(|(l, i, k)| (l.to_string(), i, k)));
+    for (label, image, kind) in cases {
+        let label = label.as_str();
+        let kind_for = |e: &Emitter<'_>| kind;
+        let k = kind_for(e);
+        if let Some(ran) = emit_image(e, label, &image, &program, 100_000, k)? {
+            if ran.status != 0 && ran.status != 990 {
+                let used = 100_000 - ran.remaining;
+                for gas in [used.saturating_sub(1), used] {
+                    emit_image(e, &format!("{label}-gas"), &image, &program, gas, k)?;
+                }
+            }
+        }
+    }
     Ok(())
 }

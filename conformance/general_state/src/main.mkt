@@ -100,6 +100,9 @@ fn status_of(invocation: contract_run::Outcome, host: &baseline_host::State) -> 
     if invocation.stage == Stage::Execution && invocation.stop == Stop::AssertionFailed {
         return 2;
     }
+    if invocation.stage == Stage::Execution && invocation.stop == Stop::CycleLimit {
+        return 3;
+    }
     if invocation.stage != Stage::Execution || invocation.stop != Stop::HostFault {
         return 990;
     }
