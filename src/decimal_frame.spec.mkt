@@ -1,0 +1,18 @@
+use numeric_frame::IntValue;
+use numeric_frame::IntStructure;
+use numeric_frame::IntBody;
+
+/// A V1 Decimal stores a signed 512-bit mantissa followed by a scale in 0..28.
+/// Canonical zero has scale zero. At positive scale the mantissa has no factor ten.
+#[derive(Copy)]
+pub struct Decimal {
+    pub value: IntValue,
+    pub scale: u8,
+}
+
+pub fn structure(bytes: &[u8], used: usize) -> IntStructure;
+/// Decode the signed prefix and scale. The caller funds and checks divisibility
+/// before rejecting any trailing bytes. This ordering determines metered faults.
+pub fn body(bytes: &[u8], used: usize, out: &mut Option<Decimal>) -> IntBody;
+pub fn canonical(value: &Decimal) -> bool;
+pub fn write(value: &Decimal, out: &mut [u8]) -> Option<usize>;

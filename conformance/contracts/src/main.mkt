@@ -60,7 +60,13 @@ fn check_machine(
 {
     let mut space = baseline_memory::windowed_layout(100, 256, false);
     let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
-    let input = baseline_memory::add_window(&mut space, 0x200000, 160);
+    let typed = fields[16] >= 60 && fields[16] <= 73;
+    let scanning = fields[16] >= 50 && fields[16] <= 53;
+    let input = baseline_memory::add_window(
+        &mut space,
+        0x200000,
+        if scanning || typed { 2048usize } else { 160usize },
+    );
     if !heap || !input {
         return false;
     }
@@ -71,11 +77,30 @@ fn check_machine(
     if !bound {
         return false;
     }
-    if fields[16] != 0 {
+    if scanning {
+        let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        let named = baseline_host::set_contract_address(&mut host, &address);
+        let scope = iroha_hash::hash_bytes(&address);
+        let slot = b"balance";
+        let mut rows = [0u8; 1024];
+        let size = number() as usize;
+        let got = fill(&mut rows, size);
+        let installed = baseline_host::bind_bool_map(
+            &mut host,
+            scope,
+            &slot,
+            slot.len(),
+            &rows,
+            size,
+        );
+        if !got || !named || !installed {
+            return false;
+        }
+    } else if fields[16] != 0 {
         let mut address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
         // The certified Worker cases carry the actual deployed address and
         // either an absent (7) or present (8) predecessor value.
-        if fields[16] >= 7 {
+        if (fields[16] == 7 || fields[16] == 8) {
             let read = fill(&mut address, 60);
             if !read {
                 return false;
@@ -85,7 +110,7 @@ fn check_machine(
         let scope = iroha_hash::hash_bytes(&address);
         let mut slot = [0u8; 128];
         let mut slot_len = 7usize;
-        if fields[16] >= 7 {
+        if (fields[16] == 7 || fields[16] == 8) {
             slot_len = number() as usize;
             let got = fill(&mut slot, slot_len);
             if !got {
@@ -101,11 +126,27 @@ fn check_machine(
                 at += 1;
             }
         }
-        let absent = fields[16] == 1 || fields[16] == 4 || fields[16] == 7;
+        let tag = if typed {
+            let value = number();
+            value
+        } else {
+            3u64
+        };
+        let original_size = if typed {
+            let n = number();
+            n
+        } else {
+            88u64
+        };
+        let absent = original_size == 0
+            || fields[16] == 1
+            || fields[16] == 4
+            || fields[16] == 7
+            || fields[16] == 9;
         let size = if absent {
             None
-        } else if fields[16] >= 5 {
-            Some(88usize)
+        } else if typed || (fields[16] >= 5 && fields[16] <= 10) {
+            Some(original_size as usize)
         } else if fields[16] == 2 {
             Some(0usize)
         } else {
@@ -120,11 +161,27 @@ fn check_machine(
             !absent,
             size,
         );
-        if fields[16] >= 4 {
-            let mut bytes = [0u8; 88];
-            let n = if absent { 0usize } else { 88usize };
+        if typed || (fields[16] >= 4 && fields[16] <= 10) {
+            let mut bytes = [0u8; 1024];
+            let n = if absent { 0usize } else { original_size as usize };
             let read = fill(&mut bytes, n);
-            let bound_record = baseline_host::bind_bool_record(&mut host, &bytes, 0, n);
+            let bound_record = baseline_host::bind_record(&mut host, tag as u8, &bytes, 0, n);
+            if fields[16] == 9 || fields[16] == 10 {
+                let mut rows = [0u8; 128];
+                let size = number() as usize;
+                let got = fill(&mut rows, size);
+                let bound_prefix = baseline_host::bind_scalar_prefix(
+                    &mut host,
+                    scope,
+                    &slot,
+                    slot_len,
+                    &rows,
+                    size,
+                );
+                if !got || !bound_prefix {
+                    return false;
+                }
+            }
             if !read || !bound_record {
                 return false;
             }
@@ -159,6 +216,10 @@ fn check_machine(
         && invocation.stop == Stop::HostFault
         && host.fault == Failure::StagedOutOfGas {
         100 + host.staged.exhausted_phase as u64
+    } else if invocation.stage == Stage::Execution
+        && invocation.stop == Stop::HostFault
+        && host.fault == Failure::PointerAbiFault {
+        200 + host.staged.fault_tag as u64
     } else if invocation.stage == Stage::Execution
         && invocation.stop == Stop::HostFault
         && host.fault == Failure::NumericFault {
@@ -200,27 +261,27 @@ fn check_machine(
     } else {
         255
     };
-    if fields[16] >= 4 {
+    if typed || (fields[16] >= 4 && fields[16] <= 10) {
         let touched = number();
         let n = number();
-        let mut expected = [0u8; 88];
-        let mut actual = [0u8; 88];
-        if n > 88 {
+        let mut expected = [0u8; 1024];
+        let mut actual = [0u8; 1024];
+        if n > 1024 {
             return false;
         }
         let got = fill(&mut expected, n as usize);
-        let size = baseline_host::write_bool_record(&host, &mut actual);
+        let size = baseline_host::write_record(&host, &mut actual);
         let changed = baseline_host::scalar_changed(&host);
         if !got
             || changed != (touched == 1)
             || actual != expected
-            || size != (if n == 0 { None } else { Some(88usize) }) {
+            || size != (if n == 0 { None } else { Some(n as usize) }) {
             print_uint(99);
             println();
             return false;
         }
     }
-    if fields[16] >= 7 {
+    if (fields[16] == 7 || fields[16] == 8) {
         // The Worker receipt supplies charged gas and the fault PC. The
         // standalone WsvHost cases below additionally compare all registers.
         if status == 1 || status == 13 {
@@ -267,6 +328,24 @@ fn check_machine(
         }
         return true;
     }
+    if typed || scanning || fields[16] == 9 || fields[16] == 10 {
+        let mut r = 0usize;
+        while r < 256
+            decreases 256 - r
+        {
+            let expected = number();
+            if expected != vm.registers[r] {
+                print_uint(r as u64);
+                println();
+                print_uint(expected);
+                println();
+                print_uint(vm.registers[r]);
+                println();
+                return false;
+            }
+            r += 1;
+        }
+    }
     let vals = [
         status,
         vm.pc,
@@ -302,6 +381,12 @@ fn check_machine(
 fn main() -> u8
     uses io
 {
+    run_cases(&mut scratch_bytes(73728))
+}
+
+fn run_cases(image: &mut [u8]) -> u8
+    uses io
+{
     let mut count: u64 = 0;
     while count < 65536
         decreases 65536 - count
@@ -312,7 +397,7 @@ fn main() -> u8
             println();
             return 0;
         }
-        if length > 8192 {
+        if length > image.len() as u64 {
             return 1;
         }
         let mut fields = [0u64; 17];
@@ -324,13 +409,12 @@ fn main() -> u8
             fields[i] = number();
             i += 1;
         }
-        let mut image = [0u8; 8192];
         let mut frame = [0u8; 1024];
         let mut name = [0u8; 32];
         let mut key = [0u8; 32];
         let mut sig = [0u8; 64];
         let mut hash = [0u8; 32];
-        let mut ram = [0u8; 176];
+        let mut ram = [0u8; 2064];
         let a = fill(&mut image, length as usize);
         let b = fill(&mut frame, fields[1] as usize);
         let c = fill(&mut name, fields[2] as usize);
@@ -346,9 +430,17 @@ fn main() -> u8
             println();
             return 3;
         }
-        if fields[16] < 7 {
-            let mut expected = [0u8; 176];
-            let got = fill(&mut expected, 176);
+        if fields[16] != 7 && fields[16] != 8 {
+            let mut expected = [0u8; 2064];
+            let got = fill(
+                &mut expected,
+                if (fields[16] >= 50 && fields[16] <= 53)
+                    || (fields[16] >= 60 && fields[16] <= 73) {
+                    2064usize
+                } else {
+                    176usize
+                },
+            );
             if !got || ram != expected {
                 print_uint(count + 1);
                 println();

@@ -1,5 +1,7 @@
 //! Execute stock Rust signed contract fixtures and emit exclusively public comparison records.
 //! The harness prepends the original contract_artifact function from Iroha's binding test.
+mod state_records;
+mod state_scan;
 use ivm::{IvmProfileId, Memory, VMError, VmTrap};
 use std::io::{self, Write};
 
@@ -94,7 +96,11 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
     host.set_current_time_ms(1_876_543_210_123);
     host.set_chain_id_bytes(b"SORA.Dev_0:4".to_vec());
     let mut vm = ivm::IVM::new(100);
-    let writing = (40..=42).contains(&mutation);
+    let scanning = (50..=53).contains(&mutation);
+    let counting = (43..=44).contains(&mutation);
+    let typed = (60..=73).contains(&mutation);
+    let writing = (40..=42).contains(&mutation) || counting || typed;
+    let mut candidates = Vec::new();
     let mut opening = vec![];
     let mut state_key = None;
     if (30..=32).contains(&mutation) || writing {
@@ -106,9 +112,35 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         let key = contract_state_path(&address, &"balance".parse().unwrap()).unwrap();
         let mut world = MockWorldStateView::new();
         if writing {
-            if mutation != 40 {
-                opening = bool_record(mutation == 42);
+            if mutation != 40 && mutation != 43 && (!typed || mutation % 2 == 1) {
+                opening = if typed {
+                    state_records::value(state_records::tag(mutation), true)
+                } else {
+                    bool_record(mutation == 42)
+                };
                 world.sc_set(key.as_ref(), opening.clone()).unwrap();
+            }
+            if counting {
+                for name in [
+                    "balance",
+                    "balance/child",
+                    "balance_extra",
+                    "balances/other",
+                    "different",
+                ] {
+                    if name == "balance" && opening.is_empty() {
+                        continue;
+                    }
+                    if name != "balance" {
+                        let path = contract_state_path(&address, &name.parse().unwrap()).unwrap();
+                        world.sc_set(path.as_ref(), bool_record(true)).unwrap();
+                    }
+                    if name.starts_with("balance") {
+                        candidates.push(1);
+                        candidates.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                        candidates.extend_from_slice(name.as_bytes());
+                    }
+                }
             }
             state_key = Some(key);
         } else if mutation != 30 {
@@ -134,6 +166,9 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                 .unwrap();
         }
         vm.set_host(ledger);
+    } else if scanning {
+        let authority = iroha_data_model::account::AccountId::new(keys.public_key().clone());
+        candidates = state_scan::install(&mut vm, mutation, authority);
     } else if mutation == 19 {
         vm.set_host(ivm::CoreHost::new());
     } else {
@@ -242,6 +277,7 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
                     assert_eq!(actual, 32);
                     12 + quoted
                 }
+                Err(VMError::Trap(VmTrap::PointerAbiFault(fault))) => 200 + fault.tag(),
                 Err(VMError::Trap(VmTrap::NumericFault(fault))) => 300 + fault.tag(),
                 other => panic!("case {ordinal}, unexpected result {other:?}"),
             }
@@ -270,6 +306,10 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         input,
         if (30..=32).contains(&mutation) {
             mutation - 29
+        } else if scanning || typed {
+            mutation
+        } else if counting {
+            mutation - 34
         } else if writing {
             mutation - 36
         } else {
@@ -293,12 +333,30 @@ fn signed_case(image: &[u8], gas: u64, mutation: u64, ordinal: usize) -> io::Res
         let changed = status == 0 && !ledger.finish_tx().unwrap().write_keys.is_empty();
         let closing = ledger.wsv.sc_get(key.as_ref()).unwrap_or_default();
         assert!(status == 0 || closing == opening);
+        if typed {
+            out.write_all(&u64::from(state_records::tag(mutation)).to_le_bytes())?;
+            out.write_all(&(opening.len() as u64).to_le_bytes())?;
+        }
         out.write_all(&opening)?;
+        if counting {
+            out.write_all(&(candidates.len() as u64).to_le_bytes())?;
+            out.write_all(&candidates)?;
+        }
         out.write_all(&u64::from(changed).to_le_bytes())?;
         out.write_all(&(closing.len() as u64).to_le_bytes())?;
         out.write_all(&closing)?;
     }
-    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, 160)] {
+    if scanning {
+        out.write_all(&(candidates.len() as u64).to_le_bytes())?;
+        out.write_all(&candidates)?;
+    }
+    if scanning || counting || typed {
+        for i in 0..256 {
+            out.write_all(&vm.register(i).to_le_bytes())?;
+        }
+    }
+    let input_span = if scanning || typed { 2048 } else { 160 };
+    for (start, span) in [(Memory::HEAP_START, 16), (Memory::INPUT_START, input_span)] {
         let mut mem = vec![0; span];
         vm.load_bytes(start, &mut mem).unwrap();
         out.write_all(&mem)?;
@@ -433,6 +491,81 @@ fn main() -> io::Result<()> {
                     for gas in [0, 9, 13, 14, 29, 30, 10_000] {
                         run(&image, gas, 16)?;
                     }
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--state-records") {
+        state_records::cases(&original, &end, &mut run)?;
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--state-scan") {
+        state_scan::cases(&original, &end, &mut run)?;
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--state-count") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        use ivm::syscalls::*;
+        let meta =
+            ivm::ProgramMetadata::parse_for_profile(&original, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+        let mut cntr = meta.contract_interface.unwrap();
+        cntr.states = vec![ivm::EmbeddedStateDescriptor {
+            name: "balance".into(),
+            ty: ivm::EmbeddedStateType::Bool,
+        }];
+        cntr.entrypoints[0].read_keys = vec!["state:balance".into()];
+        cntr.entrypoints[0].write_keys = vec!["state:balance".into()];
+        let mut base = original[..meta.header_len].to_vec();
+        base.extend(cntr.encode_section());
+        base.extend(&original[meta.code_offset..]);
+        let call = |n| 0x62000000u32 | n;
+        let path = |name: &str| {
+            let path: iroha_model_base::state_path::StatePath = name.parse().unwrap();
+            ivm_abi::codec::encode_canonical_norito(&path).unwrap()
+        };
+        let key = path("balance");
+        let literal = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
+        for (query, changes) in [
+            (literal(&key), vec![]),
+            (literal(&key), vec![0x340a0000, call(SYSCALL_STATE_DEL)]),
+            (
+                literal(&key),
+                vec![0x340a0000, 0x340b0001, call(SYSCALL_STATE_SET)],
+            ),
+            (literal(&path("other")), vec![]),
+            (literal(&[0; 4]), vec![]),
+            (encode_tlv(PointerType::Blob, &key).unwrap(), vec![]),
+            (literal(&vec![0; 16440]), vec![]),
+            (
+                literal(&path("other")),
+                vec![0x340a0000, call(SYSCALL_STATE_DEL)],
+            ),
+        ] {
+            let mut words = changes;
+            words.extend([0x340a0002, call(SYSCALL_STATE_COUNT), 0x20050a00]);
+            words.extend_from_slice(&end);
+            let image = literal_workload(
+                &base,
+                &words,
+                &[literal(&key), literal(&bool_record(true)), query],
+            );
+            for seed in 43..=44 {
+                for gas in [
+                    // The first COUNT reaches prepare with 15 gas spent. The
+                    // prefix minimum is 64. Each successive physical position
+                    // then costs 76 (if present), 82, 82 and 83 gas.
+                    0, 15, 78, 79, 154, 155, 160, 161, 236, 237, 242, 243, 318, 319, 325, 326, 401,
+                    402, 475, 550, 10000,
+                ] {
+                    run(&image, gas, seed)?;
                 }
             }
         }
@@ -749,6 +882,59 @@ fn main() -> io::Result<()> {
             ] {
                 for host in [0, 19] {
                     run(&image, gas, host)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
+    if selected.as_deref() == Some("--decimal-family") {
+        use iroha_primitives::numeric::Numeric;
+        let decimal = |n: i64, scale: u32| {
+            ivm_abi::numeric_tlv::encode_decimal(&Numeric::new(n, scale)).unwrap()
+        };
+        for number in 0x10120..=0x10130u32 {
+            for refused in [false, true] {
+                let fused = number == 0x10130;
+                let binary = (0x10122..=0x1012c).contains(&number) || fused;
+                let mut literals = vec![if number == 0x10120 {
+                    int_literal(-3)
+                } else if number == 0x1012d && !refused {
+                    decimal(-3, 0)
+                } else {
+                    decimal(-35, 1)
+                }];
+                let mut words = vec![
+                    0x20080c00, 0x340a0000, 0x200b0000, 0x200c0000, 0x200d0000, 0x200e0000,
+                    0x200f0000,
+                ];
+                if binary {
+                    literals.push(decimal(2, 0));
+                    words.push(0x340b0001);
+                }
+                if fused {
+                    literals.extend([decimal(3, 0), int_literal(1)]);
+                    words.extend([0x340c0002, 0x340d0003, 0x200e0004]);
+                } else if number == 0x10126 {
+                    literals.push(int_literal(1));
+                    words.extend([0x340c0002, 0x200d0004]);
+                } else if number == 0x1012f {
+                    words.push(0x200d0004);
+                }
+                if refused {
+                    // Each entry still authenticates. Only the reached operand has the wrong nominal type.
+                    if number == 0x10120 {
+                        literals[0] = decimal(1, 0);
+                    } else {
+                        literals[0] = int_literal(1);
+                    }
+                }
+                words.extend([0x62000000 | number, 0x20050a00, 0x200c0800]);
+                words.extend_from_slice(&end);
+                let image = literal_workload(&original, &words, &literals);
+                for gas in [10, 420, 850, 100_000] {
+                    run(&image, gas, 0)?;
                 }
             }
         }

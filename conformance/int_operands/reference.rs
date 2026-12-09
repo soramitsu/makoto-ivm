@@ -30,7 +30,7 @@ fn run(
     core: bool,
     number: u32,
     gas: u64,
-    registers: [u64; 5],
+    registers: [u64; 6],
     memory: &[u8],
     image: &[u8],
     reserve: usize,
@@ -49,12 +49,19 @@ fn run(
     vm.memory.set_heap_max_limit(heap_limit).unwrap();
     vm.memory.set_heap_limit(heap_limit).unwrap();
     let heap = vm
-        .alloc_heap(if memory.len() > 320 { 352 } else { 320 })
+        .alloc_heap(if memory.len() > 352 {
+            640
+        } else if memory.len() > 320 {
+            352
+        } else {
+            320
+        })
         .unwrap();
     vm.memory.store_bytes(heap, memory).unwrap();
     for (r, v) in registers.into_iter().enumerate() {
         vm.set_register(10 + r, v);
     }
+    let before: [u64; 256] = std::array::from_fn(|r| vm.register(r));
     let result = match vm.run() {
         Ok(()) => 0,
         Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
@@ -69,6 +76,11 @@ fn run(
         Err(VMError::Trap(VmTrap::PointerAbiFault(f))) => 200 + f.tag(),
         other => panic!("{other:?}"),
     };
+    for (i, value) in before.into_iter().enumerate() {
+        if i != 10 && i != 11 {
+            assert_eq!(vm.register(i), value);
+        }
+    }
     let mut output = vec![
         result,
         vm.pc(),
@@ -94,10 +106,14 @@ fn run(
     assert_eq!(read, memory);
     vm.load_bytes(heap, &mut read).unwrap();
     assert_eq!(read, memory);
-    output.push(vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START);
-    output.push(vm.alloc_heap(0).unwrap() - heap);
+    let input_end = vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START;
+    let heap_end = vm.alloc_heap(0).unwrap() - heap;
+    output.extend([input_end, heap_end]);
     let codec = (0x5c..=0x5e).contains(&number);
-    if ((0x10104..=0x10109).contains(&number) || (0x10110..=0x1011a).contains(&number))
+    if ((0x10104..=0x10109).contains(&number)
+        || (0x10110..=0x1011a).contains(&number)
+        || (0x10120..=0x10126).contains(&number)
+        || (0x1012d..=0x10130).contains(&number))
         && output[6] == 1
         || (codec && vm.register(10) != registers[0] && vm.register(10) != 0)
     {
@@ -108,10 +124,25 @@ fn run(
         assert!(length <= 600);
         let mut encoded = vec![0; 39 + length];
         vm.load_bytes(ptr, &mut encoded).unwrap();
-        if !codec {
+        if (0x10120..=0x10126).contains(&number) || number == 0x10130 {
+            ivm::numeric_tlv::decode_decimal_bytes(&encoded).unwrap();
+        } else if !codec {
             ivm::numeric_tlv::decode_int_bytes(&encoded).unwrap();
         }
         output.extend(encoded.into_iter().map(u64::from));
+    }
+    // Report every nonzero byte in the two mapped regions. All omitted
+    // positions are zero. Original aliases and allocation padding are included.
+    if (0x10120..=0x10130).contains(&number) {
+        for (address, length) in [(Memory::INPUT_START, input_end.min(704)), (heap, heap_end)] {
+            let mut region = vec![0; length as usize];
+            vm.load_bytes(address, &mut region).unwrap();
+            for (i, byte) in region.into_iter().enumerate() {
+                if byte != 0 {
+                    output.extend([address + i as u64, u64::from(byte)]);
+                }
+            }
+        }
     }
     output
 }
@@ -128,10 +159,16 @@ fn main() {
     for _ in 0..word(&mut input) {
         let number = word(&mut input) as u32;
         let gas = word(&mut input);
-        let registers = std::array::from_fn(|_| word(&mut input));
+        let mut registers = [0; 6];
+        for value in &mut registers[..5] {
+            *value = word(&mut input);
+        }
         let mut bytes = vec![0; word(&mut input) as usize];
         let reserve = word(&mut input) as usize;
         let heap_limit = word(&mut input);
+        if (0x10120..=0x10130).contains(&number) {
+            registers[5] = word(&mut input);
+        }
         input.read_exact(&mut bytes).unwrap();
         let mut image = vec![0; word(&mut input) as usize];
         input.read_exact(&mut image).unwrap();

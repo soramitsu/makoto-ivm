@@ -1,0 +1,51 @@
+-- @goal state_walk::action#s3.postcondition.1 sha256:86523fff0ebfa148feb240af97e81a45778f1a686fcd086c83861f31883fb17a
+intros
+simp_all
+
+-- @goal state_walk::action#s3.postcondition.2 sha256:1af9e0dbd414297a80dd81097869e976e8f68da03f4448b9bcd115e78c8e0b1f
+intros
+simp_all
+
+-- @goal state_walk::action#s3.postcondition.3 sha256:5fee3ccd1233c5d4cda5bbbfee23139864de6427180800d1bfa76c5e9ac62b5d
+intros
+simp_all
+
+-- @goal state_walk::action#s3.postcondition.4 sha256:7422abbeb5273444ed8085f368146f7ada4c1885361e9d15b4a8412c3661f1a6
+intros
+simp_all
+
+-- @goal state_walk::action#s7.postcondition.1 sha256:f36442797804f06cd6db4f0372137281e9792a79a2a7ce782de933bcfb6626c9
+intros
+simp_all
+
+-- @goal state_walk::action#s7.postcondition.2 sha256:6e569c24768d02087b7cd11089c110e4bba6f0881a051a0c3d4724fe93d1544f
+intros
+simp_all
+
+-- @goal state_walk::action#s7.postcondition.3 sha256:974afe628f633f2dc610494c354fd79e13066b8f216c11f4c77f2ebc1e851042
+intros
+simp_all
+
+-- @goal state_walk::action#s7.postcondition.4 sha256:8b1f5b94d88f9e1893c1c13d15c3d7a9bd25f2ea37ca5b81e20036d90df677b3
+intros
+simp_all
+
+-- @goal state_walk::action#s11.postcondition.1 sha256:41618fe3e588c2941f74a7d45a869ba1a68f76dad1dd426cfd839fb8aa34c935
+intro available live last
+intros
+cases last <;> simp_all
+
+-- @goal state_walk::action#s11.postcondition.2 sha256:82224f1ee48010adaea20033c3808728a29f5d1b7d909ba910b9feaed954619b
+intro available live last
+intros
+cases last <;> simp_all
+
+-- @goal state_walk::action#s11.postcondition.3 sha256:b6a9378919cd449d14ad1ddf60e8fecb1d384102b081a8b2bbce8d64aa1b1fd5
+intro available live last
+intros
+cases last <;> simp_all
+
+-- @goal state_walk::action#s11.postcondition.4 sha256:166bfcb17d79b02c39b30ff7f3e88b013cd38ace59edf03c7c3adf0511ae6a62
+intro available live last
+intros
+cases last <;> simp_all

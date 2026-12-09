@@ -1,0 +1,525 @@
+use biguint::Ordering;
+
+pub fn handles(number: u32) -> bool {
+    number >= 0x10120 && number <= 0x10130
+}
+pub fn comparison(number: u32) -> bool {
+    number >= 0x10127 && number <= 0x1012c
+}
+
+// The widest numerator multiplies two 512-bit operands and shifts by
+// 10^(28+28). 160 bytes also hold a doubled remainder and a rounding carry.
+#[derive(Copy)]
+struct Wide {
+    bytes: [u8; 160],
+    negative: bool,
+}
+
+fn small(n: u8) -> Wide {
+    let mut bytes = [0u8; 160];
+    bytes[0] = n;
+    Wide { bytes: bytes, negative: false }
+}
+fn widen(d: Decimal) -> Wide {
+    let mut w = small(0);
+    let m = numeric_frame::magnitude(&d.value);
+    let mut i = 0usize;
+    while i < 64
+        decreases 64 - i
+    {
+        w.bytes[i] = m[i];
+        i += 1;
+    }
+    w.negative = numeric_frame::is_negative(&d.value);
+    w
+}
+fn zero(w: &Wide) -> bool {
+    biguint::significant_len(&w.bytes) == 0
+}
+fn bits(w: &Wide) -> u64 {
+    let n = biguint::significant_len(&w.bytes);
+    if n == 0 {
+        return 0;
+    }
+    let mut b = w.bytes[n - 1];
+    let mut count = (n as u64 - 1) * 8;
+    while b > 0
+        decreases b
+    {
+        count += 1;
+        b = b >> 1;
+    }
+    count
+}
+fn width(n: u64) -> u64 {
+    if n == 0 { 1 } else { (n + 63) / 64 }
+}
+fn limbs(w: &Wide) -> u64 {
+    width(bits(&w))
+}
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+fn charge(work: &mut Work, phase: u8, units: u64) -> bool {
+    if work.exhausted != 255 || work.fault != 0 {
+        return false;
+    }
+    let fee = 4 * units;
+    if fee > work.remaining {
+        work.exhausted = phase;
+        return false;
+    }
+    work.remaining -= fee;
+    if phase == 5 {
+        work.validation += fee;
+    }
+    if phase == 7 {
+        work.normalization += fee;
+    }
+    true
+}
+pub fn probe(limbs: u64) -> u64 {
+    4 * limbs + 1
+}
+fn div_work(a: u64, b: u64, rounded: bool) -> u64 {
+    let q = larger(a, b) - b + 1;
+    let base = 2 * a + b + 2 * q * b;
+    let r = if a < b { a } else { b };
+    if rounded { base + 2 * r + b + larger(r + 1, b) + q + 2 } else { base }
+}
+fn times_ten(w: &mut Wide) {
+    let ok = biguint::checked_mul_add_small(&mut w.bytes, 10, 0);
+    assert ok;
+}
+// floor(log2(10^e))+1 for every protocol exponent 0..56.
+fn power_bits(e: u8) -> u64 {
+    1 + (e as u64 * 3321928) / 1000000
+}
+fn scale_fee(w: &Wide, delta: u8) -> u64 {
+    let n = limbs(&w);
+    if delta == 0 || zero(&w) {
+        return n;
+    }
+    let mut fee = n * width(power_bits(delta));
+    let mut i = 0u8;
+    while i < delta
+        decreases delta - i
+    {
+        fee += width(power_bits(i));
+        i += 1;
+    }
+    fee
+}
+fn scaled_bound(w: &Wide, delta: u8) -> u64 {
+    if delta == 0 || zero(&w) { limbs(&w) } else { width(bits(&w) + power_bits(delta)) }
+}
+fn scale(w: &mut Wide, delta: u8) {
+    let mut i = 0u8;
+    while i < delta
+        decreases delta - i
+    {
+        times_ten(&mut w);
+        i += 1;
+    }
+}
+fn align(a: &mut Wide, b: &mut Wide, left: u8, right: u8, compare: bool, work: &mut Work) -> bool {
+    let da = if left > right { left - right } else { 0u8 };
+    let db = if right > left { right - left } else { 0u8 };
+    let fa = scale_fee(&a, da);
+    let fb = scale_fee(&b, db);
+    if compare {
+        let paid = charge(
+            &mut work,
+            6,
+            fa + fb + larger(scaled_bound(&a, da), scaled_bound(&b, db)),
+        );
+        if !paid {
+            return false;
+        }
+    } else {
+        let first = charge(&mut work, 6, fa);
+        if !first {
+            return false;
+        }
+        let second = charge(&mut work, 6, fb);
+        if !second {
+            return false;
+        }
+    }
+    scale(&mut a, da);
+    scale(&mut b, db);
+    true
+}
+fn predicate(number: u32, a: &Wide, b: &Wide) -> bool {
+    let order = biguint::compare(&a.bytes, &b.bytes);
+    let equal = a.negative == b.negative && order == Ordering::Equal;
+    let less = if a.negative != b.negative {
+        a.negative
+    } else if a.negative {
+        order == Ordering::Greater
+    } else {
+        order == Ordering::Less
+    };
+    if number == 0x10127 {
+        equal
+    } else if number == 0x10128 {
+        !equal
+    } else if number == 0x10129 {
+        less
+    } else if number == 0x1012a {
+        less || equal
+    } else if number == 0x1012b {
+        !less && !equal
+    } else {
+        !less
+    }
+}
+fn sum(a: Wide, b: Wide) -> Wide {
+    let mut out = a;
+    if a.negative == b.negative {
+        let ok = biguint::checked_add_assign(&mut out.bytes, &b.bytes);
+        assert ok;
+    } else if biguint::compare(&a.bytes, &b.bytes) == Ordering::Less {
+        out = b;
+        let ok = biguint::checked_sub_assign(&mut out.bytes, &a.bytes);
+        assert ok;
+    } else {
+        let ok = biguint::checked_sub_assign(&mut out.bytes, &b.bytes);
+        assert ok;
+    }
+    out
+}
+fn product(a: &Wide, b: &Wide) -> Wide {
+    let mut out = small(0);
+    out.negative = a.negative != b.negative;
+    let mut i = 0usize;
+    while i < 64
+        decreases 64 - i
+    {
+        let mut j = 0usize;
+        let mut carry = 0u8;
+        while j < 64
+            decreases 64 - j
+        {
+            let digit = int_domain::multiply_digit(out.bytes[i + j], a.bytes[i], b.bytes[j], carry);
+            out.bytes[i + j] = digit as% u8;
+            carry = (digit >> 8) as u8;
+            j += 1;
+        }
+        out.bytes[i + 64] = carry;
+        i += 1;
+    }
+    out
+}
+fn divide(a: &Wide, b: &Wide, rounded: bool, remainder: &mut Wide, work: &mut Work) -> Wide {
+    let mut q = small(0);
+    let paid = charge(&mut work, 6, div_work(limbs(&a), limbs(&b), rounded));
+    if !paid {
+        return q;
+    }
+    q.negative = a.negative != b.negative;
+    remainder = small(0);
+    let n = biguint::significant_len(&b.bytes);
+    assert n > 0;
+    if n == 1 {
+        q.bytes = a.bytes;
+        let r = biguint::div_rem_small(&mut q.bytes, b.bytes[0]);
+        remainder.bytes[0] = match r {
+            Some(v) => v,
+            None => 0,
+        };
+        return q;
+    }
+    let mut bit = bits(&a) as usize;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        let digit = (a.bytes[bit / 8] >> ((bit % 8) as u32)) & 1;
+        let shifted = biguint::checked_mul_add_small(&mut remainder.bytes, 2, digit);
+        assert shifted;
+        if biguint::compare(&remainder.bytes, &b.bytes) != Ordering::Less {
+            let ok = biguint::checked_sub_assign(&mut remainder.bytes, &b.bytes);
+            assert ok;
+            q.bytes[bit / 8] = q.bytes[bit / 8] | (1u8 << ((bit % 8) as u32));
+        }
+    }
+    q
+}
+fn round(q: &mut Wide, rem: Wide, divisor: &Wide, mode: u64) {
+    if zero(&rem) {
+        return;
+    }
+    let mut twice = rem;
+    let ok = biguint::checked_mul_add_small(&mut twice.bytes, 2, 0);
+    assert ok;
+    let cmp = biguint::compare(&twice.bytes, &divisor.bytes);
+    let up = decimal_round::increment(
+        mode,
+        q.negative,
+        (q.bytes[0] & 1) == 1,
+        cmp == Ordering::Greater,
+        cmp == Ordering::Equal,
+    );
+    if up {
+        let increment = biguint::checked_mul_add_small(&mut q.bytes, 1, 1);
+        assert increment;
+    }
+}
+// The Euclidean sequence for two inputs of at most 606 bits is shorter
+// than twice that bit count. Each additional factor removes at least a bit.
+fn minimum_scale(a: Wide, b: Wide, work: &mut Work) -> u8 {
+    let paid = charge(&mut work, 6, limbs(&a) + 2 * limbs(&b));
+    if !paid {
+        return 0;
+    }
+    let mut x = a;
+    let mut y = b;
+    let mut r = small(0);
+    let mut fuel = 1214usize;
+    while !zero(&y) && fuel > 0
+        decreases fuel
+    {
+        let _quotient = divide(&x, &y, false, &mut r, &mut work);
+        if work.exhausted != 255 {
+            return 0;
+        }
+        x = y;
+        y = r;
+        fuel -= 1;
+    }
+    assert fuel > 0;
+    let one = small(1);
+    let mut reduced = b;
+    if x.bytes != one.bytes {
+        reduced = divide(&b, &x, false, &mut r, &mut work);
+        if work.exhausted != 255 {
+            return 0;
+        }
+    }
+    let mut largest = 0usize;
+    let mut factor = 2u8;
+    while factor <= 5
+        decreases 8 - factor
+    {
+        let prime = small(factor);
+        let mut count = 0usize;
+        let mut dividing = true;
+        while dividing && reduced.bytes != one.bytes && count < 606
+            decreases (606 - count) + (if dividing { 1 } else { 0 })
+        {
+            let q = divide(&reduced, &prime, false, &mut r, &mut work);
+            if work.exhausted != 255 {
+                return 0;
+            }
+            if !zero(&r) {
+                dividing = false;
+            } else {
+                count += 1;
+                reduced = q;
+            }
+        }
+        if count > largest {
+            largest = count;
+        }
+        factor += 3;
+    }
+    if reduced.bytes != one.bytes {
+        work.fault = 4;
+        return 0;
+    }
+    if largest > 28 {
+        work.fault = 5;
+        return 0;
+    }
+    largest as u8
+}
+
+fn finish(value: Wide, places: u8, work: &mut Work) -> Option<Decimal> {
+    let mut w = value;
+    let mut scale = if zero(&w) { 0u8 } else { places };
+    let mut trimming = true;
+    while trimming && scale > 0
+        decreases (scale as usize) + (if trimming { 1 } else { 0 })
+    {
+        let paid = charge(&mut work, 7, probe(limbs(&w)));
+        if !paid {
+            return None;
+        }
+        let mut next = w;
+        let rem = biguint::div_rem_small(&mut next.bytes, 10);
+        if rem != Some(0) {
+            trimming = false;
+        } else {
+            w = next;
+            scale -= 1;
+        }
+    }
+    if scale > 28 {
+        work.fault = 2;
+        return None;
+    }
+    let paid = charge(&mut work, 6, limbs(&w));
+    if !paid {
+        return None;
+    }
+    match numeric_frame::from_magnitude(&w.bytes, w.negative) {
+        Some(n) => Some(Decimal { value: n, scale: scale }),
+        None => {
+            work.fault = 1;
+            None
+        },
+    }
+}
+fn validate(d: Decimal, work: &mut Work) -> bool {
+    if d.scale == 0 {
+        return true;
+    }
+    charge(&mut work, 5, probe(d.value.limbs))
+}
+fn to_int(number: u32, a: Wide, places: u8, mode: u64, work: &mut Work) -> Option<Decimal> {
+    if places == 0 {
+        return finish(a, 0, &mut work);
+    }
+    let mut b = small(1);
+    let paid = charge(&mut work, 6, scale_fee(&b, places));
+    if !paid {
+        return None;
+    }
+    scale(&mut b, places);
+    let mut r = small(0);
+    let mut q = divide(&a, &b, true, &mut r, &mut work);
+    if work.exhausted != 255 {
+        return None;
+    }
+    if number == 0x1012d && !zero(&r) {
+        work.fault = 7;
+        return None;
+    }
+    if number == 0x1012f {
+        round(&mut q, r, &b, mode);
+    }
+    finish(q, 0, &mut work)
+}
+fn ratio(
+    numerator: Wide,
+    places: u8,
+    denominator: Decimal,
+    requested: u8,
+    mode: u64,
+    exact: bool,
+    work: &mut Work,
+) -> Option<Decimal> {
+    let mut a = numerator;
+    let mut b = widen(denominator);
+    let mut target = requested;
+    if exact {
+        let aligned = align(&mut a, &mut b, denominator.scale, places, false, &mut work);
+        if !aligned {
+            return None;
+        }
+        target = minimum_scale(a, b, &mut work);
+        if work.exhausted != 255 || work.fault != 0 {
+            return None;
+        }
+        a = numerator;
+        b = widen(denominator);
+    }
+    let aligned = align(&mut a, &mut b, denominator.scale + target, places, false, &mut work);
+    if !aligned {
+        return None;
+    }
+    let mut r = small(0);
+    let mut q = divide(&a, &b, !exact, &mut r, &mut work);
+    if work.exhausted != 255 {
+        return None;
+    }
+    if !exact {
+        round(&mut q, r, &b, mode);
+    }
+    finish(q, target, &mut work)
+}
+
+pub fn calculate(
+    number: u32,
+    lhs: Decimal,
+    rhs: Decimal,
+    divisor: Decimal,
+    scale: u8,
+    rounding: u64,
+    work: &mut Work,
+) -> Option<Decimal> {
+    let mut a = widen(lhs);
+    let mut b = widen(rhs);
+    if comparison(number) {
+        let aligned = align(&mut a, &mut b, rhs.scale, lhs.scale, true, &mut work);
+        if aligned {
+            work.predicate = predicate(number, &a, &b);
+        }
+        return None;
+    }
+    if number == 0x10120 {
+        return finish(a, 0, &mut work);
+    }
+    let left = validate(lhs, &mut work);
+    if !left {
+        return None;
+    }
+    if number == 0x10121 {
+        let paid = charge(&mut work, 6, limbs(&a));
+        if !paid {
+            return None;
+        }
+        a.negative = !a.negative;
+        return finish(a, lhs.scale, &mut work);
+    }
+    if number >= 0x1012d && number <= 0x1012f {
+        return to_int(number, a, lhs.scale, rounding, &mut work);
+    }
+    let right = validate(rhs, &mut work);
+    if !right {
+        return None;
+    }
+    if number == 0x10122 || number == 0x10123 {
+        let aligned = align(&mut a, &mut b, rhs.scale, lhs.scale, false, &mut work);
+        if !aligned {
+            return None;
+        }
+        let paid = charge(&mut work, 6, larger(limbs(&a), limbs(&b)));
+        if !paid {
+            return None;
+        }
+        if number == 0x10123 {
+            b.negative = !b.negative;
+        }
+        let target = if lhs.scale > rhs.scale { lhs.scale } else { rhs.scale };
+        return finish(sum(a, b), target, &mut work);
+    }
+    if number == 0x10130 {
+        let third = validate(divisor, &mut work);
+        if !third {
+            return None;
+        }
+        if numeric_frame::is_zero_int(&divisor.value) {
+            work.fault = 3;
+            return None;
+        }
+    }
+    if number == 0x10124 || number == 0x10130 {
+        let paid = charge(&mut work, 6, limbs(&a) * limbs(&b));
+        if !paid {
+            return None;
+        }
+        let p = product(&a, &b);
+        let places = lhs.scale + rhs.scale;
+        if number == 0x10124 {
+            return finish(p, places, &mut work);
+        }
+        return ratio(p, places, divisor, scale, rounding, false, &mut work);
+    }
+    if zero(&b) {
+        work.fault = 3;
+        return None;
+    }
+    ratio(a, lhs.scale, rhs, scale, rounding, number == 0x10125, &mut work)
+}

@@ -1,8 +1,9 @@
-/// One authenticated Boolean slot. Absence differs from a stored false atom.
+/// One authenticated scalar slot. Off and On preserve Boolean values. Record identifies a present non-Boolean frame.
 pub enum Cell {
     Missing,
     Off,
     On,
+    Record,
 }
 
 #[derive(Copy)]

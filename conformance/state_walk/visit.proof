@@ -1,0 +1,19 @@
+-- @goal state_walk::visit#s11.postcondition.1 sha256:9f03a5e7d401a376bec41e862e8522b11b8574f05aa3a20f795b02a822fe66f0
+intro opening touched live matched
+intros
+cases opening <;> cases touched <;> cases live <;> cases matched <;> simp_all
+
+-- @goal state_walk::visit#s11.postcondition.2 sha256:b75efa11b6e3237c2441ab6ad3ed2b33b90a550799a6ea6d52f3baf623f77154
+intro opening touched live matched
+intros
+cases opening <;> cases touched <;> cases live <;> cases matched <;> simp_all
+
+-- @goal state_walk::visit#s11.postcondition.3 sha256:238aaf6a837d5d5bac9ef47fe04ca8b050e5e0b233d751123c49bb41e70f9f2f
+intro opening touched live matched
+intros
+cases opening <;> cases touched <;> simp_all
+
+-- @goal state_walk::visit#s11.postcondition.4 sha256:85536623fd5e06002089c169286e59623079133e9dbd5e8d3068517ef257c515
+intro opening touched live matched
+intros
+cases opening <;> cases touched <;> cases live <;> simp_all

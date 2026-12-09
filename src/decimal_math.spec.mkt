@@ -1,0 +1,33 @@
+use decimal_frame::Decimal;
+
+/// The staged V1 Decimal family occupies precisely 0x10120..=0x10130.
+/// Comparisons replace r10 alone. Other successes publish an immutable typed
+/// allocation and clear r11. Status-mode arithmetic faults set (r10,r11)=(0,tag).
+pub fn handles(number: u32) -> bool;
+pub fn comparison(number: u32) -> bool;
+pub fn probe(limbs: u64) -> u64;
+
+/// Every completed work step costs four gas per logical 64-bit limb unit.
+/// A refused step leaves the unspent balance intact. Phase 5 validates
+/// canonical operands, 7 normalizes and 6 accounts for arithmetic.
+pub struct Work {
+    pub remaining: u64,
+    pub validation: u64,
+    pub normalization: u64,
+    pub exhausted: u8,
+    pub fault: u8,
+    pub predicate: bool,
+}
+
+/// Evaluate decoded canonical operands. Exact division first classifies the
+/// reduced denominator. Rounded products keep the unbounded intermediate.
+/// All seven V1 rounding directions apply to signed ratios before normalization.
+pub fn calculate(
+    number: u32,
+    lhs: Decimal,
+    rhs: Decimal,
+    divisor: Decimal,
+    scale: u8,
+    rounding: u64,
+    work: &mut Work,
+) -> Option<Decimal>;

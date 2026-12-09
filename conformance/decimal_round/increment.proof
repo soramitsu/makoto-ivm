@@ -1,0 +1,36 @@
+-- @goal decimal_round::increment#s42.postcondition.1 sha256:671d07b55fbba2235bdabafe8295abcfd91b4568570a1d7eff53ec2764237e8e
+intros
+simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.2 sha256:c8e504daee659922630bd751349f65f6465ffc05ce0b3ad22af0c862763b6fe6
+intros
+simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.3 sha256:fe4d87e96d83d1066528fe1e242e75c425ebbb2f04635160efa398e1ebba4c67
+intro mode neg
+intros
+cases neg <;> simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.4 sha256:a8509d3c163627e57f55e86157b20dac0b722a4d5dcf4c63bcaeab7546466c75
+intro mode neg
+intros
+cases neg <;> simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.5 sha256:aaf527a0c204de83ae359d02851de70dcdc62b0881dd1f16bbbf84608cfa1f02
+intro mode neg odd above tied
+intros
+cases above <;> cases tied <;> cases odd <;> simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.6 sha256:f5f3f9edc0cf308fecb327b8e63d5b2346abbf4374921b78bac074671b2f3b59
+intro mode neg odd above tied
+intros
+cases above <;> cases tied <;> cases odd <;> simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.7 sha256:4ef5c08cadd8dbdff11644d5e4e679ea724bd84226d22c9fc38709dcfe46ab10
+intro mode neg odd above tied
+intros
+cases above <;> cases tied <;> cases odd <;> simp_all
+
+-- @goal decimal_round::increment#s42.postcondition.8 sha256:9e39b8b015256db24d07f3b17a6c48e57e2ab8c6fe173fa012a6315209af8ac3
+intros
+grind

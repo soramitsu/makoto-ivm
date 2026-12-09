@@ -1,4 +1,7 @@
+use decimal_frame::Decimal;
+use decimal_math::Work;
 use scalar_overlay::Cell;
+use state_record::Check;
 use contract_binding::BoolAccess;
 use numeric_frame::FrameStatus;
 use numeric_frame::NumericKind;
@@ -21,11 +24,17 @@ pub fn start(heap_ceiling: usize) -> State {
         address_bound: false,
         state_name: [0u8; 32],
         state_present: false,
+        prefix: state_candidates::unavailable(),
+        map: state_page::empty(),
+        map_ready: false,
         state_length: 0,
         state_length_known: false,
         state_read_denied: false,
         state_write_denied: false,
         record_bound: false,
+        record_tag: 0,
+        original: state_record::empty(),
+        current: state_record::empty(),
         record_access: BoolAccess::Unavailable,
         journal: scalar_overlay::start(Cell::Missing),
         queried_has: false,
@@ -47,6 +56,7 @@ pub fn start(heap_ceiling: usize) -> State {
             fault_tag: 0,
             recovered: false,
             arithmetic: 0,
+            normalization: 0,
             output_serialization: 0,
             exhausted_phase: 255,
         },
@@ -129,6 +139,9 @@ pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
     host.address_bound = false;
     host.state_name = [0u8; 32];
+    host.map = state_page::empty();
+    host.map_ready = false;
+    host.prefix = state_candidates::unavailable();
     host.state_present = false;
     host.state_length = 0;
     host.state_length_known = false;
@@ -2090,6 +2103,7 @@ fn int_from_word(
         fault_tag: 0,
         recovered: false,
         arithmetic: 0,
+        normalization: 0,
         output_serialization: 0,
         exhausted_phase: 255,
     };
@@ -2217,11 +2231,6 @@ fn debit_read(host: &mut State, phase: u8, fee: u64, remaining: &mut u64) -> boo
     }
     true
 }
-fn operand_fault(host: &mut State, tag: u8) -> Option<IntValue> {
-    host.fault = Failure::PointerAbiFault;
-    host.staged.fault_tag = tag;
-    None
-}
 fn checked_int(
     pointer: u64,
     remaining: &mut u64,
@@ -2231,6 +2240,36 @@ fn checked_int(
     image: &[u8],
     view: &View,
 ) -> Option<IntValue> {
+    let decoded = checked_number(
+        pointer,
+        false,
+        &mut remaining,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    match decoded {
+        Some(d) => Some(d.value),
+        None => None,
+    }
+}
+fn operand_fault(host: &mut State, tag: u8) -> Option<Decimal> {
+    host.fault = Failure::PointerAbiFault;
+    host.staged.fault_tag = tag;
+    None
+}
+fn checked_number(
+    pointer: u64,
+    decimal: bool,
+    remaining: &mut u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Decimal> {
     let paid = debit_read(&mut host, 1, 7, &mut remaining);
     if !paid {
         return None;
@@ -2256,11 +2295,21 @@ fn checked_int(
         }
     };
     if literal {
-        let value = read_int_frame(pointer, first, true, &mut remaining, &mut host, &space, &image);
+        let value = read_number_frame(
+            pointer,
+            decimal,
+            first,
+            true,
+            &mut remaining,
+            &mut host,
+            &space,
+            &image,
+        );
         value
     } else {
-        let value = read_int_frame(
+        let value = read_number_frame(
             pointer,
+            decimal,
             first,
             false,
             &mut remaining,
@@ -2272,15 +2321,16 @@ fn checked_int(
     }
 }
 
-fn read_int_frame(
+fn read_number_frame(
     pointer: u64,
+    decimal: bool,
     first: usize,
     literal: bool,
     remaining: &mut u64,
     host: &mut State,
     space: &Layout,
     data: &[u8],
-) -> Option<IntValue> {
+) -> Option<Decimal> {
     if first > data.len() || data.len() - first < 7 {
         host.fault = Failure::Workspace;
         return None;
@@ -2295,7 +2345,8 @@ fn read_int_frame(
     if !pointer_abi::allowed(Profile::BaselineAbiV1, kind) {
         return operand_fault(&mut host, 3);
     }
-    if kind != Kind::Int {
+    let expected = if decimal { Kind::Decimal } else { Kind::Int };
+    if kind != expected {
         return operand_fault(&mut host, 4);
     }
     if data[first + 2] != 1 {
@@ -2305,7 +2356,8 @@ fn read_int_frame(
         | (data[first + 4] as usize) << 16
         | (data[first + 5] as usize) << 8
         | data[first + 6] as usize;
-    if size > 108 {
+    let limit = if decimal { 109usize } else { 108usize };
+    if size > limit {
         return operand_fault(&mut host, 6);
     }
     let paid = debit_read(&mut host, 2, size as u64, &mut remaining);
@@ -2339,7 +2391,7 @@ fn read_int_frame(
     if !paid {
         return None;
     }
-    let mut frame_bytes = [0u8; 108];
+    let mut frame_bytes = [0u8; 109];
     let mut i = 0usize;
     while i < size
         decreases size - i
@@ -2347,7 +2399,12 @@ fn read_int_frame(
         frame_bytes[i] = data[first + 7 + i];
         i += 1;
     }
-    match numeric_frame::int_structure(&frame_bytes, size) {
+    let structure = if decimal {
+        decimal_frame::structure(&frame_bytes, size)
+    } else {
+        numeric_frame::int_structure(&frame_bytes, size)
+    };
+    match structure {
         IntStructure::SchemaMismatch => {
             return operand_fault(&mut host, 10);
         }
@@ -2361,22 +2418,57 @@ fn read_int_frame(
     if !paid {
         return None;
     }
+    if decimal {
+        let mut decoded: Option<Decimal> = None;
+        let status = decimal_frame::body(&frame_bytes, size, &mut decoded);
+        if status == IntBody::Noncanonical {
+            return operand_fault(&mut host, 11);
+        }
+        let d = match decoded {
+            Some(v) => v,
+            None => {
+                return operand_fault(&mut host, 9);
+            }
+        };
+        if d.scale > 0 {
+            let paid = debit_read(
+                &mut host,
+                5,
+                4 * decimal_math::probe(d.value.limbs),
+                &mut remaining,
+            );
+            if !paid {
+                return None;
+            }
+            if !decimal_frame::canonical(&d) {
+                return operand_fault(&mut host, 11);
+            }
+        }
+        if size != 45 + frame_bytes[40] as usize {
+            return operand_fault(&mut host, 9);
+        }
+        return Some(d);
+    }
     let mut integer: Option<IntValue> = None;
     let status = numeric_frame::int_body(&frame_bytes, size, &mut integer);
     match status {
         IntBody::Noncanonical => operand_fault(&mut host, 11),
         IntBody::Malformed => operand_fault(&mut host, 9),
-        IntBody::Valid => integer,
+        IntBody::Valid => match integer {
+            Some(n) => Some(Decimal { value: n, scale: 0 }),
+            None => None,
+        },
     }
 }
 
-fn begin_int(number: u32, remaining: &mut u64, host: &mut State) -> bool {
+fn begin_numeric(number: u32, remaining: &mut u64, host: &mut State) -> bool {
     host.fault = Failure::Clear;
     host.staged = StagedGas {
         number: number,
         entry: 0,
         input: [0u64; 5],
         arithmetic: 0,
+        normalization: 0,
         output_serialization: 0,
         exhausted_phase: 255,
         fault_tag: 0,
@@ -2395,7 +2487,7 @@ fn checked_int_mode(args: [u64; 5], binary: bool, host: &mut State) -> bool {
     true
 }
 
-fn int_fault(tag: u8, mode: u64, charge: u64, host: &mut State) -> Effect {
+fn numeric_fault(tag: u8, mode: u64, charge: u64, host: &mut State) -> Effect {
     host.staged.fault_tag = tag;
     host.staged.recovered = mode == 1;
     if mode == 0 {
@@ -2418,7 +2510,7 @@ pub fn read_ints(
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
     let mut remaining = budget;
-    let entered = begin_int(number, &mut remaining, &mut host);
+    let entered = begin_numeric(number, &mut remaining, &mut host);
     if !entered {
         return effect(0, false, 0);
     }
@@ -2440,7 +2532,7 @@ pub fn read_ints(
         }
         match numeric_frame::narrow_int(&lhs, number == 0x10102) {
             Some(value) => effect(budget - remaining, true, value),
-            None => int_fault(7, args[4], budget - remaining, &mut host),
+            None => numeric_fault(7, args[4], budget - remaining, &mut host),
         }
     } else {
         let other = checked_int(
@@ -2494,7 +2586,7 @@ pub fn calculate_ints(
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
     let mut remaining = budget;
-    let entered = begin_int(number, &mut remaining, &mut host);
+    let entered = begin_numeric(number, &mut remaining, &mut host);
     if !entered {
         return effect(0, false, 0);
     }
@@ -2554,7 +2646,7 @@ pub fn calculate_ints(
             return effect(budget - remaining, false, 0);
         }
         if work.fault != 0 {
-            return int_fault(work.fault, args[4], budget - remaining, &mut host);
+            return numeric_fault(work.fault, args[4], budget - remaining, &mut host);
         }
         if output == None {
             return pointer_failure(&mut host, Failure::Workspace, 0);
@@ -2564,7 +2656,7 @@ pub fn calculate_ints(
         let limbs = if lhs.limbs >= rhs.limbs { lhs.limbs } else { rhs.limbs };
         let division = number == 0x10108 || number == 0x10109;
         if division && numeric_frame::is_zero_int(&rhs) {
-            return int_fault(3, args[4], budget - remaining, &mut host);
+            return numeric_fault(3, args[4], budget - remaining, &mut host);
         }
         let quote = if wrapping {
             let work = if number == 0x10113 {
@@ -2627,9 +2719,30 @@ pub fn calculate_ints(
     let value = match calculated {
         Some(v) => v,
         None => {
-            return int_fault(1, args[4], budget - remaining, &mut host);
+            return numeric_fault(1, args[4], budget - remaining, &mut host);
         }
     };
+    publish_number(
+        Decimal { value: value, scale: 0 },
+        false,
+        budget,
+        remaining,
+        &mut host,
+        &space,
+        &mut backing,
+    )
+}
+fn publish_number(
+    d: Decimal,
+    decimal: bool,
+    budget: u64,
+    available: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let value = d.value;
+    let mut remaining = available;
     let probe = debit_read(
         &mut host,
         8,
@@ -2639,18 +2752,25 @@ pub fn calculate_ints(
     if !probe {
         return effect(budget - remaining, false, 0);
     }
-    let size = numeric_frame::int_size(&value);
+    let size = numeric_frame::int_size(&value) + (if decimal { 1usize } else { 0usize });
     let serialized = debit_read(&mut host, 8, 39 + 3 * size as u64, &mut remaining);
     if !serialized {
         return effect(budget - remaining, false, 0);
     }
-    let mut inner = [0u8; 108];
-    let mut envelope = [0u8; 147];
-    let frame_size = numeric_frame::write_int(&value, &mut inner);
+    let mut inner = [0u8; 109];
+    let mut envelope = [0u8; 148];
+    let frame_size = if decimal {
+        let n = decimal_frame::write(&d, &mut inner);
+        n
+    } else {
+        let n = numeric_frame::write_int(&value, &mut inner);
+        n
+    };
+    let kind = if decimal { Kind::Decimal } else { Kind::Int };
     if frame_size != Some(size) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
-    let encoded = pointer_abi::encode(Kind::Int, &inner, size, &mut envelope);
+    let encoded = pointer_abi::encode(kind, &inner, size, &mut envelope);
     if encoded != Some(size + 39) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
@@ -2764,6 +2884,9 @@ pub fn bind_scalar(
     length: Option<usize>,
 ) -> bool {
     host.state_name = [0u8; 32];
+    host.map = state_page::empty();
+    host.map_ready = false;
+    host.prefix = state_candidates::unavailable();
     host.state_present = false;
     host.state_length = 0;
     host.state_length_known = false;
@@ -2819,7 +2942,7 @@ pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool 
             == iroha_hash::hash_range(&image, slot.start, slot.end - slot.start)
 }
 pub fn scalar_query(number: u32) -> bool {
-    number == STATE_HAS || number == STATE_LEN
+    number == STATE_HAS || number == STATE_LEN || number == STATE_COUNT
 }
 pub fn has_scalar_length(host: &State) -> bool {
     host.state_name != [0u8; 32] && (!host.state_present || host.state_length_known)
@@ -2883,9 +3006,12 @@ pub fn read_scalar(
     image: &[u8],
     view: &View,
 ) -> Effect {
-    if !scalar_query(number)
-        || host.state_name == [0u8; 32]
-        || (number == STATE_LEN && !has_scalar_length(&host)) {
+    let map_count = number == STATE_COUNT && host.map_ready;
+    if !map_count
+        && (!scalar_query(number)
+            || host.state_name == [0u8; 32]
+            || (number == STATE_LEN && !has_scalar_length(&host))
+            || (number == STATE_COUNT && !has_scalar_prefix(&host))) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
     let inspected = raw_value(pointer, &mut host, &space, &backing, &image, &view);
@@ -2902,16 +3028,62 @@ pub fn read_scalar(
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
+    if map_count {
+        let mut value = path;
+        let fault = authenticate_value(&mut value, pointer, &space, &backing);
+        if fault != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                fault,
+                if fault == Failure::Workspace { 0u64 } else { budget },
+            );
+        }
+        let mut bytes = [0u8; 16439];
+        copy_blob(&mut bytes, value, &backing, &image);
+        let name = match state_path::open(&bytes, value.length) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::DecodeError, budget);
+            }
+        };
+        let count = match state_page::count(&host.map, &bytes, name.start, name.end) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+            }
+        };
+        if count.work > budget - quote {
+            return pointer_failure(&mut host, Failure::OutOfGas, budget);
+        }
+        return effect(quote + count.work, true, count.total);
+    }
+    let reserved = if number == STATE_COUNT { budget } else { quote };
     let checked = check_scalar_path(path, pointer, host.state_name, &space, &backing, &image);
     if checked != Failure::Clear {
         return pointer_failure(
             &mut host,
             checked,
-            if checked == Failure::Workspace { 0u64 } else { quote },
+            if checked == Failure::Workspace { 0u64 } else { reserved },
         );
     }
     if host.state_read_denied {
-        return pointer_failure(&mut host, Failure::PermissionDenied, quote);
+        return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
+    }
+    if number == STATE_COUNT {
+        let count = match state_candidates::count(
+            host.prefix,
+            host.record_access != BoolAccess::Unavailable && host.journal.touched,
+            host.state_present,
+        ) {
+            Some(v) => v,
+            None => {
+                return pointer_failure(&mut host, Failure::Unavailable, 0);
+            }
+        };
+        if count.work > budget - quote {
+            return pointer_failure(&mut host, Failure::OutOfGas, budget);
+        }
+        return effect(quote + count.work, true, count.total);
     }
     let size = if host.state_length_known { Some(host.state_length) } else { None };
     let value = match scalar_word(number == STATE_LEN, host.state_present, size) {
@@ -2976,27 +3148,36 @@ fn rebinding_discards_the_prior_scope_and_observations() {
 }
 
 pub fn bind_bool_record(host: &mut State, data: &[u8], start: usize, end: usize) -> bool {
+    bind_record(&mut host, 3, &data, start, end)
+}
+
+pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: usize) -> bool {
     host.record_bound = false;
     host.record_access = BoolAccess::Unavailable;
-    if host.state_name == [0u8; 32] || start > end || end > data.len() {
+    if !contract_binding::record_type(tag)
+        || host.state_name == [0u8; 32]
+        || start > end
+        || end > data.len() {
         return false;
     }
+    let mut record = state_record::empty();
     let value = if host.state_present {
-        if !host.state_length_known || host.state_length != state_bool::SIZE {
+        if !host.state_length_known || host.state_length != end - start {
             return false;
         }
-        match state_bool::decode(&data, start, end) {
-            Some(v) => v,
-            None => {
-                return false;
-            }
+        let parsed = state_record::decode(tag, &data, start, end, &mut record);
+        if parsed != Check::Valid {
+            return false;
         }
+        record.cell
     } else {
         if start != end {
             return false;
         }
         Cell::Missing
     };
+    host.record_tag = tag;
+    host.current = record;
     host.journal = scalar_overlay::start(value);
     host.record_bound = true;
     true
@@ -3005,8 +3186,13 @@ pub fn bind_bool_record(host: &mut State, data: &[u8], start: usize, end: usize)
 pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
     host.record_access = BoolAccess::Unavailable;
     if host.record_bound && bound_scalar(&host, &image, after_interface) {
-        host.record_access = contract_binding::bool_access(&image, after_interface);
+        host.record_access = contract_binding::record_access(
+            &image,
+            after_interface,
+            host.record_tag,
+        );
         if host.record_access != BoolAccess::Unavailable {
+            host.original = host.current;
             host.journal = scalar_overlay::start(host.journal.current);
         }
     }
@@ -3016,14 +3202,21 @@ pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> B
 fn refresh_scalar(host: &mut State) {
     host.state_present = host.journal.current != Cell::Missing;
     host.state_length_known = host.state_present;
-    host.state_length = if host.state_present { state_bool::SIZE } else { 0usize };
+    host.state_length = host.current.size;
 }
 
 pub fn finish_scalar(host: &mut State, returned: bool) {
+    host.map_ready = false;
     let active = host.record_access != BoolAccess::Unavailable;
     host.record_access = BoolAccess::Unavailable;
     if active {
+        if !returned {
+            host.current = host.original;
+        }
         host.journal = scalar_overlay::finish(host.journal, returned);
+        if host.journal.touched {
+            host.prefix = state_candidates::unavailable();
+        }
         refresh_scalar(&mut host);
     }
 }
@@ -3033,10 +3226,19 @@ pub fn scalar_changed(host: &State) -> bool {
 }
 
 pub fn write_bool_record(host: &State, out: &mut [u8]) -> Option<usize> {
-    if !host.record_bound {
+    if host.record_tag != 3 {
         return None;
     }
-    state_bool::encode(host.journal.current, &mut out)
+    write_record(&host, &mut out)
+}
+
+pub fn write_record(host: &State, out: &mut [u8]) -> Option<usize> {
+    let n = host.current.size;
+    if !host.record_bound || n == 0 || n > out.len() {
+        return None;
+    }
+    pointer_transport::copy_literal(&mut out, &host.current.bytes, 0, 0, n);
+    Some(n)
 }
 
 fn load_record(
@@ -3049,21 +3251,24 @@ fn load_record(
     if !host.state_present {
         return effect(cost, true, 0);
     }
-    let actual = cost + state_bool::SIZE as u64;
+    let actual = cost + host.current.size as u64;
     if actual > budget {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
-    let mut bytes = [0u8; 88];
-    let encoded = write_bool_record(&host, &mut bytes);
-    if encoded != Some(state_bool::SIZE) {
-        return pointer_failure(&mut host, Failure::Unavailable, 0);
-    }
-    let mut output = [0u8; 127];
-    let n = pointer_abi::encode(Kind::NoritoBytes, &bytes, state_bool::SIZE, &mut output);
-    if n != Some(127) {
-        return pointer_failure(&mut host, Failure::Workspace, 0);
-    }
-    let published = publish_bytes(&output, 0, 127, budget, &mut host, &space, &mut backing);
+    let mut output = [0u8; 1063];
+    let n = pointer_abi::encode(
+        Kind::NoritoBytes,
+        &host.current.bytes,
+        host.current.size,
+        &mut output,
+    );
+    let length = match n {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&output, 0, length, budget, &mut host, &space, &mut backing);
     if published.write_register {
         return effect(actual, true, published.value);
     }
@@ -3134,6 +3339,7 @@ pub fn record_call(
         return loaded;
     }
     let mut next = Cell::Missing;
+    let mut record = state_record::empty();
     if number == STATE_SET {
         let fault = authenticate_value(&mut data, value, &space, &backing);
         if fault != Failure::Clear {
@@ -3143,19 +3349,40 @@ pub fn record_call(
                 if fault == Failure::Workspace { 0u64 } else { cost },
             );
         }
+        if data.length > record.bytes.len() {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
         let start = data.first + 7;
         let decoded = if data.literal {
-            state_bool::decode(&image, start, start + data.length)
+            let parsed = state_record::decode(
+                host.record_tag,
+                &image,
+                start,
+                start + data.length,
+                &mut record,
+            );
+            parsed
         } else {
-            state_bool::decode(&backing, start, start + data.length)
+            let parsed = state_record::decode(
+                host.record_tag,
+                &backing,
+                start,
+                start + data.length,
+                &mut record,
+            );
+            parsed
         };
-        next = match decoded {
-            Some(v) => v,
-            None => {
-                return pointer_failure(&mut host, Failure::DecodeError, cost);
-            }
-        };
+        if decoded != Check::Valid {
+            let fault = if decoded == Check::NoritoInvalid {
+                Failure::NoritoInvalid
+            } else {
+                Failure::DecodeError
+            };
+            return pointer_failure(&mut host, fault, cost);
+        }
+        next = record.cell;
     }
+    host.current = record;
     host.journal = scalar_overlay::stage(host.journal, permitted, next);
     refresh_scalar(&mut host);
     effect(cost, false, 0)
@@ -3184,4 +3411,380 @@ fn bool_opening_is_exact_and_rebinding_revokes_mutation_access() {
     let empty = bind_bool_record(&mut host, &bytes, 0, 0);
     let reset = set_contract_address(&mut host, &address);
     assert absent && !wrong && empty && reset && !host.record_bound;
+}
+
+pub fn bind_scalar_prefix(
+    host: &mut State,
+    scope: [u8; 32],
+    name: &[u8],
+    used: usize,
+    rows: &[u8],
+    size: usize,
+) -> bool {
+    host.prefix = state_candidates::unavailable();
+    if !host.address_bound
+        || host.state_read_denied
+        || host.state_name == [0u8; 32]
+        || used > name.len()
+        || iroha_hash::hash_bytes(&host.contract_address) != scope
+        || iroha_hash::hash_range(&name, 0, used) != Some(host.state_name) {
+        return false;
+    }
+    host.prefix = state_candidates::bind(&name, used, host.state_present, &rows, size);
+    has_scalar_prefix(&host)
+}
+
+pub fn has_scalar_prefix(host: &State) -> bool {
+    state_candidates::available(host.prefix)
+}
+
+pub fn bind_bool_map(
+    host: &mut State,
+    scope: [u8; 32],
+    name: &[u8],
+    used: usize,
+    rows: &[u8],
+    size: usize,
+) -> bool {
+    host.map = state_page::empty();
+    host.map_ready = false;
+    if !host.address_bound
+        || iroha_hash::hash_bytes(&host.contract_address) != scope
+        || used > name.len()
+        || opaque_scalar(&name, 0, used) {
+        return false;
+    }
+    host.map = state_page::bind(scope, &name, used, &rows, size);
+    state_page::installed(&host.map)
+}
+
+pub fn prepare_map(host: &mut State, image: &[u8], after_interface: usize) -> bool {
+    host.map_ready = false;
+    if host.address_bound && state_page::installed(&host.map) {
+        let selected = state_page::select(&mut host.map, &image, after_interface);
+        host.map_ready = selected;
+    }
+    host.map_ready
+}
+
+fn publish_page(
+    bytes: &[u8],
+    size: usize,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    let mut envelope = [0u8; 1063];
+    let encoded = pointer_abi::encode(Kind::NoritoBytes, &bytes, size, &mut envelope);
+    let length = match encoded {
+        Some(n) => n,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    publish_bytes(&envelope, 0, length, budget, &mut host, &space, &mut backing)
+}
+
+pub fn scan(
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    extra: &mut [u64; 3],
+) -> Effect {
+    if !host.map_ready {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    if args[2] == 0 || args[2] > 64 || args[3] != 0 || args[4] != 0 || args[5] != 0 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let inspected = raw_value(args[0], &mut host, &space, &backing, &image, &view);
+    let path = match inspected {
+        Some(v) => v,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    let kind = pointer_abi::type_id(Kind::NoritoBytes);
+    if path.type_id != kind || path.length > 16439 {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let mut cursor = path;
+    let mut input = 16 + path.length as u64;
+    if args[1] != 0 {
+        let inspected_cursor = raw_value(args[1], &mut host, &space, &backing, &image, &view);
+        cursor = match inspected_cursor {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        if cursor.type_id != kind || cursor.length > 65536 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        input += cursor.length as u64;
+    }
+    if budget < input + 256 {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if args[1] != 0 {
+        let fault = authenticate_value(&mut cursor, args[1], &space, &backing);
+        if fault != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                fault,
+                if fault == Failure::Workspace { 0u64 } else { budget },
+            );
+        }
+    }
+    let checked = check_scalar_path(
+        path,
+        args[0],
+        state_page::name_hash(&host.map),
+        &space,
+        &backing,
+        &image,
+    );
+    if checked != Failure::Clear {
+        let fault = if checked == Failure::DecodeError { Failure::NoritoInvalid } else { checked };
+        return pointer_failure(
+            &mut host,
+            fault,
+            if fault == Failure::Workspace { 0u64 } else { budget },
+        );
+    }
+    let schema_bound = 65536u64 + (256 + 2) * 64 + 1024;
+    if budget < input + 256 + schema_bound {
+        return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    let mut after = 0usize;
+    if args[1] != 0 {
+        let mut bytes = [0u8; 1024];
+        if cursor.length == 0 || cursor.length > bytes.len() {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+        }
+        copy_blob(&mut bytes, cursor, &backing, &image);
+        after = match state_page::resume(&host.map, &bytes, cursor.length) {
+            Some(n) => n,
+            None => {
+                return pointer_failure(&mut host, Failure::NoritoInvalid, budget);
+            }
+        };
+    }
+    let mut page = state_page::Page {
+        keys: [0u8; 1024],
+        keys_len: 0,
+        cursor: [0u8; 1024],
+        cursor_len: 0,
+        selected: 0,
+        examined: 0,
+        work: 0,
+    };
+    let ok = state_page::page(&host.map, after, args[2] as usize, &mut page);
+    if !ok {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let keys = publish_page(&page.keys, page.keys_len, budget, &mut host, &space, &mut backing);
+    if !keys.write_register {
+        return keys;
+    }
+    let mut next = 0u64;
+    if page.cursor_len != 0 {
+        let published = publish_page(
+            &page.cursor,
+            page.cursor_len,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+        );
+        if !published.write_register {
+            return published;
+        }
+        next = published.value;
+    }
+    extra[0] = next;
+    extra[1] = page.selected as u64;
+    extra[2] = page.examined as u64;
+    effect(input + page.work, true, keys.value)
+}
+
+#[test]
+fn enumeration_requires_a_complete_bound_range_and_revokes_failed_rebinds() {
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let scope = iroha_hash::hash_bytes(&address);
+    let mut host = start(16);
+    let named = set_contract_address(&mut host, &address);
+    let slot = b"balance";
+    let row = bind_scalar(&mut host, scope, &slot, 0, 7, false, None);
+    let missing = has_scalar_prefix(&host);
+    let bound = bind_scalar_prefix(&mut host, scope, &slot, 7, &slot, 0);
+    let wrong = bind_scalar_prefix(&mut host, [0u8; 32], &slot, 7, &slot, 0);
+    let stale = has_scalar_prefix(&host);
+    assert named && row && !missing && bound && !wrong && !stale;
+    let map = bind_bool_map(&mut host, scope, &slot, 7, &slot, 0);
+    let invalid = [1u8, 0, 9, 98, 97, 108, 97, 110, 99, 101, 47, 48];
+    let malformed = bind_bool_map(&mut host, scope, &slot, 7, &invalid, invalid.len());
+    let retained = state_page::installed(&host.map);
+    assert map && !malformed && !retained;
+}
+
+pub fn calculate_decimals(
+    number: u32,
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !decimal_math::handles(number) {
+        return effect(0, false, 0);
+    }
+    let mut remaining = budget;
+    let started = begin_numeric(number, &mut remaining, &mut host);
+    if !started {
+        return effect(0, false, 0);
+    }
+    let fused = number == 0x10130;
+    if fused && args[5] != 0 {
+        return numeric_fault(12, 0, budget - remaining, &mut host);
+    }
+    let first = checked_number(
+        args[0],
+        number != 0x10120,
+        &mut remaining,
+        &mut host,
+        &space,
+        &backing,
+        &image,
+        &view,
+    );
+    let lhs = match first {
+        Some(v) => v,
+        None => {
+            return effect(budget - remaining, false, 0);
+        }
+    };
+    let binary = (number >= 0x10122 && number <= 0x1012c) || fused;
+    let mut rhs = lhs;
+    let mut divisor = lhs;
+    if binary {
+        let second = checked_number(
+            args[1],
+            true,
+            &mut remaining,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        rhs = match second {
+            Some(v) => v,
+            None => {
+                return effect(budget - remaining, false, 0);
+            }
+        };
+    }
+    if fused {
+        let third = checked_number(
+            args[2],
+            true,
+            &mut remaining,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        divisor = match third {
+            Some(v) => v,
+            None => {
+                return effect(budget - remaining, false, 0);
+            }
+        };
+    }
+    let mut scale = 0u64;
+    if number == 0x10126 || fused {
+        let ptr = if fused { args[3] } else { args[2] };
+        let operand = checked_int(ptr, &mut remaining, &mut host, &space, &backing, &image, &view);
+        let value = match operand {
+            Some(v) => v,
+            None => {
+                return effect(budget - remaining, false, 0);
+            }
+        };
+        scale = match numeric_frame::narrow_int(&value, false) {
+            Some(v) => v,
+            None => 29,
+        };
+        if fused && scale > 28 {
+            return numeric_fault(6, 0, budget - remaining, &mut host);
+        }
+    }
+    let rounding = if fused { args[4] } else { args[3] };
+    if number == 0x1012f && (args[1] != 0 || args[2] != 0) {
+        return numeric_fault(12, 0, budget - remaining, &mut host);
+    }
+    if (fused || number == 0x10126 || number == 0x1012f) && rounding > 6 {
+        return numeric_fault(10, 0, budget - remaining, &mut host);
+    }
+    let mut mode = 0u64;
+    if (number >= 0x10121 && number <= 0x10126) || number == 0x1012d {
+        if number != 0x10126 && ((!binary && args[1] != 0) || args[2] != 0 || args[3] != 0) {
+            return numeric_fault(12, 0, budget - remaining, &mut host);
+        }
+        if args[4] > 1 {
+            return numeric_fault(11, 0, budget - remaining, &mut host);
+        }
+        mode = args[4];
+    }
+    if scale > 28 {
+        return numeric_fault(6, mode, budget - remaining, &mut host);
+    }
+    let mut work = Work {
+        remaining: remaining,
+        validation: 0,
+        normalization: 0,
+        exhausted: 255,
+        fault: 0,
+        predicate: false,
+    };
+    let answer = decimal_math::calculate(
+        number,
+        lhs,
+        rhs,
+        divisor,
+        scale as u8,
+        rounding,
+        &mut work,
+    );
+    host.staged.input[4] += work.validation;
+    host.staged.normalization = work.normalization;
+    host.staged.arithmetic = remaining - work.remaining - work.validation - work.normalization;
+    remaining = work.remaining;
+    if work.exhausted != 255 {
+        host.staged.exhausted_phase = work.exhausted;
+        return pointer_failure(&mut host, Failure::StagedOutOfGas, budget - remaining);
+    }
+    if work.fault != 0 {
+        return numeric_fault(work.fault, mode, budget - remaining, &mut host);
+    }
+    if decimal_math::comparison(number) {
+        return effect(budget - remaining, true, if work.predicate { 1u64 } else { 0u64 });
+    }
+    let d = match answer {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let integer = number >= 0x1012d && number <= 0x1012f;
+    publish_number(d, !integer, budget, remaining, &mut host, &space, &mut backing)
 }

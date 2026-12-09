@@ -49,13 +49,32 @@ fn one() -> bool
     let size = input[7] as usize;
     let reserve = input[8] as usize;
     let heap_limit = input[9] as usize;
-    let allocated_size = if size > 320 { 352usize } else { 320usize };
+    let decimal = decimal_math::handles(number);
+    let last = if decimal {
+        let word = read_word();
+        match word {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        }
+    } else {
+        0u64
+    };
+    let allocated_size = if size > 352 {
+        640usize
+    } else if size > 320 {
+        352usize
+    } else {
+        320usize
+    };
     if size > allocated_size
         || reserve < size
         || reserve > 65536
         || heap_limit < allocated_size
         || heap_limit > 640
-        || (!codec
+        || (!decimal
+            && !codec
             && !baseline_host::int_read_call(number)
             && !baseline_host::int_arithmetic(number)) {
         return false;
@@ -137,6 +156,8 @@ fn one() -> bool
         vm.registers[10 + i] = input[2 + i];
         i += 1;
     }
+    vm.registers[15] = last;
+    let registers = vm.registers;
     let mut stdout = [0u8; 0];
     let before = bytes;
     let execution = baseline_run::run_image(
@@ -153,6 +174,15 @@ fn one() -> bool
         return false;
     }
     let stop = execution.stop;
+    i = 0;
+    while i < 256
+        decreases 256 - i
+    {
+        if i != 10 && i != 11 && vm.registers[i] != registers[i] {
+            return false;
+        }
+        i += 1;
+    }
     i = 0;
     while i < size
         decreases size - i
@@ -209,11 +239,13 @@ fn one() -> bool
         i += 1;
     }
     field(host.staged.arithmetic);
-    field(0);
+    field(host.staged.normalization);
     field(host.staged.output_serialization);
     field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
     field(baseline_host::heap_used(&host) as u64);
-    if (completion == 1 && baseline_host::int_arithmetic(number))
+    if (completion == 1
+        && (baseline_host::int_arithmetic(number)
+            || (decimal && !decimal_math::comparison(number))))
         || (codec && vm.registers[10] != input[2] && vm.registers[10] != 0) {
         let first = match baseline_memory::offset(&layout, vm.registers[10], 7) {
             Some(value) => value,
@@ -238,6 +270,23 @@ fn one() -> bool
         }
     } else if bytes != before {
         return false;
+    }
+    if decimal {
+        i = 0;
+        while i < bytes.len()
+            decreases bytes.len() - i
+        {
+            if bytes[i] != 0 {
+                let address = if i < 704 {
+                    0x200000u64 + i as u64
+                } else {
+                    0x100000u64 + (i - 704) as u64
+                };
+                field(address);
+                field(bytes[i] as u64);
+            }
+            i += 1;
+        }
     }
     println();
     true

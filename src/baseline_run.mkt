@@ -435,7 +435,9 @@ fn execute(
                 && (number == baseline_host::STATE_GET
                     || number == baseline_host::STATE_SET
                     || number == baseline_host::STATE_DEL);
-            let state_query = deployed_entry && (record || baseline_host::scalar_query(number));
+            let scan = deployed_entry && number == baseline_host::STATE_SCAN;
+            let state_query = scan
+                || (deployed_entry && (record || baseline_host::scalar_query(number)));
             if !baseline_surface::allows(number, false) && !deployed_identity && !state_query {
                 machine.gas -= price;
                 if baseline_surface::allows(number, true) {
@@ -449,6 +451,7 @@ fn execute(
                     && !state_query
                     && number != baseline_host::STATE_PATH_FROM_NAME
                     && number != baseline_host::SYSVAR_CHAIN_ID
+                    && !decimal_math::handles(number)
                     && !baseline_host::int_constructor(number)
                     && !baseline_host::int_read_call(number)
                     && !baseline_host::int_arithmetic(number)
@@ -463,7 +466,28 @@ fn execute(
                 return Stop::ExternalInstruction;
             }
             let argument = reg(&machine, 10);
-            let change = if baseline_host::int_read_call(number)
+            let mut page = [0u64; 3];
+            let change = if decimal_math::handles(number) {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                    reg(&machine, 15),
+                ];
+                let changed = baseline_host::calculate_decimals(
+                    number,
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                );
+                changed
+            } else if baseline_host::int_read_call(number)
                 || baseline_host::int_arithmetic(number) {
                 let args = [
                     argument,
@@ -510,6 +534,26 @@ fn execute(
                     &view,
                 );
                 changed
+            } else if scan {
+                let args = [
+                    argument,
+                    reg(&machine, 11),
+                    reg(&machine, 12),
+                    reg(&machine, 13),
+                    reg(&machine, 14),
+                    reg(&machine, 15),
+                ];
+                let scanned = baseline_host::scan(
+                    args,
+                    machine.gas - price,
+                    &mut host,
+                    &space,
+                    &mut backing,
+                    &code,
+                    &view,
+                    &mut page,
+                );
+                scanned
             } else if state_query {
                 baseline_host::read_scalar(
                     number,
@@ -601,6 +645,11 @@ fn execute(
             }
             if change.write_register {
                 store(&mut machine, 10, change.value);
+                if scan {
+                    store(&mut machine, 11, page[0]);
+                    store(&mut machine, 12, page[1]);
+                    store(&mut machine, 13, page[2]);
+                }
                 if number == baseline_host::STATE_LEN {
                     store(
                         &mut machine,
@@ -608,7 +657,8 @@ fn execute(
                         if baseline_host::scalar_present(&host) { 1u64 } else { 0u64 },
                     );
                 }
-                if baseline_host::int_constructor(number)
+                if (decimal_math::handles(number) && !decimal_math::comparison(number))
+                    || baseline_host::int_constructor(number)
                     || baseline_host::int_narrowing(number)
                     || baseline_host::int_arithmetic(number) {
                     store(

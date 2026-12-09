@@ -1,0 +1,46 @@
+use scalar_overlay::Cell;
+
+/// Original canonical KRV1 bytes for one scalar. Zero length denotes absence.
+/// This workspace covers the complete numeric and Unit domains. String and
+/// byte records above the local bound defer before exposing a result.
+#[derive(Copy)]
+pub struct Record {
+    pub bytes: [u8; 1024],
+    pub size: usize,
+    pub cell: Cell,
+}
+
+pub const RECORD_TYPE: [u8; 16] = [
+    24,
+    116,
+    185,
+    197,
+    165,
+    45,
+    228,
+    62,
+    55,
+    180,
+    67,
+    53,
+    163,
+    201,
+    125,
+    59,
+];
+
+pub fn empty() -> Record;
+/// Domain-separated KSV1 hash for the admitted embedded type tag. Embedded
+/// bytes (5) is leaf kind 6. Unit (20) has a dedicated node and no leaf kind.
+pub fn schema_hash(tag: u8) -> [u8; 32];
+
+pub enum Check {
+    Valid,
+    DecodeError,
+    NoritoInvalid,
+}
+
+/// Check the exact canonical frame, nominal schema, one active atom and
+/// complete nested pointer envelope. Strings require UTF-8. Each numeric
+/// pointer requires its own canonical frame and domain. Publish only on success.
+pub fn decode(tag: u8, input: &[u8], start: usize, end: usize, out: &mut Record) -> Check;

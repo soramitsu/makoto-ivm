@@ -1,0 +1,160 @@
+use byteorder::Endian;
+use numeric_frame::NumericKind;
+use payload::Layout;
+use pointer_abi::Kind;
+use pointer_transport::copy_literal;
+
+const SCHEMA_TYPE: [u8; 16] = [
+    252,
+    83,
+    211,
+    223,
+    56,
+    243,
+    180,
+    187,
+    186,
+    181,
+    81,
+    94,
+    100,
+    22,
+    131,
+    19,
+];
+
+pub fn empty() -> Record {
+    Record { bytes: [0u8; 1024], size: 0, cell: Cell::Missing }
+}
+
+pub fn schema_hash(tag: u8) -> [u8; 32] {
+    let unit = tag == 20;
+    let size = if unit { 55usize } else { 56usize };
+    let mut schema = [0u8; 56];
+    schema[40] = if unit { 7u8 } else { 8u8 };
+    let magic = b"KSV1";
+    copy_literal(&mut schema, &magic, 0, 48, 4);
+    schema[52] = 1;
+    schema[54] = if unit { 6u8 } else { 5u8 };
+    schema[55] = if tag == 5 { 6u8 } else { tag };
+    let id = SCHEMA_TYPE;
+    let framed = frame::seal_frame(&mut schema, &id, Layout::Fixed, 8, size);
+    assert framed == Some(size);
+    let domain = b"KOTODAMA_STATE_VALUE_SCHEMA_V1";
+    let mut material = [0u8; 87];
+    copy_literal(&mut material, &domain, 0, 0, domain.len());
+    copy_literal(&mut material, &schema, 0, domain.len() + 1, size);
+    match iroha_hash::hash_range(&material, 0, domain.len() + 1 + size) {
+        Some(v) => v,
+        None => {
+            assert false;
+            [0u8; 32]
+        }
+    }
+}
+
+fn name(data: &[u8], first: usize, size: usize) -> bool {
+    let mut bytes = [0u8; 298];
+    if size > bytes.len() {
+        return false;
+    }
+    copy_literal(&mut bytes, &data, first, 0, size);
+    state_path::open_name(&bytes, size) != None
+}
+
+fn pointer(tag: u8, data: &[u8], size: usize) -> Check {
+    if size < 91
+        || data[86] != 2
+        || byteorder::read_uint(&data, 87, size, 4, Endian::Little) != Some((size - 91) as u64) {
+        return Check::DecodeError;
+    }
+    let value = match pointer_abi::open_range(&data, 91, size) {
+        Some(v) => v,
+        None => {
+            return Check::NoritoInvalid;
+        }
+    };
+    let start = value.start;
+    let end = start + value.length;
+    let valid = match tag {
+        0 => value.kind == Kind::Int
+            && numeric_frame::valid(NumericKind::Integer, &data, start, end),
+        1 => value.kind == Kind::Decimal
+            && numeric_frame::valid(NumericKind::Decimal, &data, start, end),
+        2 => value.kind == Kind::Quantity
+            && numeric_frame::valid(NumericKind::Quantity, &data, start, end),
+        4 => value.kind == Kind::Blob && simdutf8::valid_utf8(&data, start, end),
+        5 => value.kind == Kind::Blob,
+        12 => value.kind == Kind::Name && name(&data, start, value.length),
+        _ => false,
+    };
+    if valid { Check::Valid } else { Check::DecodeError }
+}
+
+pub fn decode(tag: u8, input: &[u8], start: usize, end: usize, out: &mut Record) -> Check {
+    if !contract_binding::record_type(tag)
+        || start > end
+        || end > input.len()
+        || end - start < 87
+        || end - start > 1024 {
+        return Check::DecodeError;
+    }
+    let mut record = empty();
+    record.size = end - start;
+    copy_literal(&mut record.bytes, &input, start, 0, end - start);
+    let id = RECORD_TYPE;
+    let header = match frame::open_frame(&record.bytes, record.size, &id, 8) {
+        Some(v) => v,
+        None => {
+            return Check::DecodeError;
+        }
+    };
+    if header.layout != Layout::Fixed
+        || header.start != 40
+        || byteorder::read_uint(&record.bytes, 40, record.size, 8, Endian::Little)
+            != Some((record.size - 48) as u64)
+        || record.bytes[84] != 1
+        || record.bytes[85] != 0 {
+        return Check::DecodeError;
+    }
+    let magic = b"KRV1";
+    let mut i = 0usize;
+    while i < 4
+        decreases 4 - i
+    {
+        if record.bytes[48 + i] != magic[i] {
+            return Check::DecodeError;
+        }
+        i += 1;
+    }
+    let expected = schema_hash(tag);
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if record.bytes[52 + i] != expected[i] {
+            return Check::DecodeError;
+        }
+        i += 1;
+    }
+    let mut cell = Cell::Record;
+    if tag == 20 {
+        if record.size != 87 || record.bytes[86] != 4 {
+            return Check::DecodeError;
+        }
+    } else if tag == 3 {
+        if record.size != 88 || record.bytes[86] != 1 || record.bytes[87] > 1 {
+            return Check::DecodeError;
+        }
+        cell = if record.bytes[87] == 0 { Cell::Off } else { Cell::On };
+    } else {
+        let status = pointer(tag, &record.bytes, record.size);
+        if status != Check::Valid {
+            return status;
+        }
+    }
+    out.bytes = record.bytes;
+    out.size = record.size;
+    out.cell = cell;
+    Check::Valid
+}

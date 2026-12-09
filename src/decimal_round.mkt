@@ -1,0 +1,7 @@
+pub fn increment(mode: u64, negative: bool, odd: bool, above: bool, tied: bool) -> bool {
+    let take_tie = mode == 5 || (mode == 4 && odd);
+    mode == 1
+        || (mode == 2 && negative)
+        || (mode == 3 && !negative)
+        || (mode >= 4 && mode <= 6 && (above || (tied && take_tie)))
+}

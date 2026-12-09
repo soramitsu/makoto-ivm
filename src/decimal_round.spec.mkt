@@ -1,0 +1,12 @@
+/// Whether to increase a truncated quotient's magnitude for a nonzero remainder.
+/// Compare twice the unsigned remainder with the unsigned divisor. The sign
+/// belongs to the exact ratio, including when its truncated quotient is zero.
+pub fn increment(mode: u64, negative: bool, odd: bool, above: bool, tied: bool) -> bool
+    ensures mode == 0 ==> !result
+    ensures mode == 1 ==> result
+    ensures mode == 2 ==> result == negative
+    ensures mode == 3 ==> result == !negative
+    ensures mode == 4 ==> result == (above || (tied && odd))
+    ensures mode == 5 ==> result == (above || tied)
+    ensures mode == 6 ==> result == above
+    ensures mode > 6 ==> !result;

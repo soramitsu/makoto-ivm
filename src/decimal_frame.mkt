@@ -1,0 +1,103 @@
+use payload::Layout;
+
+const SCHEMA: [u8; 16] = [
+    0xba,
+    0x2f,
+    0xfe,
+    0xd5,
+    0x2e,
+    0x4d,
+    0x8e,
+    0xe1,
+    0x6f,
+    0x17,
+    0xef,
+    0xef,
+    0xe1,
+    0x82,
+    0x85,
+    0x24,
+];
+
+pub fn structure(bytes: &[u8], used: usize) -> IntStructure {
+    if used < 40
+        || used > bytes.len()
+        || bytes[0] != 78
+        || bytes[1] != 82
+        || bytes[2] != 84
+        || bytes[3] != 48
+        || bytes[4] != 0
+        || bytes[5] != 0 {
+        return IntStructure::Malformed;
+    }
+    let mut i = 0usize;
+    while i < 16
+        decreases 16 - i
+    {
+        if bytes[6 + i] != SCHEMA[i] {
+            return IntStructure::SchemaMismatch;
+        }
+        i += 1;
+    }
+    let schema = SCHEMA;
+    match frame::open_frame(&bytes, used, &schema, 1) {
+        Some(v) => if v.layout == Layout::Fixed && v.start == 40 {
+            IntStructure::Valid
+        } else {
+            IntStructure::Malformed
+        },
+        None => IntStructure::Malformed,
+    }
+}
+
+pub fn body(bytes: &[u8], used: usize, out: &mut Option<Decimal>) -> IntBody {
+    out = None;
+    if used < 44 || used > bytes.len() {
+        return IntBody::Malformed;
+    }
+    if bytes[40] > 64 || bytes[41] != 0 || bytes[42] != 0 || bytes[43] != 0 {
+        return IntBody::Noncanonical;
+    }
+    let end = 44 + bytes[40] as usize;
+    if end > used {
+        return IntBody::Malformed;
+    }
+    let mut integer: Option<IntValue> = None;
+    let status = numeric_frame::int_body(&bytes, end, &mut integer);
+    if status != IntBody::Valid {
+        return status;
+    }
+    if end == used {
+        return IntBody::Malformed;
+    }
+    let value = match integer {
+        Some(v) => v,
+        None => {
+            return IntBody::Malformed;
+        }
+    };
+    if bytes[end] > 28 || (bytes[end] > 0 && numeric_frame::is_zero_int(&value)) {
+        return IntBody::Noncanonical;
+    }
+    out = Some(Decimal { value: value, scale: bytes[end] });
+    IntBody::Valid
+}
+
+pub fn canonical(value: &Decimal) -> bool {
+    let magnitude = numeric_frame::magnitude(&value.value);
+    value.scale == 0 || (value.scale <= 28 && biguint::rem_small(&magnitude, 10) != Some(0))
+}
+
+pub fn write(value: &Decimal, out: &mut [u8]) -> Option<usize> {
+    let n = numeric_frame::int_size(&value.value);
+    if n >= out.len() || !canonical(&value) {
+        return None;
+    }
+    let wrote = numeric_frame::write_int(&value.value, &mut out);
+    if wrote != Some(n) {
+        return None;
+    }
+    out[n] = value.scale;
+    let schema = SCHEMA;
+    frame::seal_frame(&mut out, &schema, Layout::Fixed, 1, n + 1)
+}

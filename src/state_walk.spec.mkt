@@ -1,0 +1,28 @@
+/// A backing position and an overlay position with the same key are examined once.
+/// A deletion still costs work. Only a live exact key or slash descendant contributes.
+#[derive(Copy)]
+pub struct Visit {
+    pub examined: bool,
+    pub counted: bool,
+}
+
+pub fn visit(opening: bool, touched: bool, live: bool, matches: bool) -> Visit
+    ensures result.examined == (opening || touched)
+    ensures result.counted == (result.examined && live && matches)
+    ensures touched && !live ==> result.examined && !result.counted
+    ensures !matches ==> !result.counted;
+
+/// Decide the next page action on an ordered position. In a Boolean map the
+/// two-position universe is smaller than the protocol's examined-key cap.
+pub enum Action {
+    Skip,
+    Tombstone,
+    Emit,
+    EmitAndResume,
+}
+
+pub fn action(available: bool, live: bool, last_slot: bool) -> Action
+    ensures (result == Action::Skip) == !available
+    ensures (result == Action::Tombstone) == (available && !live)
+    ensures (result == Action::Emit) == (available && live && !last_slot)
+    ensures (result == Action::EmitAndResume) == (available && live && last_slot);

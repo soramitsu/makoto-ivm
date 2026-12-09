@@ -1,0 +1,14 @@
+pub fn visit(opening: bool, touched: bool, live: bool, matches: bool) -> Visit {
+    let examined = opening || touched;
+    Visit { examined: examined, counted: examined && live && matches }
+}
+
+pub fn action(available: bool, live: bool, last_slot: bool) -> Action {
+    if !available {
+        return Action::Skip;
+    }
+    if !live {
+        return Action::Tombstone;
+    }
+    if last_slot { Action::EmitAndResume } else { Action::Emit }
+}

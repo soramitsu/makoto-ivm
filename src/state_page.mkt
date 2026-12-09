@@ -1,0 +1,349 @@
+use payload::Layout;
+use state_walk::Action;
+use scalar_overlay::Cell;
+use pointer_transport::copy_literal;
+
+pub fn empty() -> Map {
+    Map {
+        name: [0u8; 255],
+        size: 0,
+        scope: [0u8; 32],
+        value: 0,
+        prefix: state_candidates::unavailable(),
+        off: Position::Absent,
+        on: Position::Absent,
+    }
+}
+
+pub fn bind(scope: [u8; 32], name: &[u8], used: usize, rows: &[u8], size: usize) -> Map {
+    let mut map = empty();
+    if used == 0
+        || used > map.name.len()
+        || used > name.len()
+        || !state_path::valid(&name, 0, used) {
+        return map;
+    }
+    copy_literal(&mut map.name, &name, 0, 0, used);
+    map.size = used;
+    map.scope = scope;
+    map.prefix = state_candidates::bind(&name, used, false, &rows, size);
+    if !state_candidates::available(map.prefix) {
+        return empty();
+    }
+    let mut at = 0usize;
+    while at < size
+        decreases size - at
+    {
+        let item = match state_candidates::row(&rows, at, size) {
+            Some(v) => v,
+            None => {
+                return empty();
+            }
+        };
+        // Lexical neighbours affect COUNT gas but are outside the SCAN slash range.
+        if item.end - item.start > used && rows[item.start + used] == 47 {
+            let position = if item.live { Position::Live } else { Position::Deleted };
+            let on = match key_bit(&rows, item.start + used + 1, item.end) {
+                Some(v) => v,
+                None => {
+                    return empty();
+                }
+            };
+            if on {
+                map.on = position;
+            } else {
+                map.off = position;
+            }
+        }
+        at = item.end;
+    }
+    map
+}
+
+pub fn installed(map: &Map) -> bool {
+    map.size != 0
+}
+
+pub fn name_hash(map: &Map) -> [u8; 32] {
+    match iroha_hash::hash_range(&map.name, 0, map.size) {
+        Some(v) => v,
+        None => [0u8; 32],
+    }
+}
+
+pub fn select(map: &mut Map, image: &[u8], after_interface: usize) -> bool {
+    let slot = match contract_binding::bool_map(&image, after_interface) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if map.size == 0 || slot.name.end - slot.name.start != map.size {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < map.size
+        decreases map.size - i
+    {
+        if map.name[i] != image[slot.name.start + i] {
+            return false;
+        }
+        i += 1;
+    }
+    map.value = slot.value;
+    true
+}
+
+fn hex(out: &mut [u8], at: usize, bytes: &[u8]) {
+    let alphabet = b"0123456789abcdef";
+    let mut i = 0usize;
+    while i < bytes.len()
+        decreases bytes.len() - i
+    {
+        out[at + i * 2] = alphabet[(bytes[i] >> 4) as usize];
+        out[at + i * 2 + 1] = alphabet[(bytes[i] & 15) as usize];
+        i += 1;
+    }
+}
+
+fn ordered(first: &[u8; 88], second: &[u8; 88]) -> bool {
+    let mut i = 0usize;
+    while i < 88
+        decreases 88 - i
+    {
+        if first[i] != second[i] {
+            return first[i] < second[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+// Norito schema identifiers for EmbeddedStateTypeV1 and EntrypointValueTypeV1.
+fn schema_hash(value: u8) -> [u8; 32] {
+    let id = [145u8, 175, 167, 212, 54, 172, 147, 181, 167, 51, 126, 54, 58, 205, 141, 119];
+    let mut frame_bytes = [0u8; 69];
+    let body = contract_binding::bool_map_type(value);
+    copy_literal(&mut frame_bytes, &body, 0, 40, 29);
+    let n = frame::seal_frame(&mut frame_bytes, &id, Layout::Compact, 8, 69);
+    assert n == Some(69);
+    let domain = b"KOTODAMA_STATE_MAP_CURSOR_SCHEMA_V1";
+    let mut material = [0u8; 105];
+    copy_literal(&mut material, &domain, 0, 0, domain.len());
+    copy_literal(&mut material, &frame_bytes, 0, domain.len() + 1, 69);
+    iroha_hash::hash_bytes(&material)
+}
+
+fn key_hash() -> [u8; 32] {
+    let id = [226u8, 221, 9, 216, 117, 101, 171, 60, 227, 253, 234, 25, 104, 129, 46, 211];
+    let mut frame_bytes = [0u8; 59];
+    let body = [18u8, 1, 0, 0, 0, 0, 0, 0, 0, 9, 5, 0, 0, 0, 4, 3, 0, 0, 0];
+    copy_literal(&mut frame_bytes, &body, 0, 40, body.len());
+    let n = frame::seal_frame(&mut frame_bytes, &id, Layout::Compact, 8, 59);
+    assert n == Some(59);
+    let domain = b"KOTODAMA_STATE_KEY_SCHEMA_V1";
+    let mut material = [0u8; 88];
+    copy_literal(&mut material, &domain, 0, 0, domain.len());
+    copy_literal(&mut material, &frame_bytes, 0, domain.len() + 1, 59);
+    iroha_hash::hash_bytes(&material)
+}
+
+// All strings in this owner contain at most 432 bytes. Compact outer and
+// inner lengths therefore occupy one or two bytes each.
+fn text_start(out: &mut [u8], at: usize, size: usize) -> usize {
+    let inner = size + if size < 128 { 1usize } else { 2usize };
+    let written = payload::write_length(&mut out, at, Layout::Compact, inner as u64);
+    let pos = match written {
+        Some(v) => v,
+        None => {
+            assert false;
+            return 0;
+        }
+    };
+    let written = payload::write_length(&mut out, pos, Layout::Compact, size as u64);
+    match written {
+        Some(v) => v,
+        None => {
+            assert false;
+            0
+        }
+    }
+}
+
+fn key(out: &mut [u8], at: usize, map: &Map, record: &[u8; 88]) -> usize {
+    let start = text_start(&mut out, at, map.size + 177);
+    copy_literal(&mut out, &map.name, 0, start, map.size);
+    out[start + map.size] = 47;
+    hex(&mut out, start + map.size + 1, &record);
+    start + map.size + 177
+}
+
+fn cursor(map: &Map, record: &[u8; 88], out: &mut [u8; 1024]) -> usize {
+    let id = [142u8, 110, 43, 226, 56, 14, 131, 176, 1, 207, 233, 235, 230, 214, 160, 197];
+    let scope = text_start(&mut out, 40, 68);
+    out[scope] = 115;
+    out[scope + 1] = 99;
+    out[scope + 2] = 47;
+    hex(&mut out, scope + 3, &map.scope);
+    out[scope + 67] = 47;
+    let name = text_start(&mut out, scope + 68, map.size);
+    copy_literal(&mut out, &map.name, 0, name, map.size);
+    let at = name + map.size;
+    let schema = schema_hash(map.value);
+    let keys = key_hash();
+    out[at] = 32;
+    copy_literal(&mut out, &schema, 0, at + 1, 32);
+    out[at + 33] = 32;
+    copy_literal(&mut out, &keys, 0, at + 34, 32);
+    let end = key(&mut out, at + 66, &map, &record);
+    let n = frame::seal_frame(&mut out, &id, Layout::Compact, 8, end);
+    assert n == Some(end);
+    end
+}
+
+fn record(value: Cell) -> [u8; 88] {
+    let mut bytes = [0u8; 88];
+    let n = state_bool::encode(value, &mut bytes);
+    assert n == Some(88);
+    bytes
+}
+
+pub fn resume(map: &Map, bytes: &[u8], used: usize) -> Option<usize> {
+    if map.size == 0 || used > bytes.len() || used > 1024 {
+        return None;
+    }
+    if used == 0 {
+        return Some(0);
+    }
+    let off = record(Cell::Off);
+    let on = record(Cell::On);
+    let first_off = ordered(&off, &on);
+    let mut index = 0usize;
+    while index < 2
+        decreases 2 - index
+    {
+        let current = if (index == 0) == first_off { off } else { on };
+        let mut expected = [0u8; 1024];
+        let n = cursor(&map, &current, &mut expected);
+        if n != used {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < used && expected[i] == bytes[i]
+            decreases used - i
+        {
+            i += 1;
+        }
+        if i == used {
+            return Some(index + 1);
+        }
+        index += 1;
+    }
+    None
+}
+
+pub fn page(map: &Map, after: usize, limit: usize, out: &mut Page) -> bool {
+    if map.size == 0 || after > 2 || limit == 0 || limit > 64 {
+        return false;
+    }
+    out.keys = [0u8; 1024];
+    out.cursor_len = 0;
+    out.selected = 0;
+    out.examined = 0;
+    out.work = 69 + 68;
+    let off = record(Cell::Off);
+    let on = record(Cell::On);
+    let first_off = ordered(&off, &on);
+    let mut at = 48usize;
+    let mut index = after;
+    while index < 2 && out.selected < limit
+        decreases 2 - index
+    {
+        let use_off = (index == 0) == first_off;
+        let position = if use_off { map.off } else { map.on };
+        let action = state_walk::action(
+            position != Position::Absent,
+            position == Position::Live,
+            out.selected + 1 == limit,
+        );
+        if action != Action::Skip {
+            out.examined += 1;
+            out.work += 69 + map.size as u64 + 177;
+            if action == Action::Emit || action == Action::EmitAndResume {
+                let current = if use_off { off } else { on };
+                at = key(&mut out.keys, at, &map, &current);
+                out.selected += 1;
+                if action == Action::EmitAndResume {
+                    out.cursor_len = cursor(&map, &current, &mut out.cursor);
+                }
+            }
+        }
+        index += 1;
+    }
+    out.keys[40] = out.selected as u8;
+    let id = [122u8, 172, 4, 248, 204, 206, 155, 220, 169, 74, 7, 93, 171, 94, 217, 78];
+    let layout = if out.selected == 0 { Layout::Fixed } else { Layout::Compact };
+    let n = frame::seal_frame(&mut out.keys, &id, layout, 8, at);
+    if n != Some(at) {
+        return false;
+    }
+    out.keys_len = at;
+    out.work += (at + out.cursor_len) as u64;
+    true
+}
+
+fn key_bit(path: &[u8], first: usize, end: usize) -> Option<bool> {
+    if first > end || end > path.len() || end - first != 176 {
+        return None;
+    }
+    let mut bytes = [0u8; 88];
+    let mut i = 0usize;
+    while i < 176
+        decreases 176 - i
+    {
+        let c = path[first + i];
+        let nibble = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 102 {
+            c - 87
+        } else {
+            return None;
+        };
+        bytes[i / 2] = (bytes[i / 2] << 4) | nibble;
+        i += 1;
+    }
+    match state_bool::decode(&bytes, 0, 88) {
+        Some(v) => Some(v == Cell::On),
+        None => None,
+    }
+}
+
+pub fn count(map: &Map, path: &[u8], first: usize, end: usize) -> Option<state_candidates::Count> {
+    if map.size == 0 || first > end || end > path.len() || end - first < map.size {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < map.size
+        decreases map.size - i
+    {
+        if path[first + i] != map.name[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if end - first == map.size {
+        return state_candidates::count(map.prefix, false, false);
+    }
+    if path[first + map.size] != 47 {
+        return None;
+    }
+    let position = match key_bit(&path, first + map.size + 1, end) {
+        Some(on) => if on { map.on } else { map.off },
+        None => {
+            return None;
+        }
+    };
+    let work = if position == Position::Absent { 0u64 } else { 69 + (end - first) as u64 };
+    let total = if position == Position::Live { 1u64 } else { 0u64 };
+    Some(state_candidates::Count { work: work, total: total })
+}

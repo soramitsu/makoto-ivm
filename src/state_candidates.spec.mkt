@@ -1,0 +1,42 @@
+/// Immutable contribution of a complete visible text-prefix range. A deployed
+/// scalar can change only the exact position during the protected invocation.
+#[derive(Copy)]
+pub struct Prefix {
+    available: bool,
+    exact: bool,
+    exact_work: u64,
+    other_work: u64,
+    descendants: u64,
+}
+
+pub fn unavailable() -> Prefix;
+pub fn available(range: Prefix) -> bool;
+
+/// Caller supplies the complete visible merged range from the authenticated
+/// instance. Each row is presence (0 tombstone, 1 live), big-endian u16 length,
+/// relative StatePath bytes. Reject duplicates, disorder, unrelated paths,
+/// malformed records and disagreement with the bound scalar's opening presence.
+/// The trusted ledger owner establishes completeness and system-namespace visibility.
+pub fn bind(name: &[u8], used: usize, present: bool, rows: &[u8], size: usize) -> Prefix;
+
+#[derive(Copy)]
+pub struct Count {
+    pub work: u64,
+    pub total: u64,
+}
+
+/// Charge one plus the physical UTF-8 length for every examined position,
+/// including the 68-byte deployed scope and lexical neighbours. A staged write
+/// replaces the opening exact position. The caller adds base and prefix frame gas.
+pub fn count(range: Prefix, touched: bool, present: bool) -> Option<Count>;
+
+#[derive(Copy)]
+pub struct Row {
+    pub start: usize,
+    pub end: usize,
+    pub live: bool,
+}
+
+/// Open a single bounded merged row. Range order and prefix membership are
+/// checked once by bind before a typed map classifies the validated positions.
+pub fn row(rows: &[u8], at: usize, size: usize) -> Option<Row>;

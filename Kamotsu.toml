@@ -7,9 +7,10 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "pointer_transport", "scalar_overlay", "state_bool", "contract_run", "argument_record", "vector_instructions", "crypto_instructions"]
+modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "decimal_frame", "decimal_math", "decimal_round", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "pointer_transport", "scalar_overlay", "state_walk", "state_candidates", "state_page", "state_record", "state_bool", "contract_run", "argument_record", "vector_instructions", "crypto_instructions"]
 
 [dependencies]
+num_bigint = { path = "../num_bigint" }
 bech32 = { path = "../bech32" }
 aes = { path = "../aes" }
 iroha_model_base = { path = "../iroha_model_base" }

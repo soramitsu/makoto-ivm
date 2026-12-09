@@ -1,4 +1,4 @@
-"""Prove mutation authority, staging and rollback in the production module."""
+"""Prove mutation journaling, enumeration or decimal rounding decisions in the selected production module."""
 import argparse
 from pathlib import Path
 import shutil
@@ -7,16 +7,23 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--kamotsu", type=Path, required=True)
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--decimal-round", action="store_true", help="prove all signed rounding directions")
+selection.add_argument("--state-walk", action="store_true", help="prove count and page traversal decisions")
 args = parser.parse_args()
+module = "state_walk" if args.state_walk else "scalar_overlay"
+name = "walk_proof" if args.state_walk else "overlay_proof"
+if args.decimal_round:
+    module, name = "decimal_round", "round_proof"
 source = Path(__file__).resolve().parents[1] / "src"
-with tempfile.TemporaryDirectory(prefix="scalar-overlay-") as tmp:
+with tempfile.TemporaryDirectory(prefix=f"{module}-") as tmp:
     package = Path(tmp)
     (package / "src").mkdir()
     (package / "Kamotsu.toml").write_text(
-        '[package]\nname = "overlay_proof"\nversion = "0.1.0"\nedition = "2027"\n'
-        '[toolchain]\nmakoto = "0.1.0"\n[library]\nmodules = ["scalar_overlay"]\n')
-    for name in ("scalar_overlay.mkt", "scalar_overlay.spec.mkt"):
-        shutil.copyfile(source / name, package / "src" / name)
-    shutil.copytree(Path(__file__).resolve().parent / "scalar_overlay",
-                    package / "proofs" / "scalar_overlay")
+        f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2027"\n'
+        f'[toolchain]\nmakoto = "0.1.0"\n[library]\nmodules = ["{module}"]\n')
+    for filename in (f"{module}.mkt", f"{module}.spec.mkt"):
+        shutil.copyfile(source / filename, package / "src" / filename)
+    shutil.copytree(Path(__file__).resolve().parent / module,
+                    package / "proofs" / module)
     subprocess.run([args.kamotsu.resolve(), "--package", package, "prove"], check=True)

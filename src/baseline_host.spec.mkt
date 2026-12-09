@@ -17,11 +17,17 @@ pub struct State {
     address_bound: bool,
     state_name: [u8; 32],
     state_present: bool,
+    prefix: state_candidates::Prefix,
+    map: state_page::Map,
+    map_ready: bool,
     state_length: usize,
     state_length_known: bool,
     state_read_denied: bool,
     state_write_denied: bool,
     record_bound: bool,
+    record_tag: u8,
+    original: state_record::Record,
+    current: state_record::Record,
     record_access: contract_binding::BoolAccess,
     journal: scalar_overlay::Journal,
     queried_has: bool,
@@ -69,6 +75,7 @@ pub struct StagedGas {
     /// Aggregate charges for pointer header, envelope, payload authentication, Norito decoding and canonical validation, in phase order.
     pub input: [u64; 5],
     pub arithmetic: u64,
+    pub normalization: u64,
     pub output_serialization: u64,
     pub exhausted_phase: u8,
     /// Consensus fault tag for a trapped or recovered operand call.
@@ -310,6 +317,7 @@ pub fn path_from_name(
 
 pub const STATE_HAS: u32 = 0x010031;
 pub const STATE_LEN: u32 = 0x010032;
+pub const STATE_COUNT: u32 = 0x010033;
 /// Bind a single certified World row to the selected deployed address. The caller
 /// supplies the exact authenticated address hash and logical name, proven existence,
 /// and the original payload length when its authenticated preimage is available.
@@ -325,7 +333,7 @@ pub fn bind_scalar(
 ) -> bool;
 /// Check the authenticated CNTR declaration against the installed row.
 pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool;
-/// True for state presence and length reads.
+/// True for state presence, length and count reads.
 pub fn scalar_query(number: u32) -> bool;
 /// A present value needs its authenticated payload before STATE_LEN can execute.
 pub fn has_scalar_length(host: &State) -> bool;
@@ -398,6 +406,68 @@ pub fn record_call(
     number: u32,
     pointer: u64,
     value: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Bind the complete visible merged text-prefix inventory described by state_candidates.
+/// Requires the same deployed scope and scalar. Supply it before running the entry.
+/// A failed bind, rebinding the scalar or address, or a committed mutation revokes it.
+pub fn bind_scalar_prefix(
+    host: &mut State,
+    scope: [u8; 32],
+    name: &[u8],
+    used: usize,
+    rows: &[u8],
+    size: usize,
+) -> bool;
+pub fn has_scalar_prefix(host: &State) -> bool;
+
+pub const STATE_SCAN: u32 = 0x010038;
+/// Bind the complete authenticated text-prefix range of a deployed read-only
+/// Boolean-key map using the same row encoding as bind_scalar_prefix. Every
+/// slash descendant must carry one of the two canonical typed keys.
+pub fn bind_bool_map(
+    host: &mut State,
+    scope: [u8; 32],
+    name: &[u8],
+    used: usize,
+    rows: &[u8],
+    size: usize,
+) -> bool;
+/// Check the bound name against the selected signed declaration before dispatch.
+pub fn prepare_map(host: &mut State, image: &[u8], after_interface: usize) -> bool;
+/// ABI r10 through r15 in, additional r11 through r13 out only on success.
+/// Reserve all remaining gas after checking the request's structural minimum.
+/// Preflight schema scratch before opening the optional canonical cursor.
+pub fn scan(
+    args: [u64; 6],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    extra: &mut [u64; 3],
+) -> Effect;
+
+/// Bind the exact predecessor record or proved absence for an embedded
+/// scalar tag supported by contract_binding::record_type. A failed bind
+/// revokes prior access. The signed declaration must match before execution.
+pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: usize) -> bool;
+/// Copy the current canonical record. Absence, insufficient output capacity
+/// and an unbound slot return None without modifying the destination.
+pub fn write_record(host: &State, out: &mut [u8]) -> Option<usize>;
+
+/// Decode and execute the complete staged public Decimal family. The fused
+/// form checks r15 before reading any pointers. Comparisons preserve r11.
+pub fn calculate_decimals(
+    number: u32,
+    args: [u64; 6],
     budget: u64,
     host: &mut State,
     space: &Layout,

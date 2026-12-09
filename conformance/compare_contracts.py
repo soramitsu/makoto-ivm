@@ -25,7 +25,7 @@ def dependency_graph(root):
         if not record.is_file():
             continue
         for _, crate, _, stamp in json.loads(record.read_bytes())["deps"]:
-            if crate not in {"iroha_model_base", "ivm_abi", "iroha_data_model", "iroha_crypto", "norito", "iroha_allocation"}:
+            if crate not in {"iroha_model_base", "iroha_primitives", "ivm_abi", "iroha_data_model", "iroha_crypto", "norito", "iroha_allocation"}:
                 continue
             stamp_hex = stamp.to_bytes(8, "little").hex()
             for candidate in fingerprints.glob("*/lib-" + crate):
@@ -46,17 +46,21 @@ def main():
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
+    selected.add_argument("--state-records", action="store_true", help="compare typed scalar records, faults and rollback")
+    selected.add_argument("--state-scan", action="store_true", help="compare deployed Boolean-key map pages and bound cursors")
+    selected.add_argument("--state-count", action="store_true", help="compare funded prefix traversal, tombstones and rollback")
     selected.add_argument("--state-writes", action="store_true", help="compare protected scalar mutation, reads and rollback")
     selected.add_argument("--state-reads", action="store_true", help="compare protected scalar state presence and length")
     selected.add_argument("--pointer-codecs", action="store_true", help="compare signed pointer transport and Name decoding")
     selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
+    selected.add_argument("--decimal-family", action="store_true", help="compare every Decimal call on signed registered entries")
     selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
     selected.add_argument("--chain-id", action="store_true", help="run signed chain-ID reads and allocation boundaries")
     selected.add_argument("--arguments", action="store_true", help="test signed entries with prepared canonical Boolean records")
     selected.add_argument("--sm4-gcm", action="store_true", help="run signed GCM calls and gas controls")
     args = parser.parse_args()
-    if args.state_writes and args.compiler_deps:
+    if (args.state_writes or args.state_count or args.state_scan or args.state_records) and args.compiler_deps:
         parser.error("the interpreter reader accepts fixed-size records; use checked native for the variable state originals")
     root = args.iroha.resolve(strict=True)
     ivm = args.ivm_rlib.resolve(strict=True)
@@ -76,6 +80,8 @@ def main():
             fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
             start = fixture.index("fn contract_artifact() -> Vec<u8> {")
             end = fixture.index("\n}", start) + 2
+            (build / "state_records.rs").write_bytes((HERE / "state_records.rs").read_bytes())
+            (build / "state_scan.rs").write_bytes((HERE / "state_scan.rs").read_bytes())
             combined = build / "contracts.rs"
             combined.write_text((HERE / "contracts.rs").read_text() + "\n" + fixture[start:end] + "\n")
         cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
@@ -84,6 +90,12 @@ def main():
         binary = build / "rust-contracts"
         subprocess.run([*cmd, combined, "-o", binary], check=True)
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
+        if args.state_records:
+            selection = ["--state-records"]
+        if args.state_scan:
+            selection = ["--state-scan"]
+        if args.state_count:
+            selection = ["--state-count"]
         if args.state_writes:
             selection = ["--state-writes"]
         if args.state_reads:
@@ -92,6 +104,8 @@ def main():
             selection = ["--pointer-codecs"]
         if args.state_path:
             selection = ["--state-path"]
+        if args.decimal_family:
+            selection = ["--decimal-family"]
         if args.int_family:
             selection = ["--int-family"]
         if args.int_words:

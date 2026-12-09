@@ -127,6 +127,31 @@ Bind the invoking ledger's canonical display label with `baseline_host::set_chai
 
 Run `python3 conformance/chain_id/compare.py --ivm-rlib /path/to/libivm.rlib --kamotsu /path/to/kamotsu` to compare 80 original Rust executions, including the complete resident memory, funded and unfunded calls, and input-arena spill into the heap. Use `--chain-id` with `conformance/compare_contracts.py` to compare the signed contract entries.
 
+## Decimal calls
+
+The standalone and signed baseline runners execute all 17 Decimal calls
+(`0x10120` through `0x10130`). They decode the nominal V1 operands in
+register order and charge each validation, arithmetic, normalization and
+publication step before doing its work. Exact division classifies the reduced
+denominator, distinguishing repeating results from scale overflow. The fused
+multiply/divide operation retains the full intermediate and rounds once.
+The public result must fit the signed 512-bit domain at a canonical scale
+from zero through 28. Comparisons preserve r11.
+
+```sh
+python3 conformance/int_operands/decimals.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB"
+python3 conformance/compare_contracts.py --decimal-family --iroha "$IROHA_TREE" --ivm-rlib "$IVM_RLIB" --kamotsu "$KAMOTSU"
+python3 conformance/prove_scalar_overlay.py --decimal-round --kamotsu "$KAMOTSU"
+```
+
+The standalone comparison runs each operation on Rust CoreHost and DefaultHost,
+checks the original result allocation and every metering phase, and walks
+backward through representative executions using Rust's unspent gas. It
+replays each discovered funding boundary at the exact amount and one gas
+below it. The signed comparison includes incorrect nominal types. The eight
+isolated proof goals cover the increment decision for all seven signed rounding
+directions and rejection of an unknown direction by that predicate.
+
 ## Scalar-to-Int constructors
 
 `INT_FROM_I64` and `INT_FROM_U64` accept the complete signed and unsigned 64-bit domains at `r10`. Success publishes an authenticated `IntValueV1` pointer in `r10` and clears `r11`. A staged gas refusal preserves the registers and exposes the failed phase through `host.staged.exhausted_phase`. Completed entry, arithmetic and output-serialization charges remain observable in `host.staged`. Both ordinary baseline programs and registered signed contracts use these calls.
@@ -181,8 +206,7 @@ value length against the predecessor World before installing them with
 that exact declaration. A wildcard hint does not widen the installed scope.
 A present row can satisfy HAS from its commitment alone. LEN needs the original
 payload length and sets r11 to distinguish an empty value from absence. Changing
-the address or failing to bind the row clears prior observations. These calls
-do not enable writes, maps, enumeration or unrestricted ledger execution.
+the address or failing to bind the row clears prior observations.
 
 Run `conformance/compare_contracts.py --state-reads` with the same paths as
 the other protected-entry comparisons. It exercises the stock signed projection
@@ -193,13 +217,17 @@ comparison supplies a separate end-to-end check of the deployed gas receipt.
 projection and size bound. The World opening and scoped key live in
 `iroha_core::contract_state_rows`.
 
-For a deployed Boolean scalar the ledger owner can additionally install the
-authenticated KRV1 original with `baseline_host::bind_bool_record`. Pass an empty
+For Int, Decimal, Quantity, Bool, String, bytes, Name and Unit the ledger owner
+can additionally install the authenticated KRV1 original with
+`baseline_host::bind_record`. The tag must match the signed embedded type.
+The local workspace holds a complete record of up to 1,024 bytes. This covers
+every numeric value. Larger String and byte records require a wider workspace.
+The Boolean convenience entry is `baseline_host::bind_bool_record`. Pass an empty
 range for proved absence. A stored false requires its complete record. GET reads
 the staged value. SET and DEL require a matching signed write hint and the same
 address-scoped declaration as reads. A wildcard covers only this installed row.
 After a successful protected return, `scalar_changed` reports even a write that
-restores the opening value. Use `scalar_present` and `write_bool_record` to
+restores the opening value. Use `scalar_present` and `write_record` to
 publish the resulting row or deletion in the caller's transaction. Every failed
 execution discards its staged mutations. The caller owns World authentication,
 outer transaction rollback and publication.
@@ -224,3 +252,41 @@ separate deployment reads a native-owned underscore namespace, then receives
 checks the decision, charged gas, code-relative failure offset, exact record
 and the scalar table changes extracted from consecutive Worker Worlds. The
 peer owns the remaining World changes and the executed block encoding.
+
+
+### Durable enumeration
+
+The ledger owner supplies the complete visible, address-scoped text-prefix
+range, ordered by relative UTF-8 key. Merge transaction positions first and
+retain tombstones. Each row carries a presence byte, a big-endian two-byte
+length and the relative key bytes. The host checks order, scope and the
+selected declaration. The ledger authenticates completeness and visibility.
+
+Use `bind_scalar_prefix` after `bind_scalar` for scalar COUNT, or
+`bind_bool_map` for a read-only Boolean-key map with scalar values. COUNT
+charges for every examined physical position, including lexical neighbours
+and deletions. It returns only live exact keys and slash descendants. Staged
+scalar updates replace the exact position. A committed mutation requires a
+fresh inventory before another invocation can enumerate.
+
+SCAN resumes strictly after the last examined key in the current map. Its
+cursor binds the physical namespace, declaration, map schema, key schema and
+canonical key. Full pages carry a cursor even at the final position. The
+Boolean domain has at most two positions. Both possible keys are checked
+against the canonical KRV1 bytes, ordered by the encoded path. The contract
+must supply a limit of 1 through 64 and zero reserved registers.
+
+Run the signed comparisons with a Rust `ivm` build whose diagnostic WsvHost
+uses the same physical cursor namespace as the ledger.
+
+```sh
+for suite in state-records state-count state-scan; do
+    python3 conformance/compare_contracts.py --iroha "$IROHA_TREE" --ivm-rlib "$IVM_RLIB" --kamotsu "$KAMOTSU" "--$suite"
+done
+python3 conformance/prove_scalar_overlay.py --kamotsu "$KAMOTSU" --state-walk
+```
+
+The comparisons check signed execution, faults, gas, registers, mapped memory
+and scalar closing originals. The isolated walk proofs cover merged-position
+accounting and the decision to skip, examine, emit or continue. The peer must
+supply its own authenticated range before these calls are eligible there.
