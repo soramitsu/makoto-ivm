@@ -1,0 +1,248 @@
+//! Generated general contract State programs shared by the CoreHost
+//! comparison and the measurement. Only ivm and data-model crates are used.
+use ivm::{
+    EmbeddedStateType as Ty, IvmProfileId,
+    pointer_abi::{PointerType, encode_tlv},
+    syscalls::*,
+};
+use ivm_abi::state_value::{
+    StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
+    StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
+};
+
+pub const END: [u32; 4] = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
+pub const ADDRESS: &str = "irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+
+pub fn record(node: Node, atom: Atom) -> Vec<u8> {
+    let schema = norito::encode_canonical(&StateValueSchemaV1 { nodes: vec![node] }).unwrap();
+    norito::encode_canonical(&StateValueRecordV1 {
+        schema_hash: state_value_schema_hash_v1(&schema),
+        atoms: vec![atom],
+    })
+    .unwrap()
+}
+
+pub fn int_literal(word: i64) -> Vec<u8> {
+    let mut image =
+        ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::BASELINE_ABI_V1, 0);
+    for instruction in [0x62010100u32, 0x49000000] {
+        image.extend(instruction.to_le_bytes());
+    }
+    let mut vm = ivm::IVM::new(100);
+    vm.set_host(ivm::CoreHost::new());
+    vm.set_gas_limit(20_000);
+    vm.load_program_for_profile(&image, IvmProfileId::BASELINE_ABI_V1)
+        .unwrap();
+    vm.set_register(10, word as u64);
+    vm.run().unwrap();
+    let pointer = vm.register(10);
+    let mut header = [0; 7];
+    vm.load_bytes(pointer, &mut header).unwrap();
+    let mut tlv = vec![0; 39 + u32::from_be_bytes(header[3..].try_into().unwrap()) as usize];
+    vm.load_bytes(pointer, &mut tlv).unwrap();
+    tlv
+}
+
+pub fn int_record(word: i64) -> Vec<u8> {
+    record(Node::Leaf(Kind::Int), Atom::Pointer(int_literal(word)))
+}
+pub fn bool_record(value: bool) -> Vec<u8> {
+    record(Node::Leaf(Kind::Bool), Atom::Bool(value))
+}
+pub fn bytes_record(value: &[u8]) -> Vec<u8> {
+    record(
+        Node::Leaf(Kind::Bytes),
+        Atom::Pointer(encode_tlv(PointerType::Blob, value).unwrap()),
+    )
+}
+
+pub fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = original[..original.len() - 16].to_vec();
+    if !literals.is_empty() {
+        let mut offset = 16 + 8 * literals.len();
+        let length: usize = literals.iter().map(Vec::len).sum();
+        let pad = (4 - (bytes.len() - 49 + offset + length) % 4) % 4;
+        bytes.extend(b"LTLB");
+        for field in [literals.len(), pad, length] {
+            bytes.extend((field as u32).to_le_bytes());
+        }
+        for tlv in literals {
+            bytes.extend((offset as u64).to_le_bytes());
+            offset += tlv.len();
+        }
+        for tlv in literals {
+            bytes.extend(tlv);
+        }
+        bytes.resize(bytes.len() + pad, 0);
+    }
+    for w in instructions {
+        bytes.extend(w.to_le_bytes());
+    }
+    bytes
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Op {
+    Get(usize),
+    Set(usize, usize),
+    Del(usize),
+}
+
+#[derive(Clone)]
+pub struct Program {
+    /// Declared (name, type, Makoto record tag) in CNTR order.
+    pub states: Vec<(&'static str, Ty, u8)>,
+    pub paths: Vec<String>,
+    pub values: Vec<Vec<u8>>,
+    pub ops: Vec<Op>,
+}
+
+pub fn tag_of(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Int => 0,
+        Ty::Bool => 3,
+        Ty::Bytes => 5,
+        _ => unreachable!(),
+    }
+}
+
+impl Program {
+    pub fn image(&self, original: &[u8], ops: &[Op]) -> Vec<u8> {
+        let meta =
+            ivm::ProgramMetadata::parse_for_profile(original, IvmProfileId::BASELINE_ABI_V1)
+                .unwrap();
+        let mut cntr = meta.contract_interface.clone().unwrap();
+        cntr.states = self
+            .states
+            .iter()
+            .map(|(name, ty, _)| ivm::EmbeddedStateDescriptor {
+                name: (*name).into(),
+                ty: ty.clone(),
+            })
+            .collect();
+        let hints: Vec<String> = self.states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
+        cntr.entrypoints[0].read_keys = hints.clone();
+        cntr.entrypoints[0].write_keys = hints;
+        let mut base = original[..meta.header_len].to_vec();
+        base.extend(cntr.encode_section());
+        base.extend(&original[meta.code_offset..]);
+        let packed = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
+        let mut literals: Vec<Vec<u8>> = self
+            .paths
+            .iter()
+            .map(|p| {
+                let path: iroha_model_base::state_path::StatePath = p.parse().unwrap();
+                packed(&norito::encode_canonical(&path).unwrap())
+            })
+            .collect();
+        literals.extend(self.values.iter().map(|v| packed(v)));
+        let call = |n: u32| 0x62000000u32 | n;
+        let p = self.paths.len() as u32;
+        let mut words = vec![];
+        for op in ops {
+            match *op {
+                Op::Get(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_GET), 0x20050a00]),
+                Op::Set(a, v) => words.extend([
+                    0x340a0000 | a as u32,
+                    0x340b0000 | (p + v as u32),
+                    call(SYSCALL_STATE_SET),
+                ]),
+                Op::Del(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_DEL)]),
+            }
+        }
+        words.extend(END);
+        literal_workload(&base, &words, &literals)
+    }
+}
+
+pub struct Signed {
+    pub frame: Vec<u8>,
+    pub public: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+pub fn sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
+    let verified = ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
+        .unwrap_or_else(|e| panic!("artifact refused: {e:?}"));
+    let budget = iroha_allocation::AllocationBudget::new(10_485_760);
+    let _scratch = budget.try_reserve_bytes(8_388_608).unwrap();
+    let ctx = norito::core::DecodeBudgetContext::try_new_owned(
+        norito::DecodeLimits::new(16_384, 1_048_576, 16_384, 8_388_608, 256),
+        &budget,
+    )
+    .unwrap();
+    let signed = verified.manifest.clone().try_signed(&ctx, 1_048_576, keys).unwrap();
+    let frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
+    let prov = signed.provenance.as_ref().unwrap();
+    prov.signature.verify(&prov.signer, &frame).unwrap();
+    Signed {
+        frame,
+        public: prov.signer.to_bytes().1.to_vec(),
+        signature: prov.signature.payload().to_vec(),
+    }
+}
+
+
+/// The heaviest successful item-2 call: three declared states, two opened
+/// with values, nine operations mixing reads, inserts, replacements and
+/// deletions. Returns the program, its operations and the World.
+pub fn main_program() -> (Program, Vec<Op>, std::collections::BTreeMap<String, Vec<u8>>) {
+    let states = vec![("gamma", Ty::Bytes, 5), ("alpha", Ty::Int, 0), ("beta", Ty::Bool, 3)];
+    let paths: Vec<String> = [
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "multisig/x",
+        "alpha/x",
+        "VerifiedLaneRelays",
+        "multisig",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let values = vec![
+        int_record(-987),
+        bool_record(false),
+        bytes_record(&[0, 255]),
+        bytes_record(&[7; 40]),
+        bytes_record(&[1]),
+    ];
+    let program = Program { states, paths, values, ops: vec![] };
+    let mut world = std::collections::BTreeMap::new();
+    world.insert("alpha".to_owned(), int_record(42));
+    world.insert("beta".to_owned(), bool_record(true));
+    let ops = vec![
+        Op::Get(1),
+        Op::Set(2, 2),
+        Op::Del(1),
+        Op::Set(0, 0),
+        Op::Set(2, 3),
+        Op::Get(2),
+        Op::Del(2),
+        Op::Set(1, 1),
+        Op::Get(0),
+    ];
+    (program, ops, world)
+}
+
+/// Owner opening rows for the Makoto driver: sorted logical paths.
+pub fn openings(
+    program: &Program,
+    opened: &[&str],
+    world: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    let mut names: Vec<&(&str, Ty, u8)> =
+        program.states.iter().filter(|s| opened.contains(&s.0)).collect();
+    names.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut rows = vec![];
+    for (name, _, tag) in names {
+        rows.extend((name.len() as u16).to_be_bytes());
+        rows.extend(name.as_bytes());
+        rows.push(*tag);
+        let value = world.get(*name).cloned().unwrap_or_default();
+        rows.extend((value.len() as u32).to_be_bytes());
+        rows.extend(value);
+    }
+    rows
+}

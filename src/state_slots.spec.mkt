@@ -15,6 +15,12 @@ use contract_binding::BoolAccess;
 /// first touch, so reservation follows state_reserve per path. A protected
 /// return commits every touched slot. Any other terminal path restores every
 /// slot to its opening, whatever the position of the failing instruction.
+///
+/// Bounds, each a local refusal that Rust does not have: at most eight
+/// opened slots and eight declared states (a ninth refuses the opening or
+/// the entry), and at most 1,024 record bytes per slot (state_record): a
+/// larger opening is refused and a larger SET stops with Workspace before
+/// any charge. Rust stores records up to 524,288 bytes.
 pub const SLOTS: usize = 8;
 
 #[derive(Copy)]
