@@ -9,6 +9,10 @@
 //! itself is checked against Rust. It also predicts where Makoto stops
 //! locally (admission, refused opening, UnopenedState, slot workspace): those
 //! cases are pinned to the local status, all others must match CoreHost.
+//! A program whose artifact Rust refuses (for example a write under read-only
+//! hints) is still emitted: it is signed with the manifest of its
+//! wildcard-hint twin and pinned to the local refusal before execution (901,
+//! or the opening refusal that comes first).
 use super::*;
 use ivm::pointer_abi::{PointerType, encode_tlv};
 use ivm::syscalls::{
@@ -897,8 +901,22 @@ fn emit_case(
     let signed = match try_sign(&image, &e.keys) {
         Ok(s) => s,
         Err(reason) => {
+            // Makoto must refuse an artifact Rust never admits: signed with
+            // the manifest of its wildcard-hint twin, the run stops before
+            // execution (901), unless the opening is refused first.
             totals.refused_by_rust += 1;
             eprintln!("Rust refuses the artifact of {label}: {reason}");
+            let twin = Case { hints: Hints::Wild, ..case.clone() };
+            let signed = sign_refused(&image, &twin.image(e.original), &e.keys);
+            let ran = run_core(&image, &e.keys, &world, gas, limits);
+            let kind = match local {
+                Some(k) if k == 3 || k >= 5 => k,
+                _ => 2,
+            };
+            let prefixes = if case.inventory { inventories(&program, &case.opened_names(), &world) } else { vec![] };
+            write_case(e, &image, &signed, &rows, &prefixes, gas, limits, kind, &ran.line, &label)?;
+            totals.labels.push(label);
+            totals.cases += 1;
             return Ok(());
         }
     };
