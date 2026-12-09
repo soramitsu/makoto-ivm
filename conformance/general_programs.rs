@@ -95,6 +95,8 @@ pub struct Program {
     pub paths: Vec<String>,
     pub values: Vec<Vec<u8>>,
     pub ops: Vec<Op>,
+    /// Entry read and write hints; None signs state:<name> for every state.
+    pub hints: Option<(Vec<String>, Vec<String>)>,
 }
 
 pub fn tag_of(ty: &Ty) -> u8 {
@@ -121,8 +123,9 @@ impl Program {
             })
             .collect();
         let hints: Vec<String> = self.states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
-        cntr.entrypoints[0].read_keys = hints.clone();
-        cntr.entrypoints[0].write_keys = hints;
+        let (read, write) = self.hints.clone().unwrap_or((hints.clone(), hints));
+        cntr.entrypoints[0].read_keys = read;
+        cntr.entrypoints[0].write_keys = write;
         let mut base = original[..meta.header_len].to_vec();
         base.extend(cntr.encode_section());
         base.extend(&original[meta.code_offset..]);
@@ -208,7 +211,7 @@ pub fn main_program() -> (Program, Vec<Op>, std::collections::BTreeMap<String, V
         bytes_record(&[7; 40]),
         bytes_record(&[1]),
     ];
-    let program = Program { states, paths, values, ops: vec![] };
+    let program = Program { states, paths, values, ops: vec![], hints: None };
     let mut world = std::collections::BTreeMap::new();
     world.insert("alpha".to_owned(), int_record(42));
     world.insert("beta".to_owned(), bool_record(true));

@@ -359,6 +359,34 @@ fn main() -> io::Result<()> {
         e.emit("fee-declared-single", &fee_declared_single, &[op], &["ValidationFeeConversion"], &fee_world, 100_000, UNLIMITED, 0)?;
     }
 
+    // Entry hints do not gate CoreHost execution of one state: a write hint
+    // naming one state, a read hint naming one state, or wildcards. Every
+    // opened declared state stays readable and writable once admitted. Hints
+    // that name only an unopened state leave the opened ones without access,
+    // and Makoto refuses the entry before execution (kind 2).
+    let hinted = |read: &[&str], write: &[&str]| Program {
+        hints: Some((
+            read.iter().map(|s| s.to_string()).collect(),
+            write.iter().map(|s| s.to_string()).collect(),
+        )),
+        ..program.clone()
+    };
+    let every = ["state:gamma", "state:alpha", "state:beta"];
+    let hint_cases: [(&[&str], &[&str], Vec<Op>, &[&str], u64); 5] = [
+        (&every, &["state:alpha"], vec![Op::Set(1, 1), Op::Del(2), Op::Get(1), Op::Set(0, 0)], &all, 0),
+        (&["state:alpha"], &["state:alpha"], vec![Op::Get(2), Op::Get(1), Op::Set(2, 3), Op::Set(0, 0)], &all, 0),
+        (&["*"], &["state:gamma"], main_ops.clone(), &all, 0),
+        (&every, &["*"], main_ops.clone(), &all, 0),
+        (&["state:gamma"], &["state:gamma"], vec![Op::Get(0), Op::Set(0, 0), Op::Del(1)], &["alpha", "beta"], 2),
+    ];
+    for (read, write, ops, opened, kind) in hint_cases {
+        let narrow = hinted(read, write);
+        e.emit("hints", &narrow, &ops, opened, &world, 100_000, UNLIMITED, kind)?;
+        let ran = run_core(&narrow.image(&original, &ops), &e.keys, &world, 100_000, UNLIMITED);
+        let used = 100_000 - ran.remaining;
+        e.emit("hints-gas", &narrow, &ops, opened, &world, used - 1, UNLIMITED, kind)?;
+    }
+
     // Eight states: the largest admitted declaration, published in byte order
     // with prefixes first. Nine states: Rust runs, Makoto refuses admission.
     let names8 = ["s_b", "a", "zz", "a_", "aa", "m", "b", "s"];
@@ -373,6 +401,7 @@ fn main() -> io::Result<()> {
             paths: names.iter().map(|s| s.to_string()).collect(),
             values: vec![bool_record(true), bool_record(false)],
             ops: vec![],
+            hints: None,
         };
         let ops: Vec<Op> = (0..count)
             .map(|i| if i % 3 == 2 { Op::Del(i) } else { Op::Set(i, i % 2) })

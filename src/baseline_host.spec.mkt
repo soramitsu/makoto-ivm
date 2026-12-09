@@ -489,7 +489,10 @@ pub fn scan(
 /// declaration of its first segment (NoritoInvalid when it names no declared
 /// state, or a declared scalar followed by a suffix). GET checks the
 /// declaration first and then the opaque roots. Writes then check the value
-/// against the declared record type and reserve as state_reserve says.
+/// against the declared record type and reserve as state_reserve says. The
+/// entry hints decide admission only: any state hint admits GET and a write
+/// hint admits SET and DEL, after which every opened declared state is
+/// readable and writable, as CoreHost does not consult hints per state.
 /// A declared scalar the owner did not open stops with the local UnopenedState
 /// deferral before any charge, because its World value is unknown here; a
 /// write that the namespace or fee keys deny traps first.

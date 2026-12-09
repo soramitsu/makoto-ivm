@@ -3563,7 +3563,8 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
 
 // Match every opened slot to its declared state before a protected entry.
 // An opening that names no declared state, or another record type, refuses
-// the whole general State for this invocation.
+// the whole general State for this invocation. The best hint access of the
+// opened states admits GET, or GET, SET and DEL; it does not gate one state.
 fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
     let declared = contract_binding::declared_count(&image, after_interface);
     if declared == 0 {
@@ -3779,9 +3780,9 @@ fn general_call(
     if slot.read_denied || (writing && slot.write_denied) {
         return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
     }
-    if slot.access == BoolAccess::Unavailable || (writing && slot.access != BoolAccess::Write) {
-        return pointer_failure(&mut host, Failure::Unavailable, 0);
-    }
+    // CoreHost does not consult the entry hints of a particular state while
+    // it runs. The hints decide only admission (begin_general), so an opened
+    // declared state is readable and writable once the entry is admitted.
     if !writing {
         let loaded = load_slot(&mut host, index, cost, budget, &space, &mut backing);
         return loaded;
