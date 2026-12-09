@@ -1,3 +1,5 @@
+use numeric_frame::FrameStatus;
+use numeric_frame::NumericKind;
 use numeric_frame::IntBody;
 use int_domain::IntOrdering;
 use numeric_frame::IntStructure;
@@ -31,6 +33,7 @@ pub fn start(heap_ceiling: usize) -> State {
         input_used: 0,
         output_used: 0,
         fault: Failure::Clear,
+        codec_fault_tag: 0,
         staged: StagedGas {
             number: 0,
             entry: 0,
@@ -1141,6 +1144,219 @@ fn header_failure(host: &mut State, dynamic: bool, budget: u64) -> Effect {
     pointer_failure(&mut host, Failure::NoritoInvalid, if dynamic { 32u64 } else { 0u64 })
 }
 
+fn numeric_kind(kind: Kind) -> Option<NumericKind> {
+    if kind == Kind::Int {
+        return Some(NumericKind::Integer);
+    }
+    if kind == Kind::Decimal {
+        return Some(NumericKind::Decimal);
+    }
+    if kind == Kind::Quantity {
+        return Some(NumericKind::Quantity);
+    }
+    None
+}
+fn nullable_selector(selector: u64) -> bool {
+    let kind = pointer_abi::from_id(selector as% u16);
+    let numeric = match kind {
+        Some(v) => numeric_kind(v) != None,
+        None => false,
+    };
+    pointer_transport::nullable(selector, kind != None, numeric)
+}
+fn checked_transport(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    outer: u16,
+    wrap: bool,
+    selector: u64,
+    tag: &mut u8,
+) -> Failure {
+    // WRAP already authenticated the source. Only UNWRAP carries an additional TLV.
+    if wrap {
+        let kind = match pointer_abi::from_id(outer) {
+            Some(v) => v,
+            None => {
+                return Failure::NoritoInvalid;
+            }
+        };
+        let status = checked_numeric(&data, start + 7, end - 32, kind, &mut tag);
+        return status;
+    }
+    let inner = match pointer_abi::open_range(&data, start, end) {
+        Some(v) => v,
+        None => {
+            return Failure::NoritoInvalid;
+        }
+    };
+    if !pointer_transport::accepts(selector, pointer_abi::type_id(inner.kind)) {
+        return Failure::NoritoInvalid;
+    }
+    checked_numeric(&data, inner.start, inner.start + inner.length, inner.kind, &mut tag)
+}
+fn checked_numeric(data: &[u8], start: usize, end: usize, pointer: Kind, tag: &mut u8) -> Failure {
+    match numeric_kind(pointer) {
+        Some(kind) => {
+            tag = match numeric_frame::classify(kind, &data, start, end) {
+                FrameStatus::Valid => 0u8,
+                FrameStatus::Oversized => 6u8,
+                FrameStatus::Malformed => 9u8,
+                FrameStatus::SchemaMismatch => 10u8,
+                FrameStatus::Noncanonical => 11u8,
+            };
+            if tag != 0 {
+                return Failure::PointerAbiFault;
+            }
+        }
+        None => {}
+    }
+    Failure::Clear
+}
+fn codec_name(
+    v: Value,
+    quote: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+) -> Effect {
+    let mut framed = [0u8; 310];
+    if v.length > framed.len() {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    copy_blob(&mut framed, v, &backing, &image);
+    if state_path::open_name(&framed, v.length) == None {
+        return pointer_failure(&mut host, Failure::DecodeError, quote);
+    }
+    let mut encoded = [0u8; 349];
+    let output = pointer_abi::encode(Kind::Name, &framed, v.length, &mut encoded);
+    let n = match output {
+        Some(x) => x,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    let published = publish_bytes(&encoded, 0, n, quote, &mut host, &space, &mut backing);
+    if published.write_register {
+        return effect(16 + 2 * (v.length as u64), true, published.value);
+    }
+    published
+}
+fn codec_call(
+    number: u32,
+    pointer: u64,
+    selector: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    host.codec_fault_tag = 0;
+    let wrap = number == value_syscall::WRAP;
+    let name = number == value_syscall::NAME_DECODE;
+    let base = if name { 65552u64 } else { 16u64 };
+    if pointer == 0 {
+        if wrap {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        if budget < base {
+            return pointer_failure(&mut host, Failure::OutOfGas, 0);
+        }
+        if !name && !nullable_selector(selector) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, base);
+        }
+        return effect(16, true, 0);
+    }
+    let read = quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+    let mut v = match read {
+        Some(x) => x,
+        None => {
+            return effect(0, false, 0);
+        }
+    };
+    if (!wrap && v.type_id != pointer_abi::type_id(Kind::NoritoBytes))
+        || (name && v.length > 32768) {
+        return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+    }
+    let size = if wrap { v.length + 39 } else { v.length };
+    let quote = base + size as u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let failure = authenticate_value(&mut v, pointer, &space, &backing);
+    if failure != Failure::Clear {
+        return pointer_failure(
+            &mut host,
+            failure,
+            if failure == Failure::Workspace { 0u64 } else { quote },
+        );
+    }
+    if name {
+        let decoded = codec_name(v, quote, &mut host, &space, &mut backing, &image);
+        return decoded;
+    }
+    // Exactly one authenticated envelope moves between the outer payload
+    // and the output. The guest may already have supplied bytes at that address.
+    let start = if wrap { v.first } else { v.first + 7 };
+    let mut tag = 0u8;
+    let checked = if v.literal {
+        let status = checked_transport(
+            &image,
+            start,
+            start + size,
+            v.type_id,
+            wrap,
+            selector,
+            &mut tag,
+        );
+        status
+    } else {
+        let status = checked_transport(
+            &backing,
+            start,
+            start + size,
+            v.type_id,
+            wrap,
+            selector,
+            &mut tag,
+        );
+        status
+    };
+    host.codec_fault_tag = tag;
+    if checked != Failure::Clear {
+        return pointer_failure(&mut host, checked, quote);
+    }
+    let length = if wrap { size + 39 } else { size };
+    let inspected = slot(length, &mut host, &space, &backing);
+    let place = match inspected {
+        Some(x) => x,
+        None => {
+            return effect(if host.fault == Failure::Workspace { 0u64 } else { quote }, false, 0);
+        }
+    };
+    let dest = if wrap { place.dest + 7 } else { place.dest };
+    if v.literal {
+        pointer_transport::copy_literal(&mut backing, &image, start, dest, size);
+    } else {
+        pointer_transport::relocate(&mut backing, start, dest, size);
+    }
+    if wrap {
+        let sealed = value_syscall::finish_envelope(
+            Kind::NoritoBytes,
+            &mut backing,
+            place.dest,
+            size,
+        );
+        if !sealed {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    }
+    commit_slot(place, quote, &mut host)
+}
+
 pub fn value_call(
     number: u32,
     left: u64,
@@ -1155,6 +1371,22 @@ pub fn value_call(
     host.fault = Failure::Clear;
     if !value_syscall::handles(number) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    if number == value_syscall::NAME_DECODE
+        || number == value_syscall::WRAP
+        || number == value_syscall::UNWRAP {
+        let decoded = codec_call(
+            number,
+            left,
+            right,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return decoded;
     }
     let dynamic = number == value_syscall::CONCAT || number == value_syscall::UTF8;
     if dynamic && budget == 0 {
@@ -1245,6 +1477,85 @@ pub fn value_call(
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     commit_slot(place, quote, &mut host)
+}
+
+#[test]
+fn overlapping_transport_checks_before_publication_and_preserves_the_original() {
+    let mut space = baseline_memory::windowed_layout(500, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, 96);
+    let mut memory = [0u8; 96];
+    let payload = b"abc";
+    let encoded = pointer_abi::encode(Kind::Blob, &payload, 3, &mut memory);
+    assert mapped && encoded == Some(42);
+    let original = memory;
+    let image = b"";
+    let view = baseline_image::raw(0);
+    let mut host = start(0);
+    let short = value_call(
+        value_syscall::WRAP,
+        0x200000,
+        0,
+        57,
+        &mut host,
+        &space,
+        &mut memory,
+        &image,
+        &view,
+    );
+    assert !short.write_register
+        && host.fault == Failure::OutOfGas
+        && host.input_used == 0
+        && memory == original;
+    host = start(0);
+    let wrapped = value_call(
+        value_syscall::WRAP,
+        0x200000,
+        0,
+        58,
+        &mut host,
+        &space,
+        &mut memory,
+        &image,
+        &view,
+    );
+    assert wrapped.write_register && wrapped.value == 0x200000 && host.input_used == 81;
+    let packed = memory;
+    host = start(0);
+    let wrong = value_call(
+        value_syscall::UNWRAP,
+        0x200000,
+        65536,
+        58,
+        &mut host,
+        &space,
+        &mut memory,
+        &image,
+        &view,
+    );
+    assert !wrong.write_register
+        && host.fault == Failure::NoritoInvalid
+        && host.input_used == 0
+        && memory == packed;
+    host = start(0);
+    let restored = value_call(
+        value_syscall::UNWRAP,
+        0x200000,
+        0,
+        58,
+        &mut host,
+        &space,
+        &mut memory,
+        &image,
+        &view,
+    );
+    assert restored.write_register && restored.value == 0x200000 && host.input_used == 42;
+    let mut i = 0usize;
+    while i < 42
+        decreases 42 - i
+    {
+        assert memory[i] == original[i];
+        i += 1;
+    }
 }
 
 #[test]

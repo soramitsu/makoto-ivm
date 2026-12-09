@@ -48,7 +48,9 @@ fn run(
     vm.alloc_input_tlv(&initial).unwrap();
     vm.memory.set_heap_max_limit(heap_limit).unwrap();
     vm.memory.set_heap_limit(heap_limit).unwrap();
-    let heap = vm.alloc_heap(320).unwrap();
+    let heap = vm
+        .alloc_heap(if memory.len() > 320 { 352 } else { 320 })
+        .unwrap();
     vm.memory.store_bytes(heap, memory).unwrap();
     for (r, v) in registers.into_iter().enumerate() {
         vm.set_register(10 + r, v);
@@ -57,6 +59,8 @@ fn run(
         Ok(()) => 0,
         Err(VMError::Trap(VmTrap::OutOfGas)) => 1,
         Err(VMError::Trap(VmTrap::OutOfMemory)) => 2,
+        Err(VMError::Trap(VmTrap::NoritoInvalid)) => 3,
+        Err(VMError::Trap(VmTrap::DecodeError)) => 4,
         Err(VMError::Trap(VmTrap::SyscallOutOfGas { syscall, phase })) => {
             assert_eq!(syscall, number);
             10 + phase as u64
@@ -92,17 +96,21 @@ fn run(
     assert_eq!(read, memory);
     output.push(vm.alloc_input_tlv(&[]).unwrap() - Memory::INPUT_START);
     output.push(vm.alloc_heap(0).unwrap() - heap);
+    let codec = (0x5c..=0x5e).contains(&number);
     if ((0x10104..=0x10109).contains(&number) || (0x10110..=0x1011a).contains(&number))
         && output[6] == 1
+        || (codec && vm.register(10) != registers[0] && vm.register(10) != 0)
     {
         let ptr = vm.register(10);
         let mut header = [0; 7];
         vm.load_bytes(ptr, &mut header).unwrap();
         let length = u32::from_be_bytes(header[3..].try_into().unwrap()) as usize;
-        assert!(length <= 108);
+        assert!(length <= 600);
         let mut encoded = vec![0; 39 + length];
         vm.load_bytes(ptr, &mut encoded).unwrap();
-        ivm::numeric_tlv::decode_int_bytes(&encoded).unwrap();
+        if !codec {
+            ivm::numeric_tlv::decode_int_bytes(&encoded).unwrap();
+        }
         output.extend(encoded.into_iter().map(u64::from));
     }
     output
@@ -130,12 +138,15 @@ fn main() {
         let reference = run(
             true, number, gas, registers, &bytes, &image, reserve, heap_limit,
         );
-        assert_eq!(
-            reference,
-            run(
-                false, number, gas, registers, &bytes, &image, reserve, heap_limit
-            )
-        );
+        // NAME_DECODE belongs to CoreHost. The generic DefaultHost implements the transport pair.
+        if number != 0x5c {
+            assert_eq!(
+                reference,
+                run(
+                    false, number, gas, registers, &bytes, &image, reserve, heap_limit
+                )
+            );
+        }
         println!(
             "{}",
             reference

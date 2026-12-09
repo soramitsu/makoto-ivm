@@ -1,6 +1,15 @@
 use pointer_abi::Kind;
 use byteorder::Endian;
 
+/// CoreHost NAME_DECODE requires a canonical Name in a NoritoBytes envelope.
+/// Reserve 16 plus input and 65536 bytes of output, refunding the unused output on success.
+pub const NAME_DECODE: u32 = 0x5c;
+/// Transport the entire authenticated V1 envelope, with strict nominal numeric validation.
+pub const WRAP: u32 = 0x5d;
+/// Restore one complete envelope. The expected type is zero or a known u16.
+/// A null input is valid only for a wildcard or a registered nonnumeric type.
+/// Both directions reserve and charge 16 plus the transported envelope length.
+pub const UNWRAP: u32 = 0x5e;
 pub const EQUAL: u32 = 0x5f;
 pub const NORMALIZE: u32 = 0x10028;
 pub const CONCAT: u32 = 0x10051;

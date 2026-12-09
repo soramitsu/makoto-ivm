@@ -1,0 +1,11 @@
+-- @goal pointer_transport::copy_literal#s1.invariant_preserved.2 sha256:8ed887abd13c18471f2dd87a7a0127652d0f0ff12ac6748594d82be4eb92df3c
+intro bytes image src dest size initial before i t0 t1 t2 t3 t4 t5 after t6 t7 next
+intro h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 copied outside
+intro h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38
+intro j hj
+subst next t7 t6 after t5 t4 t3 t2 t1
+by_cases last : j = i
+· subst j
+  exact Makoto.Seq.get_update_hit _ _ (by omega) (by omega)
+· rw [Makoto.Seq.get_update_miss _ _ (by omega)]
+  exact copied j (by omega)

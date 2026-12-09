@@ -1,5 +1,11 @@
 pub fn handles(number: u32) -> bool {
-    number == EQUAL || number == NORMALIZE || number == CONCAT || number == UTF8
+    number == NAME_DECODE
+        || number == WRAP
+        || number == UNWRAP
+        || number == EQUAL
+        || number == NORMALIZE
+        || number == CONCAT
+        || number == UTF8
 }
 
 fn fits(v: Value, image: &[u8], backing: &[u8]) -> bool {

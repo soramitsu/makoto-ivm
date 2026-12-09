@@ -47,6 +47,7 @@ def main():
     selected.add_argument("--termination", action="store_true", help="compare EXIT and ABORT before the protected return")
     selected.add_argument("--sm4-ccm", action="store_true", help="run signed CCM calls and gas controls")
     selected.add_argument("--state-reads", action="store_true", help="compare protected scalar state presence and length")
+    selected.add_argument("--pointer-codecs", action="store_true", help="compare signed pointer transport and Name decoding")
     selected.add_argument("--state-path", action="store_true", help="compare signed canonical state path constructors")
     selected.add_argument("--int-family", action="store_true", help="compare every frozen integer call on signed registered entries")
     selected.add_argument("--int-words", action="store_true", help="run signed scalar Int construction and stage-exhaustion controls")
@@ -82,6 +83,8 @@ def main():
         selection = ["--sm4-ccm"] if args.sm4_ccm else ["--sm4-gcm"] if args.sm4_gcm else []
         if args.state_reads:
             selection = ["--state-reads"]
+        if args.pointer_codecs:
+            selection = ["--pointer-codecs"]
         if args.state_path:
             selection = ["--state-path"]
         if args.int_family:

@@ -464,6 +464,73 @@ fn main() -> io::Result<()> {
         eprintln!("{cases}");
         return Ok(());
     }
+    if selected.as_deref() == Some("--pointer-codecs") {
+        use ivm::pointer_abi::{PointerType, encode_tlv};
+        let name = ivm_abi::codec::encode_canonical_norito(
+            &"balance".parse::<iroha_model_base::name::Name>().unwrap(),
+        )
+        .unwrap();
+        let mut broken = name.clone();
+        broken[31] ^= 1;
+        let typed = encode_tlv(PointerType::Name, &name).unwrap();
+        let mut corrupted = typed.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        let packed = |v: &[u8]| encode_tlv(PointerType::NoritoBytes, v).unwrap();
+        let selector = PointerType::Name as u32;
+        let blob = encode_tlv(PointerType::Blob, b"ledger").unwrap();
+        for (literal, operations, bound, hosts) in [
+            (
+                blob.clone(),
+                vec![0x6200005d, 0x200b0000 | PointerType::Blob as u32, 0x6200005e],
+                16 + blob.len() as u64,
+                &[0, 19][..],
+            ),
+            (
+                packed(&typed),
+                vec![0x200b0000 | selector, 0x6200005e],
+                16 + typed.len() as u64,
+                &[0, 19][..],
+            ),
+            (
+                packed(&typed),
+                vec![0x200b0000 | PointerType::Blob as u32, 0x6200005e],
+                16 + typed.len() as u64,
+                &[0, 19][..],
+            ),
+            (
+                packed(&corrupted),
+                vec![0x200b0000, 0x6200005e],
+                16 + typed.len() as u64,
+                &[0, 19][..],
+            ),
+            (
+                packed(&name),
+                vec![0x6200005c],
+                65552 + name.len() as u64,
+                &[19][..],
+            ),
+            (
+                packed(&broken),
+                vec![0x6200005c],
+                65552 + name.len() as u64,
+                &[19][..],
+            ),
+        ] {
+            let mut words = vec![0x340a0000];
+            words.extend(operations);
+            words.push(0x20050a00);
+            words.extend_from_slice(&end);
+            let image = literal_workload(&original, &words, &[literal]);
+            for gas in [0, 10, 100_000].into_iter().chain(bound + 9..=bound + 16) {
+                for &host in hosts {
+                    run(&image, gas, host)?;
+                }
+            }
+        }
+        io::stdout().write_all(&0u64.to_le_bytes())?;
+        eprintln!("{cases}");
+        return Ok(());
+    }
     if selected.as_deref() == Some("--state-path") {
         use ivm::pointer_abi::{PointerType, encode_tlv};
         let good = ivm_abi::codec::encode_canonical_norito(

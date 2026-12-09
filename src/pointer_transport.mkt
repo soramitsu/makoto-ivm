@@ -1,0 +1,48 @@
+pub fn accepts(selector: u64, actual: u16) -> bool {
+    selector == 0 || selector == actual as u64
+}
+pub fn nullable(selector: u64, registered: bool, numeric: bool) -> bool {
+    selector == 0 || (selector <= 65535 && registered && !numeric)
+}
+
+pub fn relocate(bytes: &mut [u8], src: usize, dest: usize, size: usize) {
+    if src < dest {
+        let mut i = size;
+        while i > 0
+            invariant i <= size
+            invariant forall |j in i..size| bytes[dest + j] == old(bytes)[src + j]
+            invariant forall |j in 0..bytes.len()|
+                (j < dest + i || j >= dest + size) ==> bytes[j] == old(bytes)[j]
+            decreases i
+        {
+            i -= 1;
+            bytes[dest + i] = bytes[src + i];
+        }
+    } else {
+        let mut i = 0usize;
+        while i < size
+            invariant i <= size
+            invariant forall |j in 0..i| bytes[dest + j] == old(bytes)[src + j]
+            invariant forall |j in 0..bytes.len()|
+                (j < dest || j >= dest + i) ==> bytes[j] == old(bytes)[j]
+            decreases size - i
+        {
+            bytes[dest + i] = bytes[src + i];
+            i += 1;
+        }
+    }
+}
+
+pub fn copy_literal(bytes: &mut [u8], image: &[u8], src: usize, dest: usize, size: usize) {
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size
+        invariant forall |j in 0..i| bytes[dest + j] == image[src + j]
+        invariant forall |j in 0..bytes.len()|
+            (j < dest || j >= dest + i) ==> bytes[j] == old(bytes)[j]
+        decreases size - i
+    {
+        bytes[dest + i] = image[src + i];
+        i += 1;
+    }
+}

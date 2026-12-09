@@ -1,0 +1,32 @@
+/// A zero selector is a wildcard. Any other selector must equal the complete
+/// unsigned tag. Never narrow a guest register before deciding this relation.
+pub fn accepts(selector: u64, actual: u16) -> bool
+    ensures result <==> selector == 0 || selector == actual as u64
+    ensures selector > 65535 ==> !result
+    ensures result && selector != 0 ==> selector == actual as u64;
+
+/// For null the caller supplies the registry facts for the low word. Reject
+/// excess high bits before treating an otherwise nullable tag as admissible.
+pub fn nullable(selector: u64, registered: bool, numeric: bool) -> bool
+    ensures result <==> selector == 0 || (selector <= 65535 && registered && !numeric)
+    ensures selector > 65535 ==> !result
+    ensures selector != 0 && (!registered || numeric) ==> !result
+    ensures selector == 0 ==> result;
+
+/// Move an admitted envelope in place, including when source and target overlap.
+/// The aligned output reservation and source authentication establish both bounds.
+pub fn relocate(bytes: &mut [u8], src: usize, dest: usize, size: usize)
+    requires src <= bytes.len() && size <= bytes.len() - src
+    requires dest <= bytes.len() && size <= bytes.len() - dest
+    ensures forall |j in 0..size| bytes[dest + j] == old(bytes)[src + j]
+    ensures forall |j in 0..bytes.len()|
+        (j < dest || j >= dest + size) ==> bytes[j] == old(bytes)[j];
+
+/// Indexed literals come from a separate immutable image. The output obeys
+/// the same exact-byte and untouched-neighbour guarantees.
+pub fn copy_literal(bytes: &mut [u8], image: &[u8], src: usize, dest: usize, size: usize)
+    requires src <= image.len() && size <= image.len() - src
+    requires dest <= bytes.len() && size <= bytes.len() - dest
+    ensures forall |j in 0..size| bytes[dest + j] == image[src + j]
+    ensures forall |j in 0..bytes.len()|
+        (j < dest || j >= dest + size) ==> bytes[j] == old(bytes)[j];

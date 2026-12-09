@@ -31,6 +31,9 @@ pub struct State {
     input_used: usize,
     output_used: usize,
     pub fault: Failure,
+    /// PointerAbiFaultV1 tag from the most recent codec attempt, or zero without that fault.
+    /// Independent of the previous staged arithmetic syscall and its receipt.
+    pub codec_fault_tag: u8,
     /// Most recent completed staged numeric call (number zero before the first such invocation).
     pub staged: StagedGas,
     /// Reserved and actual fees for a stock SyscallGasQuoteExceeded deferral.
@@ -189,7 +192,9 @@ pub fn signature(
     view: &View,
 ) -> Effect;
 
-/// Execute the four public byte-value calls after pricing the instruction.
+/// Execute the public byte-value and pointer codec calls after pricing the instruction.
+/// Name decoding follows the ledger CoreHost. Transport validates every nested digest,
+/// type selector and nominal numeric frame before committing an output allocation.
 pub fn value_call(
     number: u32,
     left: u64,

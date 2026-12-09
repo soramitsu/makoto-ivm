@@ -73,6 +73,26 @@ python3 conformance/compare_contracts.py --iroha "$IROHA" --ivm-rlib "$IVM_RLIB"
 
 Pass `--compiler-deps` and `--compiler-rustc` to compare the same originals in the reference interpreter.
 
+## Pointer transport and Name decoding
+
+Both original baseline images and signed public entries support three additional calls.
+
+* `NAME_DECODE` follows the ledger CoreHost. It validates a complete canonical Name in a NoritoBytes carrier, publishes a typed Name and refunds unused output gas. A null input returns null after the normal reservation.
+* `POINTER_TO_NORITO` preserves the complete authenticated envelope, including its type and digest, in a new NoritoBytes value.
+* `POINTER_FROM_NORITO` checks the inner envelope and the full unsigned selector. Zero is a wildcard. Other selectors must identify a registered type, even for a null pointer. Int, Decimal and Quantity reject null and require their exact canonical numeric domains. The specific numeric pointer fault remains available in `host.codec_fault_tag` separately from any earlier staged arithmetic receipt.
+
+Use a Rust build including the selector fix in `7de12884f2`. Earlier Rust builds accepted unknown or over-wide selectors for null. The generic comparison exercises 584 cases against CoreHost and checks the transport pair against DefaultHost too. The signed comparison covers 110 executions, including reservation boundaries and rejected inputs.
+
+```sh
+python3 conformance/int_operands/codecs.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RLIB"
+python3 conformance/compare_contracts.py --pointer-codecs --kamotsu "$KAMOTSU" --iroha "$IROHA" --ivm-rlib "$IVM_RLIB"
+python3 conformance/prove_pointer_transport.py --kamotsu "$KAMOTSU"
+```
+
+The proof command checks the production `pointer_transport` module in isolation. Lean and Saniwa discharge 94 obligations covering the selector predicates, bounds, termination, exact output bytes and preservation outside the destination for literal and overlapping copies. The copy theorems assume the caller supplied valid ranges. The execution comparisons exercise authentication, reservation and publication at the call sites.
+
+For the deployed check, generate the Rust `makoto_certified_world_execution` example with `--contract-pointer-state` (introduced in `921789cbf4`) and run the node's `tools/check_contract_state.py` against the result. The guest constructs the ledger read path solely from the decoded and transported Name. The successor with insufficient gas stops at Name decoding.
+
 ## Public vector and hash instructions
 
 The ordinary `baseline_run::run_image` entry executes `SETVL`, the six vector ALU operations, both parallel markers and single AES encryption and decryption rounds over public registers. It also executes `SHA256BLOCK`, `SHA3BLOCK` and `BLAKE2S` using the sibling SHA-2, Keccak and BLAKE2 packages. Unaligned memory reads and writes retain guest permission checks and atomic output append semantics. The declared logical vector width ranges from 1 to 64. Every time slice resumes with the same width, gas, registers and byte PC. The protected contract entry continues to have its own bytecode policy.
