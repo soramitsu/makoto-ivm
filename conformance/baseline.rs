@@ -159,6 +159,25 @@ fn main() -> io::Result<()> {
             o.observe(&[word(20, 201, 1, 2), HALT], [3, 0, 0], gas, limit)?;
         }
     }
+    // A conditional branch landing on the cycle limit: the bound stops the
+    // fetch of the branch itself, of the instruction after a fall-through
+    // and of the target of a taken branch, forward and backward.
+    for op in 0x40..=0x45 {
+        for (a, b) in [(1u64, 1u64), (1, 2), (u64::MAX, 0)] {
+            for limit in [1, 2, 3, 4] {
+                for gas in [1, 2, 100] {
+                    o.observe(
+                        &[word(32, 201, 201, 1), word(op, 1, 2, 2), word(32, 201, 201, 1), HALT],
+                        [a, b, 0],
+                        gas,
+                        limit,
+                    )?;
+                }
+                // Backward: a taken branch loops to the first word.
+                o.observe(&[word(32, 201, 201, 1), word(op, 1, 2, 0xff), HALT], [a, b, 0], 100, limit)?;
+            }
+        }
+    }
     for code in [
         vec![word(32, 201, 1, 1)],
         vec![word(0x46, 1, 255, 255), HALT],

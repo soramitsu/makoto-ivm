@@ -143,6 +143,12 @@ pub enum Op {
     BuildGet(usize, usize),
     /// BUILD_PATH_KEY_NORITO from state s and key value k, then SET value v.
     BuildSet(usize, usize, usize),
+    /// GET with a guest-built path pointer: value literal v plus a byte
+    /// offset, into r5.
+    GetAt(usize, u8),
+    /// SET path a with a guest-built value pointer: value literal v plus a
+    /// byte offset.
+    SetAt(usize, usize, u8),
 }
 
 #[derive(Clone)]
@@ -267,6 +273,18 @@ impl Program {
                         call(SYSCALL_STATE_SET),
                     ])
                 }
+                Op::GetAt(v, off) => words.extend([
+                    0x340a0000 | (p + v as u32),
+                    0x200a0a00 | off as u32,
+                    call(SYSCALL_STATE_GET),
+                    0x20050a00,
+                ]),
+                Op::SetAt(a, v, off) => words.extend([
+                    0x340a0000 | a as u32,
+                    0x340b0000 | (p + v as u32),
+                    0x200b0b00 | off as u32,
+                    call(SYSCALL_STATE_SET),
+                ]),
                 Op::Len(a) => words.extend([
                     0x340a0000 | a as u32,
                     call(ivm::syscalls::SYSCALL_STATE_LEN),

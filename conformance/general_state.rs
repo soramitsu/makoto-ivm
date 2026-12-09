@@ -50,6 +50,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 struct Ran {
+    /// The drained overlay: logical path and new value (None deletes).
+    changes: Vec<(String, Option<Vec<u8>>)>,
     detail: String,
     line: String,
     status: u64,
@@ -91,7 +93,7 @@ fn run_core(
         .and_then(|()| vm.select_entrypoint("run"))
     {
         eprintln!("CoreHost refuses to load: {error:?}");
-        return Ran { detail: format!("{error:?}"), line: "990 - - - - - - - - -".into(), status: 990, remaining: gas, items: 0, bytes: 0 };
+        return Ran { changes: vec![], detail: format!("{error:?}"), line: "990 - - - - - - - - -".into(), status: 990, remaining: gas, items: 0, bytes: 0 };
     }
     let result = vm.run();
     let detail = match &result {
@@ -121,8 +123,10 @@ fn run_core(
             .unwrap()
     );
     let mut journal = String::new();
+    let mut drained = vec![];
     for (path, value) in &changes {
         let logical = path.as_ref().strip_prefix(&prefix).unwrap();
+        drained.push((logical.to_owned(), value.as_ref().map(|v| v.to_vec())));
         let _ = write!(
             journal,
             "{}:{};",
@@ -138,7 +142,7 @@ fn run_core(
     } else {
         format!("{status} {pc} {remaining} - - - - - - -")
     };
-    Ran { detail, line, status, remaining, items, bytes }
+    Ran { changes: drained, detail, line, status, remaining, items, bytes }
 }
 
 /// Diagnostic control: the WsvHost mock has no output meter and no ledger
@@ -593,6 +597,8 @@ fn main() -> io::Result<()> {
         }
     }
     maps(&mut e)?;
+    guest_pointers(&mut e)?;
+    block(&mut e)?;
     e.out.write_all(&0u64.to_le_bytes())?;
     std::fs::write(&expected_path, &e.expected)?;
     eprintln!(
@@ -618,6 +624,100 @@ fn main() -> io::Result<()> {
 /// so CoreHost runs each program normally; the Rust line is for reference.
 /// Kind 5 pins UndeclaredOpening (904), kind 6 OpeningType (905) and kind 7,
 /// a second invocation on one binding, StaleOpening (906).
+/// Guest-built pointers: the guest adds a byte offset to a literal pointer,
+/// so the pointer names an envelope embedded in a literal's payload that no
+/// literal table admitted. CoreHost validates its header, policy type,
+/// length and digest at the call.
+fn guest_pointers(e: &mut Emitter<'_>) -> io::Result<()> {
+    let (program, _, world) = main_program();
+    let all = ["alpha", "beta", "gamma"];
+    let embedded = |ty: u16, version: u8, payload: &[u8], delta: i64, flip: bool| {
+        let mut t = encode_tlv(PointerType::NoritoBytes, payload).unwrap();
+        t[0..2].copy_from_slice(&ty.to_be_bytes());
+        t[2] = version;
+        t[3..7].copy_from_slice(&((payload.len() as i64 + delta) as u32).to_be_bytes());
+        if flip {
+            let n = t.len();
+            t[n - 1] ^= 1;
+        }
+        t
+    };
+    let path = path_payload("alpha");
+    let values = vec![
+        embedded(9, 1, &path, 0, false),            // 0 a valid embedded path
+        embedded(9, 1, &path, 0, true),             // 1 digest mismatch
+        embedded(0x0c, 1, &path, 0, false),         // 2 unassigned type id
+        embedded(6, 1, &path, 0, false),            // 3 Blob instead of NoritoBytes
+        embedded(9, 2, &path, 0, false),            // 4 version 2
+        embedded(9, 1, &path, 1, false),            // 5 length one over
+        embedded(0x0ffe, 1, &path, 0, false),       // 6 Rust's test-only type id
+        embedded(9, 1, &int_record(5), 0, false),   // 7 a valid embedded value
+        embedded(9, 1, &int_record(5), 0, true),    // 8 value digest mismatch
+        embedded(9, 1, &path, -1, false),           // 9 length one short
+        embedded(0x11, 1, &path, 0, false),         // 10 Int, an allowed type
+    ];
+    let program = Program { values, ..program };
+    for (label, ops) in [
+        ("guest-path", vec![Op::GetAt(0, 7)]),
+        ("guest-path-digest", vec![Op::GetAt(1, 7)]),
+        ("guest-path-unassigned-type", vec![Op::GetAt(2, 7)]),
+        ("guest-path-blob-type", vec![Op::GetAt(3, 7)]),
+        ("guest-path-version", vec![Op::GetAt(4, 7)]),
+        ("guest-path-long", vec![Op::GetAt(5, 7)]),
+        ("guest-path-test-only-type", vec![Op::GetAt(6, 7)]),
+        ("guest-path-short", vec![Op::GetAt(9, 7)]),
+        ("guest-path-int-type", vec![Op::GetAt(10, 7)]),
+        ("guest-path-misaligned", vec![Op::GetAt(0, 1)]),
+        ("guest-path-inside-header", vec![Op::GetAt(0, 8)]),
+        ("guest-outer-literal", vec![Op::GetAt(0, 0)]),
+        ("guest-value", vec![Op::SetAt(0, 7, 7), Op::Get(0)]),
+        ("guest-value-digest", vec![Op::SetAt(0, 8, 7)]),
+        ("guest-after-write", vec![Op::SetAt(0, 7, 7), Op::GetAt(1, 7)]),
+    ] {
+        let ran = e.emit(label, &program, &ops, &all, &world, 100_000, UNLIMITED, 0)?;
+        let used = 100_000 - ran.remaining;
+        if ran.status == 0 {
+            for gas in [used - 1, used] {
+                e.emit(&format!("{label}-gas"), &program, &ops, &all, &world, gas, UNLIMITED, 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Several invocations in one block against one World: each binds afresh
+/// from the World the earlier ones published; failed ones publish nothing.
+fn block(e: &mut Emitter<'_>) -> io::Result<()> {
+    let (program, _, mut world) = main_program();
+    let all = ["alpha", "beta", "gamma"];
+    let (original, keys) = (e.original, e.keys.clone());
+    let probe = |world: &BTreeMap<String, Vec<u8>>, ops: &[Op]| {
+        100_000 - run_core(&program.image(original, ops), &keys, world, 100_000, UNLIMITED).remaining
+    };
+    let steps: Vec<(&str, Vec<Op>, bool)> = vec![
+        ("block-1", vec![Op::Set(0, 0), Op::Set(2, 2)], false),
+        ("block-2", vec![Op::Get(0), Op::Del(1), Op::Has(2), Op::Len(2)], false),
+        ("block-3-trap", vec![Op::Set(2, 3), Op::Get(3)], false),
+        ("block-4", vec![Op::Get(2), Op::Has(1), Op::Count(0), Op::Count(2)], false),
+        ("block-5-out-of-gas", vec![Op::Set(1, 1), Op::Get(1)], true),
+        ("block-6", vec![Op::Get(1), Op::Len(0), Op::Del(0), Op::Set(1, 1)], false),
+        ("block-7", vec![Op::Has(0), Op::Get(1), Op::Get(2), Op::Count(0)], false),
+    ];
+    for (label, ops, starve) in steps {
+        let gas = if starve { probe(&world, &ops) - 1 } else { 100_000 };
+        let ran = e.emit(label, &program, &ops, &all, &world, gas, UNLIMITED, 0)?;
+        if ran.status == 0 {
+            for (key, value) in ran.changes {
+                match value {
+                    Some(v) => world.insert(key, v),
+                    None => world.remove(&key),
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// StateMap entries in general State: one map per key type Makoto decodes
 /// and a scalar, every entry opened. Value calls on entries, typed
 /// BUILD_PATH_KEY_NORITO, the path faults CoreHost resolves before the

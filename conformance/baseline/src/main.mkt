@@ -47,6 +47,8 @@ fn code(outcome: Stop) -> u64 {
         Stop::VectorDisabled => 18,
         Stop::RegisterOutOfBounds => 19,
         Stop::InvalidVectorLength => 20,
+        // The Rust oracle records an assertion trap with the arithmetic code.
+        Stop::AssertionFailed => 7,
     }
 }
 
