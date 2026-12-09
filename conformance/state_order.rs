@@ -576,7 +576,10 @@ impl Case {
             }
     }
 
-    /// Every hint shape that Rust accepts here is admitted by Makoto.
+    /// Makoto admits each of this generator's four hint shapes (named,
+    /// read-only, wildcard and another state's name) whenever Rust signs
+    /// it. Other shapes are compared in the hints suite; ledger keys are a
+    /// local refusal there.
     fn makoto_refuses_admission(&self) -> bool {
         false
     }

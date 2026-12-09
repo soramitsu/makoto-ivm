@@ -292,6 +292,16 @@ fn main() -> io::Result<()> {
         eprintln!("{}", e.cases);
         return Ok(());
     }
+    if std::env::args().nth(2).as_deref() == Some("hints") {
+        hints(&mut e)?;
+        e.out.write_all(&0u64.to_le_bytes())?;
+        std::fs::write(&expected_path, &e.expected)?;
+        for line in &e.pinned {
+            eprintln!("pinned {line}");
+        }
+        eprintln!("{}", e.cases);
+        return Ok(());
+    }
     if std::env::args().nth(2).as_deref() == Some("traps") {
         traps(&mut e)?;
         e.out.write_all(&0u64.to_le_bytes())?;
@@ -508,9 +518,10 @@ fn main() -> io::Result<()> {
 
     // Entry hints do not gate CoreHost execution of one state: a write hint
     // naming one state, a read hint naming one state, or wildcards. Every
-    // opened declared state stays readable and writable once admitted. Hints
-    // that name only an unopened state leave the opened ones without access,
-    // and Makoto refuses the entry before execution (kind 2).
+    // opened declared state stays readable and writable once admitted. The
+    // access is the entry's: hints that name only an unopened state still
+    // admit every opened one, as in Rust (this case was a 901 refusal before
+    // the entry-wide rule).
     let hinted = |read: &[&str], write: &[&str]| Program {
         hints: Some((
             read.iter().map(|s| s.to_string()).collect(),
@@ -524,7 +535,7 @@ fn main() -> io::Result<()> {
         (&["state:alpha"], &["state:alpha"], vec![Op::Get(2), Op::Get(1), Op::Set(2, 3), Op::Set(0, 0)], &all, 0),
         (&["*"], &["state:gamma"], main_ops.clone(), &all, 0),
         (&every, &["*"], main_ops.clone(), &all, 0),
-        (&["state:gamma"], &["state:gamma"], vec![Op::Get(0), Op::Set(0, 0), Op::Del(1)], &["alpha", "beta"], 2),
+        (&["state:gamma"], &["state:gamma"], vec![Op::Get(0), Op::Set(0, 0), Op::Del(1)], &["alpha", "beta"], 0),
     ];
     for (read, write, ops, opened, kind) in hint_cases {
         let narrow = hinted(read, write);
@@ -779,6 +790,69 @@ fn maps(e: &mut Emitter<'_>) -> io::Result<()> {
         let rows = openings(&spelled, &rows_opened, &world);
         write_case(e, &image, &signed, &rows, &[], 100_000, UNLIMITED, 5, &ran.line, label)?;
     }
+    Ok(())
+}
+
+/// Entry hint shapes against Rust's artifact verifier: every shape Rust
+/// signs runs; each one it refuses is reported. With complete hints Rust
+/// covers a state read by the wildcard or any state: key in either list and
+/// a state write by the wildcard or a state: key in the write list, without
+/// comparing the name with the declarations.
+fn hints(e: &mut Emitter<'_>) -> io::Result<()> {
+    let (program, _, world) = main_program();
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let shapes: Vec<(&str, Vec<String>, Vec<String>)> = vec![
+        ("ro", s(&["state:beta"]), vec![]),
+        ("wild-ro", s(&["*"]), vec![]),
+        ("none", vec![], vec![]),
+        ("write-only", vec![], s(&["state:beta"])),
+        ("wild-write-only", vec![], s(&["*"])),
+        ("undeclared-hint", s(&["state:beta"]), s(&["state:delta"])),
+        ("undeclared-only", s(&["state:delta"]), s(&["state:delta"])),
+        ("suffix-hint", s(&["state:beta/x"]), s(&["state:beta/x"])),
+        ("bare-hint", s(&["beta"]), s(&["beta"])),
+        ("other-state", s(&["state:gamma"]), s(&["state:gamma"])),
+        ("named", s(&["state:beta"]), s(&["state:beta"])),
+        ("two-read-hints", s(&["state:alpha", "state:beta"]), vec![]),
+        ("ledger-and-state", s(&["state:beta", "account"]), s(&["state:beta"])),
+    ];
+    let general = Program {
+        paths: vec!["beta".into()],
+        values: vec![bool_record(false)],
+        ..program.clone()
+    };
+    let single = Program { states: vec![("beta", Ty::Bool, 3)], ..general.clone() };
+    let mut refused = 0;
+    for (mode, base, opened) in [
+        ("general", &general, vec!["alpha", "beta", "gamma"]),
+        ("general opened=alpha+beta", &general, vec!["alpha", "beta"]),
+        ("general opened=beta+gamma", &general, vec!["beta", "gamma"]),
+        ("general opened=alpha+gamma", &general, vec!["alpha", "gamma"]),
+        ("single", &single, vec!["beta"]),
+    ] {
+        for (shape, read, write) in &shapes {
+            for (body, ops) in [("set", vec![Op::Set(0, 0)]), ("get", vec![Op::Get(0)]), ("set-get", vec![Op::Set(0, 0), Op::Get(0)])] {
+                let label = format!("hints {mode} {shape} {body}");
+                let program = Program { hints: Some((read.clone(), write.clone())), ..base.clone() };
+                if let Err(err) = try_sign(&program.image(e.original, &ops), &e.keys) {
+                    eprintln!("{label}: refused by Rust admission: {}", err.chars().take(140).collect::<String>());
+                    refused += 1;
+                    continue;
+                }
+                // Ledger keys are a local admission refusal; a state left
+                // unopened defers with UnopenedState.
+                let kind = if *shape == "ledger-and-state" {
+                    2
+                } else if !opened.contains(&"beta") {
+                    1
+                } else {
+                    0
+                };
+                e.emit(&label, &program, &ops, &opened, &world, 100_000, UNLIMITED, kind)?;
+            }
+        }
+    }
+    eprintln!("hint shapes refused by Rust admission: {refused}");
     Ok(())
 }
 

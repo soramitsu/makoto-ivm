@@ -288,7 +288,10 @@ can apply to one GET, SET, DEL, HAS, LEN or COUNT, single-slot and general
 (`--suite order-query` runs only HAS, LEN and COUNT). The generator
 predicts the first failing check from that list and reports every case where
 CoreHost disagrees, so the list is itself compared with Rust; cases where
-Makoto stops locally are pinned. `--suite traps` compares the cycle bound
+Makoto stops locally are pinned. `--suite hints` compares entry hint shapes
+(state:delta, state:beta/x, write-only, another state's name, ledger keys)
+with Rust's artifact verifier, general and single-slot, with partial
+openings. `--suite traps` compares the cycle bound
 (with the pipeline header policy applied), CONTRACT_ABORT descriptor frames,
 registers and gas, and records what Rust reports for a declared error type.
 `--suite contract` pins the local refusals of openings that break the

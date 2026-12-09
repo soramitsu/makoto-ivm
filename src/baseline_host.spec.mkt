@@ -606,11 +606,16 @@ pub fn scan(
 /// STATE_MAP_KEY_AT stay refused before execution. GET, SET, DEL,
 /// HAS, LEN and COUNT follow iroha_core CoreHost in the State check order
 /// stated at record_call, and the reads see the invocation's own writes.
-/// HAS, LEN and COUNT are admitted by any state hint, like GET. Writes reserve as state_reserve
-/// says. The
-/// entry hints decide admission only: any state hint admits GET and a write
-/// hint admits SET and DEL, after which every opened declared state is
-/// readable and writable, as CoreHost does not consult hints per state.
+/// Writes reserve as state_reserve says. The entry hints decide admission
+/// only, entry-wide and as Rust's artifact verifier covers them
+/// (contract_binding, Entry hints): GET, HAS, LEN and COUNT need the
+/// wildcard or a state: key in either list, SET and DEL the wildcard or a
+/// state: key in the write list. The name after state: need not be
+/// declared, the read list may be empty, every hint must be the wildcard
+/// or a state: key (a ledger key is a local Unsupported refusal), and the
+/// opened rows need no hint of their own: every opened declared state is
+/// readable and writable once the entry is admitted, as CoreHost does not
+/// consult hints while it runs.
 /// A declared scalar or map entry the owner did not open stops with the
 /// local UnopenedState deferral before any charge, because its World value
 /// is unknown here; a write that the namespace or fee keys deny traps first.
