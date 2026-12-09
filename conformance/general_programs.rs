@@ -312,6 +312,28 @@ pub fn sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
 pub fn try_sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Result<Signed, String> {
     let verified = ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
         .map_err(|e| format!("{e:?}"))?;
+    Ok(sign_manifest(verified.manifest.clone(), keys))
+}
+
+/// Sign an image that Rust's artifact verifier refuses, so that a comparison
+/// can show Makoto refusing it too: the manifest Rust derives for `twin`, the
+/// same program with wildcard complete hints, carrying this image's code hash
+/// and entrypoints. Rust projects every other manifest field from the CNTR
+/// fields the two images share.
+pub fn sign_refused(image: &[u8], twin: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
+    let verified = ivm::verify_contract_artifact_for_profile(twin, IvmProfileId::BASELINE_ABI_V1).unwrap();
+    let meta = ivm::ProgramMetadata::parse_for_profile(image, IvmProfileId::BASELINE_ABI_V1).unwrap();
+    let cntr = meta.contract_interface.unwrap();
+    let mut manifest = verified.manifest.clone();
+    manifest.code_hash = Some(ivm::contract_code_hash(image));
+    manifest.entrypoints = Some(cntr.entrypoints.iter().map(|e| e.to_manifest_descriptor()).collect());
+    sign_manifest(manifest, keys)
+}
+
+fn sign_manifest(
+    manifest: iroha_data_model::smart_contract::manifest::ContractManifest,
+    keys: &iroha_crypto::KeyPair,
+) -> Signed {
     let budget = iroha_allocation::AllocationBudget::new(10_485_760);
     let _scratch = budget.try_reserve_bytes(8_388_608).unwrap();
     let ctx = norito::core::DecodeBudgetContext::try_new_owned(
@@ -319,17 +341,16 @@ pub fn try_sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Result<Signed, St
         &budget,
     )
     .unwrap();
-    let signed = verified.manifest.clone().try_signed(&ctx, 1_048_576, keys).unwrap();
+    let signed = manifest.try_signed(&ctx, 1_048_576, keys).unwrap();
     let frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
     let prov = signed.provenance.as_ref().unwrap();
     prov.signature.verify(&prov.signer, &frame).unwrap();
-    Ok(Signed {
+    Signed {
         frame,
         public: prov.signer.to_bytes().1.to_vec(),
         signature: prov.signature.payload().to_vec(),
-    })
+    }
 }
-
 
 /// The heaviest successful item-2 call: three declared states, two opened
 /// with values, nine operations mixing reads, inserts, replacements and

@@ -894,10 +894,12 @@ fn maps(e: &mut Emitter<'_>) -> io::Result<()> {
 }
 
 /// Entry hint shapes against Rust's artifact verifier: every shape Rust
-/// signs runs; each one it refuses is reported. With complete hints Rust
-/// covers a state read by the wildcard or any state: key in either list and
-/// a state write by the wildcard or a state: key in the write list, without
-/// comparing the name with the declarations.
+/// signs runs. Every shape it refuses is signed anyway (sign_refused) and
+/// pinned to the local admission refusal (901): Makoto must not run an
+/// artifact Rust would never admit. With complete hints Rust covers a state
+/// read by the wildcard or any state: key in either list and a state write
+/// by the wildcard or a state: key in the write list, without comparing the
+/// name with the declarations.
 fn hints(e: &mut Emitter<'_>) -> io::Result<()> {
     let (program, _, world) = main_program();
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -931,12 +933,26 @@ fn hints(e: &mut Emitter<'_>) -> io::Result<()> {
         ("single", &single, vec!["beta"]),
     ] {
         for (shape, read, write) in &shapes {
-            for (body, ops) in [("set", vec![Op::Set(0, 0)]), ("get", vec![Op::Get(0)]), ("set-get", vec![Op::Set(0, 0), Op::Get(0)])] {
+            for (body, ops) in [
+                ("set", vec![Op::Set(0, 0)]),
+                ("get", vec![Op::Get(0)]),
+                ("set-get", vec![Op::Set(0, 0), Op::Get(0)]),
+                ("has", vec![Op::Has(0)]),
+                ("len", vec![Op::Len(0)]),
+            ] {
                 let label = format!("hints {mode} {shape} {body}");
                 let program = Program { hints: Some((read.clone(), write.clone())), ..base.clone() };
-                if let Err(err) = try_sign(&program.image(e.original, &ops), &e.keys) {
+                let image = program.image(e.original, &ops);
+                if let Err(err) = try_sign(&image, &e.keys) {
                     eprintln!("{label}: refused by Rust admission: {}", err.chars().take(140).collect::<String>());
                     refused += 1;
+                    let wildcard = vec!["*".to_string()];
+                    let twin = Program { hints: Some((wildcard.clone(), wildcard)), ..program.clone() };
+                    let signed = sign_refused(&image, &twin.image(e.original, &ops), &e.keys);
+                    let ran = run_core(&image, &e.keys, &world, 100_000, UNLIMITED);
+                    let rows = openings(&program, &opened, &world);
+                    let prefixes = inventories(&program, &opened, &world);
+                    write_case(e, &image, &signed, &rows, &prefixes, 100_000, UNLIMITED, 2, &ran.line, &label)?;
                     continue;
                 }
                 // Ledger keys are a local admission refusal; a state left
