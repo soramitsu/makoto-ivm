@@ -505,7 +505,8 @@ impl Case {
         let opened_third = self.opened_names().contains(&self.third());
         opened_third
             && match self.world {
-                World::Wrong => true,
+                // General State keeps a canonical record of another type.
+                World::Wrong => self.mode == Mode::Single,
                 World::Big(n) => !self.bytes_type || bytes_record(&vec![3; n]).len() > 1024,
                 _ => false,
             }

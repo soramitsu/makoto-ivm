@@ -36,6 +36,10 @@ pub struct Slot {
     pub original: Record,
     pub current: Record,
     pub journal: Journal,
+    /// The World value is a canonical record of another record type. It
+    /// counts as present for writes; GET traps DecodeError while the slot is
+    /// untouched, as CoreHost does when it decodes the stored value.
+    pub foreign: bool,
 }
 
 /// Arrays hold scalars only, so the eight slots are separate fields.

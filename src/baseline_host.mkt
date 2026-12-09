@@ -3630,6 +3630,7 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
             return false;
         }
         let mut record = state_record::empty();
+        let mut foreign = false;
         let cell = if record_size == 0 {
             Cell::Missing
         } else {
@@ -3638,9 +3639,16 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
             }
             let parsed = state_record::decode(tag, &rows, data, data + record_size, &mut record);
             if parsed != Check::Valid {
-                return false;
+                // A canonical record of another type is a World value that
+                // CoreHost fails to decode only when it is read.
+                record = state_record::empty();
+                let found = other_record(tag, &rows, data, data + record_size, &mut record);
+                if !found {
+                    return false;
+                }
+                foreign = true;
             }
-            record.cell
+            if foreign { Cell::Record } else { record.cell }
         };
         let name = match iroha_hash::hash_range(&rows, first, length) {
             Some(v) => v,
@@ -3658,6 +3666,7 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
         slot.current = record;
         slot.original = record;
         slot.journal = scalar_overlay::start(cell);
+        slot.foreign = foreign;
         state_slots::put(&mut slots, n, slot);
         previous = first;
         previous_end = last;
@@ -3672,6 +3681,29 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
     host.general = slots;
     host.general_phase = GeneralPhase::Bound;
     true
+}
+
+fn other_record(
+    tag: u8,
+    rows: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut state_record::Record,
+) -> bool {
+    let mut t = 0u32;
+    while t < 256
+        decreases 256 - t
+    {
+        let other = t as u8;
+        if other != tag && contract_binding::record_type(other) {
+            let parsed = state_record::decode(other, &rows, start, end, &mut out);
+            if parsed == Check::Valid {
+                return true;
+            }
+        }
+        t += 1;
+    }
+    false
 }
 
 // Match every opened slot to its declared state before a protected entry.
@@ -3782,6 +3814,9 @@ fn load_slot(
     let actual = cost + record.size as u64;
     if actual > budget {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
+    }
+    if opened.foreign && !opened.journal.touched {
+        return pointer_failure(&mut host, Failure::DecodeError, budget);
     }
     let mut output = [0u8; 1063];
     let n = pointer_abi::encode(Kind::NoritoBytes, &record.bytes, record.size, &mut output);

@@ -387,6 +387,21 @@ fn main() -> io::Result<()> {
     let mut heavy = world.clone();
     heavy.insert("gamma".to_owned(), bytes_record(&[9; 1100]));
     e.emit("large-opening", &program, &[Op::Get(2)], &all, &heavy, 100_000, UNLIMITED, 3)?;
+    // A World value of another record type: GET traps DecodeError charging
+    // everything reserved while the state is untouched; writes replace it.
+    let mut foreign = world.clone();
+    foreign.insert("beta".to_owned(), int_record(7));
+    foreign.insert("gamma".to_owned(), bool_record(true));
+    for (label, ops) in [
+        ("foreign-get", vec![Op::Get(1)]),
+        ("foreign-get-bytes", vec![Op::Get(2)]),
+        ("foreign-set-get", vec![Op::Set(1, 1), Op::Get(1)]),
+        ("foreign-del-get", vec![Op::Del(1), Op::Get(1)]),
+        ("foreign-set-bytes", vec![Op::Set(2, 3), Op::Get(2), Op::Get(0)]),
+        ("foreign-write-then-read-other", vec![Op::Set(1, 1), Op::Get(2)]),
+    ] {
+        e.emit(label, &program, &ops, &all, &foreign, 100_000, UNLIMITED, 0)?;
+    }
 
     // One declared state runs on the single-slot opening (bind_scalar and
     // bind_record). Writes to other paths check the namespace first.

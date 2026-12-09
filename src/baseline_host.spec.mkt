@@ -519,7 +519,9 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 ///   8 for opaque roots only; 9; local: not opened; then 17: gas below
 ///   16 + path + stored length against everything reserved: OutOfGas,
 ///   charging all reserved gas; 18: the stored value is not a record of the
-///   declared type: DecodeError, charging all reserved gas.
+///   declared type: DecodeError, charging all reserved gas. General State
+///   opens a canonical record of another type (bind_states) so that 17 and
+///   18 are reached; single-slot openings refuse it (local).
 /// Entry hints never stop a call. CoreHost does not consult them while it
 /// runs, and Rust refuses at artifact verification an entry whose complete
 /// hints under-report a reachable StateWrite, so the single-slot and general
@@ -601,7 +603,8 @@ pub fn scan(
 /// 1. Each row carries the authenticated pre-state value of its path: the
 ///    canonical record stored in the World, or a zero record size only when
 ///    the World has no value. Not detectable here; bind_states refuses a
-///    record that is not a canonical frame of the row's record type.
+///    record that is not a canonical frame of some record type, and keeps a
+///    canonical record of another type for GET to refuse (check 18).
 /// 2. States are bound afresh for every invocation from the current World,
 ///    including writes published earlier in the same block. A binding serves
 ///    one begin_scalar: reusing it refuses the next invocation before
