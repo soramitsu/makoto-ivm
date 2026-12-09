@@ -258,7 +258,9 @@ increasing byte order of the logical path (see `src/baseline_host.spec.mkt`
 and `src/state_slots.spec.mkt`). Admission requires every read or write
 hint to be the wildcard or `state:<declared name>`
 (`contract_binding::declared`). GET, SET and DEL may touch any opened slot
-in any order. Each first touch reserves one item and the entry bytes of
+in any order.
+SET and DEL of a path whose first segment is `ValidationFeeRewards` or
+`ValidationFeeConversion` trap PermissionDenied, declared or not. Each first touch reserves one item and the entry bytes of
 `src/state_reserve.spec.mkt`, a later write replaces only that entry, and
 any trap discards every slot. After a protected return, iterate
 `general_count`, `general_changed` and `write_general` to publish the

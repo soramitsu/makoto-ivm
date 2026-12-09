@@ -419,8 +419,11 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 /// fresh NoritoBytes pointer. Mutations keep the argument registers intact.
 /// A verified path can reach only its signed, address-scoped declaration.
 /// Another path traps NoritoInvalid, except that SET and DEL of a path under
-/// an opaque or read-only system root trap PermissionDenied first, as
-/// CoreHost checks the namespace of a written path before its declaration.
+/// an opaque or read-only system root, or whose first segment is
+/// ValidationFeeRewards or ValidationFeeConversion, trap PermissionDenied
+/// first, as CoreHost checks the namespace of a written path and then the
+/// consensus fee keys before its declaration. A declared state with such a
+/// name is readable and never writable.
 pub fn record_call(
     number: u32,
     pointer: u64,
@@ -480,13 +483,16 @@ pub fn scan(
 /// STATE_HAS, STATE_LEN, STATE_COUNT, STATE_SCAN and map paths stay refused
 /// before execution. GET, SET and DEL follow iroha_core CoreHost. After path
 /// decoding (DecodeError), SET and DEL check the namespace policy of the
-/// logical path (PermissionDenied for opaque and read-only system roots) and
-/// then the CNTR declaration of its first segment (NoritoInvalid when it names
-/// no declared state, or a declared scalar followed by a suffix). GET checks
-/// the declaration first and then the opaque roots. Writes then check the
-/// value against the declared record type and reserve as state_reserve says.
+/// logical path (PermissionDenied for opaque and read-only system roots),
+/// then the consensus fee keys (PermissionDenied when the first segment is
+/// ValidationFeeRewards or ValidationFeeConversion) and then the CNTR
+/// declaration of its first segment (NoritoInvalid when it names no declared
+/// state, or a declared scalar followed by a suffix). GET checks the
+/// declaration first and then the opaque roots. Writes then check the value
+/// against the declared record type and reserve as state_reserve says.
 /// A declared scalar the owner did not open stops with the local UnopenedState
-/// deferral before any charge, because its World value is unknown here.
+/// deferral before any charge, because its World value is unknown here; a
+/// write that the namespace or fee keys deny traps first.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
 /// Touched slots in publication order, after finish_scalar. A failed entry
 /// leaves none touched. A zero-length record is a tombstone.

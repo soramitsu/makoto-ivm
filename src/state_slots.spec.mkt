@@ -5,8 +5,9 @@ use contract_binding::BoolAccess;
 /// General contract State: up to eight owner-opened scalar slots of one
 /// deployed contract. Each slot is identified by the Iroha hash of its
 /// logical path and carries the physical path length (68 + logical bytes),
-/// its declared record tag, the namespace policy of its logical path and the
-/// authenticated predecessor record (zero size denotes absence).
+/// its declared record tag, the namespace policy and consensus fee key rule
+/// of its logical path and the authenticated predecessor record (zero size
+/// denotes absence).
 ///
 /// The owner opens the slots in strictly increasing byte order of the logical
 /// path. Every physical path shares the sc/<64 hex>/ prefix, so that order is

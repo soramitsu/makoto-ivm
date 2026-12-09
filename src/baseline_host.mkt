@@ -3007,7 +3007,8 @@ pub fn bind_scalar(
     let descendants = b"pkdeploy_verified_lane_relay|pkdeploy_verified_nexus_fee_budget|pkdeploy_verified_fee_sponsor_vault_allocation|pkdeploy_fee_sponsor_vault_allocation_usage|pkdeploy_fee_sponsor_vault_allocation_settled_usage|";
     host.state_write_denied = host.state_read_denied
         || reserved_name(&logical, start, end, &readonly, false)
-        || reserved_name(&logical, start, end, &descendants, true);
+        || reserved_name(&logical, start, end, &descendants, true)
+        || fee_reserved(&logical, start, end);
     host.state_name != [0u8; 32]
 }
 pub fn bound_scalar(host: &State, image: &[u8], after_interface: usize) -> bool {
@@ -3075,7 +3076,9 @@ fn check_scalar_path(
     if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(name) {
         // CoreHost checks the namespace policy of a written path before its
         // declaration; reads resolve the declaration first.
-        if writing && namespace_access(&framed, text.start, text.end) != 0 {
+        if writing
+            && (namespace_access(&framed, text.start, text.end) != 0
+                || fee_reserved(&framed, text.start, text.end)) {
             return Failure::PermissionDenied;
         }
         return Failure::NoritoInvalid;
@@ -3415,6 +3418,30 @@ fn namespace_access(text: &[u8], start: usize, end: usize) -> u8 {
     0
 }
 
+/// CoreHost denies SET and DEL of the consensus fee keys after the namespace
+/// policy and before the declaration: validation_fee_rewards::is_reserved_state_key
+/// matches the scoped key sc/<scope>/<first segment> when that segment is
+/// ValidationFeeRewards or ValidationFeeConversion. Reads are not affected.
+fn fee_reserved(text: &[u8], start: usize, end: usize) -> bool {
+    let roots = b"ValidationFeeRewards|ValidationFeeConversion|";
+    rooted(&text, start, end, &roots, 0)
+}
+
+#[test]
+fn fee_keys_cover_the_first_segment_only() {
+    let a = b"ValidationFeeRewards";
+    let b = b"ValidationFeeConversion/x/y";
+    let c = b"ValidationFeeRewards_x";
+    let d = b"ValidationFeeConversio";
+    let e = b"x/ValidationFeeRewards";
+    let ra = fee_reserved(&a, 0, a.len());
+    let rb = fee_reserved(&b, 0, b.len());
+    let rc = fee_reserved(&c, 0, c.len());
+    let rd = fee_reserved(&d, 0, d.len());
+    let re = fee_reserved(&e, 0, e.len());
+    assert ra && rb && !rc && !rd && !re;
+}
+
 #[test]
 fn namespace_roots_cover_their_own_separator() {
     let a = b"multisig/x";
@@ -3515,7 +3542,7 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
         slot.physical = 68 + length;
         slot.tag = tag;
         slot.read_denied = access == 2;
-        slot.write_denied = access != 0;
+        slot.write_denied = access != 0 || fee_reserved(&rows, first, last);
         slot.current = record;
         slot.original = record;
         slot.journal = scalar_overlay::start(cell);
@@ -3730,9 +3757,10 @@ fn general_call(
         Some(v) => v,
         None => {
             // GET resolves the declaration before the namespace policy.
-            // SET and DEL apply the namespace policy first.
+            // SET and DEL apply the namespace policy and the fee keys first.
             let space_access = namespace_access(&framed, text.start, text.end);
-            let denied = space_access == 2 || (writing && space_access == 1);
+            let denied = space_access == 2
+                || (writing && (space_access == 1 || fee_reserved(&framed, text.start, text.end)));
             if writing && denied {
                 return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
             }

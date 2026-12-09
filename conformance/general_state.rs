@@ -325,6 +325,40 @@ fn main() -> io::Result<()> {
     }
     e.emit("single", &single, &[Op::Get(0), Op::Set(0, 0), Op::Get(0)], &["alpha"], &world, 100_000, UNLIMITED, 0)?;
 
+    // Consensus fee keys. CoreHost denies SET and DEL when the scoped key
+    // sc/<64 hex>/<first segment> names ValidationFeeRewards or
+    // ValidationFeeConversion (validation_fee_rewards::is_reserved_state_key),
+    // after the namespace policy and before the declaration; reads are not
+    // affected. Undeclared paths, declared states on both openings, and a
+    // declared state left unopened (a write is denied first, a read defers).
+    let mut fee = program.clone();
+    fee.paths.extend(
+        ["ValidationFeeRewards", "ValidationFeeConversion/x", "ValidationFeeRewards_x", "ValidationFeeConversion"]
+            .map(String::from),
+    );
+    let fee_single = Program { states: vec![("alpha", Ty::Int, 0)], ..fee.clone() };
+    for op in [Op::Set(8, 0), Op::Del(9), Op::Set(10, 0), Op::Del(11), Op::Get(8)] {
+        e.emit("fee-undeclared", &fee, &[Op::Set(0, 0), op], &all, &world, 100_000, UNLIMITED, 0)?;
+        e.emit("fee-undeclared-single", &fee_single, &[Op::Set(0, 0), op], &["alpha"], &world, 100_000, UNLIMITED, 0)?;
+    }
+    let mut fee_world = world.clone();
+    fee_world.insert("ValidationFeeRewards".to_owned(), int_record(5));
+    fee_world.insert("ValidationFeeConversion".to_owned(), int_record(6));
+    let fee_declared = Program {
+        states: vec![("alpha", Ty::Int, 0), ("ValidationFeeRewards", Ty::Int, 0), ("beta", Ty::Bool, 3)],
+        ..fee.clone()
+    };
+    let fee_declared_single = Program { states: vec![("ValidationFeeConversion", Ty::Int, 0)], ..fee.clone() };
+    for op in [Op::Set(8, 0), Op::Del(8), Op::Get(8)] {
+        let opened = ["alpha", "ValidationFeeRewards", "beta"];
+        e.emit("fee-declared", &fee_declared, &[Op::Set(0, 0), op], &opened, &fee_world, 100_000, UNLIMITED, 0)?;
+        let deferred = if matches!(op, Op::Get(_)) { 1 } else { 0 };
+        e.emit("fee-unopened", &fee_declared, &[op], &["alpha", "beta"], &fee_world, 100_000, UNLIMITED, deferred)?;
+    }
+    for op in [Op::Set(11, 0), Op::Del(11), Op::Get(11)] {
+        e.emit("fee-declared-single", &fee_declared_single, &[op], &["ValidationFeeConversion"], &fee_world, 100_000, UNLIMITED, 0)?;
+    }
+
     // Eight states: the largest admitted declaration, published in byte order
     // with prefixes first. Nine states: Rust runs, Makoto refuses admission.
     let names8 = ["s_b", "a", "zz", "a_", "aa", "m", "b", "s"];
