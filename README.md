@@ -286,6 +286,10 @@ CoreHost disagrees, so the list is itself compared with Rust; cases where
 Makoto stops locally are pinned. `--suite traps` compares the cycle bound
 (with the pipeline header policy applied), CONTRACT_ABORT descriptor frames,
 registers and gas, and records what Rust reports for a declared error type.
+`--suite contract` pins the local refusals of openings that break the
+bind_states contract (undeclared, wrong record type, reused binding); every
+suite also checks that nothing is published before a protected return and
+that a short buffer reports the record length.
 `python3 conformance/prove_scalar_overlay.py
 --kamotsu PATH --state-reserve` replays the reservation proofs.
 `conformance/bench_general_state.py` times the heaviest of these calls in

@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--kamotsu", type=Path, required=True)
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--keep", type=Path, help="write the Rust binary and case stream here")
-    parser.add_argument("--suite", choices=["general", "order", "traps"], default="general",
+    parser.add_argument("--suite", choices=["general", "order", "traps", "contract"], default="general",
                         help="order: the mechanical State check-order cases")
     args = parser.parse_args()
     root = args.iroha.resolve(strict=True)
@@ -79,7 +79,8 @@ def main():
                 failures.append(f"case {i + 1}{name(i)}\n  rust   {rust}\n  makoto {local}")
         else:
             pinned += 1
-            want = {"1": "900", "2": "901", "3": "902", "4": "903"}[kind]
+            want = {"1": "900", "2": "901", "3": "902", "4": "903",
+                    "5": "904", "6": "905", "7": "906"}[kind]
             if local.split(" ")[1] != want:
                 failures.append(f"case {i + 1}{name(i)} expected local {want}\n  rust   {rust}\n  makoto {local}")
             else:

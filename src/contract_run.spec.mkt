@@ -36,6 +36,10 @@ pub struct Outcome {
 /// guest state and host publications if the image or supported authority scope is refused.
 /// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
 /// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
+/// A general State binding that breaks the bind_states contract (an opening
+/// that names no declared state or another record type, or a binding reused
+/// from an earlier invocation) reports Workspace and HostFault before any
+/// instruction, with the violation in host.fault.
 ///
 /// Trap rules settled against CoreHost (conformance general_state --suite traps):
 /// - ExceededMaxCycles. The pipeline baseline header policy refuses max_cycles

@@ -39,6 +39,7 @@ pub struct State {
     general: state_slots::Slots,
     general_access: contract_binding::BoolAccess,
     general_interface: usize,
+    general_phase: GeneralPhase,
     queried_has: bool,
     queried_len: bool,
     contract_subject: [u8; 32],
@@ -76,9 +77,38 @@ pub enum Failure {
     NeedsIdna,
     UnsupportedController,
     UnopenedState,
+    // Violations of the bind_states contract, refused before execution.
+    UndeclaredOpening,
+    OpeningType,
+    StaleOpening,
     StagedOutOfGas,
     NumericFault,
     PointerAbiFault,
+}
+
+/// Life of one general State binding: bind_states binds it, one begin_scalar
+/// runs it and finish_scalar publishes or discards it.
+pub enum GeneralPhase {
+    Unbound,
+    Bound,
+    Running,
+    Published,
+    Discarded,
+    Refused,
+}
+
+pub enum Written {
+    Unpublished,
+    Unchanged,
+    Tombstone,
+    Short,
+    Record,
+}
+
+#[derive(Copy)]
+pub struct Publication {
+    pub written: Written,
+    pub size: usize,
 }
 
 /// Completed stage debits, with the stable Rust phase tag for an unfunded stage.
@@ -564,12 +594,41 @@ pub fn scan(
 /// A declared scalar the owner did not open stops with the local UnopenedState
 /// deferral before any charge, because its World value is unknown here; a
 /// write that the namespace or fee keys deny traps first.
+///
+/// Contract between the peer and bind_states, begin_scalar, finish_scalar,
+/// general_changed and write_general. The host relies on each rule; the ones
+/// it can detect are refused with their own diagnostic.
+/// 1. Each row carries the authenticated pre-state value of its path: the
+///    canonical record stored in the World, or a zero record size only when
+///    the World has no value. Not detectable here; bind_states refuses a
+///    record that is not a canonical frame of the row's record type.
+/// 2. States are bound afresh for every invocation from the current World,
+///    including writes published earlier in the same block. A binding serves
+///    one begin_scalar: reusing it refuses the next invocation before
+///    execution with StaleOpening (opening_refused).
+/// 3. set_output_limits carries the transaction's remaining retained items
+///    and bytes before entry. Not detectable here.
+/// 4. Every opened row names a declared scalar state of the selected entry's
+///    interface with the declared record type. Otherwise begin_scalar refuses
+///    with UndeclaredOpening or OpeningType before execution.
+/// 5. Records are read only after finish_scalar on a protected return.
+///    write_general reports Unpublished before that, after a failed entry and
+///    after a refused opening, and general_changed is false.
+/// 6. write_general distinguishes an untouched slot (Unchanged), a deletion
+///    (Tombstone, size zero), an output buffer shorter than the record (Short,
+///    size is the record length) and a copied record (Record, size written).
+/// 7. A run that stops with UnopenedState (or another local refusal) is not a
+///    result: open the missing declared states and run again; never commit it
+///    as a trap. Its slots are restored and nothing is published (rule 5).
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
-/// Touched slots in publication order, after finish_scalar. A failed entry
-/// leaves none touched. A zero-length record is a tombstone.
+/// True after begin_scalar refused a general binding (rules 2 and 4); fault
+/// names the violation.
+pub fn opening_refused(host: &State) -> bool;
+/// Touched slots in publication order, after finish_scalar on a protected
+/// return. A failed entry leaves none touched.
 pub fn general_count(host: &State) -> usize;
 pub fn general_changed(host: &State, index: usize) -> bool;
-pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Option<usize>;
+pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Publication;
 
 /// Bind the exact predecessor record or proved absence for an embedded
 /// scalar tag supported by contract_binding::record_type. A failed bind

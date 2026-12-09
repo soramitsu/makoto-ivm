@@ -262,6 +262,9 @@ fn execute(
     let region = baseline_image::segment(&view);
     let deployed = baseline_host::has_contract_address(&host);
     let access = baseline_host::begin_scalar(&mut host, &image, selected.after_interface);
+    if baseline_host::opening_refused(&host) {
+        return outcome(Stage::Workspace, Stop::HostFault);
+    }
     let map_bound = baseline_host::prepare_map(&mut host, &image, selected.after_interface);
     let admitted = body(
         &image,

@@ -279,6 +279,16 @@ fn main() -> io::Result<()> {
         pinned: vec![],
     };
 
+    if std::env::args().nth(2).as_deref() == Some("contract") {
+        opening_contract(&mut e)?;
+        e.out.write_all(&0u64.to_le_bytes())?;
+        std::fs::write(&expected_path, &e.expected)?;
+        for line in &e.pinned {
+            eprintln!("pinned {line}");
+        }
+        eprintln!("{}", e.cases);
+        return Ok(());
+    }
     if std::env::args().nth(2).as_deref() == Some("traps") {
         traps(&mut e)?;
         e.out.write_all(&0u64.to_le_bytes())?;
@@ -518,6 +528,44 @@ fn main() -> io::Result<()> {
 /// The traps the peer cannot publish yet, at library level against CoreHost:
 /// the program-header cycle bound (ZK mode only in Rust) and CONTRACT_ABORT.
 /// Every Rust trap is printed with its details.
+/// The bind_states contract (baseline_host spec, rules 2 and 4): openings
+/// that break it are refused locally before execution. Rust has no openings,
+/// so CoreHost runs each program normally; the Rust line is for reference.
+/// Kind 5 pins UndeclaredOpening (904), kind 6 OpeningType (905) and kind 7,
+/// a second invocation on one binding, StaleOpening (906).
+fn opening_contract(e: &mut Emitter<'_>) -> io::Result<()> {
+    let (program, ops, world) = main_program();
+    let image = program.image(e.original, &ops);
+    let signed = sign(&image, &e.keys);
+    let ran = run_core(&image, &e.keys, &world, 100_000, UNLIMITED);
+    let row = |name: &str, tag: u8, value: &[u8]| {
+        let mut r = (name.len() as u16).to_be_bytes().to_vec();
+        r.extend(name.as_bytes());
+        r.push(tag);
+        r.extend((value.len() as u32).to_be_bytes());
+        r.extend(value);
+        r
+    };
+    let alpha = world.get("alpha").cloned().unwrap_or_default();
+    let beta = world.get("beta").cloned().unwrap_or_default();
+    let all = openings(&program, &["alpha", "beta", "gamma"], &world);
+    let cases: Vec<(&str, Vec<u8>, u64)> = vec![
+        ("control", all.clone(), 0),
+        ("undeclared-middle", [row("alpha", 0, &alpha), row("beta", 3, &beta), row("delta", 3, &[]), row("gamma", 5, &[])].concat(), 5),
+        ("undeclared-last", [row("alpha", 0, &alpha), row("beta", 3, &beta), row("gamma", 5, &[]), row("zeta", 5, &[])].concat(), 5),
+        ("undeclared-only", [row("delta", 3, &[]), row("epsilon", 3, &[])].concat(), 5),
+        ("undeclared-suffix", [row("alpha", 0, &alpha), row("alpha/x", 0, &[])].concat(), 5),
+        ("type-absent", [row("alpha", 3, &[]), row("beta", 3, &beta), row("gamma", 5, &[])].concat(), 6),
+        ("type-present", [row("alpha", 0, &alpha), row("beta", 3, &beta), row("gamma", 3, &[])].concat(), 6),
+        ("rerun", all.clone(), 7),
+    ];
+    for (label, rows, kind) in cases {
+        eprintln!("contract {label}: CoreHost {}", ran.line.split(' ').take(3).collect::<Vec<_>>().join(" "));
+        write_case(e, &image, &signed, &rows, 100_000, UNLIMITED, kind, &ran.line, label)?;
+    }
+    Ok(())
+}
+
 fn traps(e: &mut Emitter<'_>) -> io::Result<()> {
     use iroha_data_model::smart_contract::manifest::{
         ContractErrorMessage, ContractErrorTypeDescriptor, ContractErrorVariantDescriptor,

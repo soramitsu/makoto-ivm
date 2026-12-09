@@ -1,5 +1,6 @@
 use baseline_run::Stop;
 use baseline_host::Failure;
+use baseline_host::Written;
 use contract_binding::Binding;
 use contract_run::Stage;
 
@@ -103,6 +104,17 @@ fn status_of(invocation: contract_run::Outcome, host: &baseline_host::State) -> 
     if invocation.stage == Stage::Execution && invocation.stop == Stop::CycleLimit {
         return 3;
     }
+    if invocation.stage == Stage::Workspace && invocation.stop == Stop::HostFault {
+        if host.fault == Failure::UndeclaredOpening {
+            return 904;
+        }
+        if host.fault == Failure::OpeningType {
+            return 905;
+        }
+        if host.fault == Failure::StaleOpening {
+            return 906;
+        }
+    }
     if invocation.stage != Stage::Execution || invocation.stop != Stop::HostFault {
         return 990;
     }
@@ -167,14 +179,17 @@ fn journal(host: &baseline_host::State, rows: &[u8], size: usize)
             print_str(":");
             let mut record = [0u8; 1024];
             let written = baseline_host::write_general(&host, index, &mut record);
-            let n = match written {
-                Some(v) => v,
-                None => 1025usize,
-            };
-            if n == 0 {
+            // A buffer shorter than the record reports the record length.
+            let mut tiny = [0u8; 1];
+            let short = baseline_host::write_general(&host, index, &mut tiny);
+            if written.written == Written::Tombstone {
                 print_str("-");
+            } else if written.written == Written::Record
+                && short.written == Written::Short
+                && short.size == written.size {
+                hex(&record, 0, written.size);
             } else {
-                hex(&record, 0, n);
+                print_str("?");
             }
             print_str(";");
         }
@@ -278,10 +293,39 @@ fn run_one(
         println();
         return true;
     }
+    // Nothing is published before a protected return.
+    let mut probe = [0u8; 1024];
+    let early = baseline_host::write_general(&host, 0, &mut probe);
+    if early.written != Written::Unpublished || early.size != 0 {
+        return false;
+    }
     let mut ram = [0u8; 8192];
     let mut output = [0u8; 1];
-    let mut vm = baseline_run::start_with_memory(gas, &space);
     let name = b"run";
+    if kind == 7 {
+        // A second invocation on the same binding.
+        let mut first = baseline_run::start_with_memory(gas, &space);
+        let earlier = contract_run::run(
+            &image,
+            length,
+            &frame,
+            frame_length,
+            &key,
+            &signature,
+            &hash,
+            &name,
+            3,
+            &mut first,
+            &mut space,
+            &mut ram,
+            &mut host,
+            &mut output,
+        );
+        if earlier.stage != Stage::Returned {
+            return false;
+        }
+    }
+    let mut vm = baseline_run::start_with_memory(gas, &space);
     let invocation = contract_run::run(
         &image,
         length,

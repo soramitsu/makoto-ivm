@@ -52,6 +52,7 @@ pub fn start(heap_ceiling: usize) -> State {
         general: state_slots::empty(),
         general_access: BoolAccess::Unavailable,
         general_interface: 0,
+        general_phase: GeneralPhase::Unbound,
         queried_has: false,
         queried_len: false,
         contract_subject: [0u8; 32],
@@ -3353,7 +3354,18 @@ pub fn begin_scalar(host: &mut State, image: &[u8], after_interface: usize) -> B
     host.general_access = BoolAccess::Unavailable;
     if host.general.bound {
         host.general_interface = after_interface;
-        host.general_access = begin_general(&mut host, &image, after_interface);
+        if host.general_phase != GeneralPhase::Bound {
+            host.general_phase = GeneralPhase::Refused;
+            host.fault = Failure::StaleOpening;
+            return BoolAccess::Unavailable;
+        }
+        let begun = begin_general(&mut host, &image, after_interface);
+        if begun != Failure::Clear {
+            host.general_phase = GeneralPhase::Refused;
+            host.fault = begun;
+            return BoolAccess::Unavailable;
+        }
+        host.general_phase = GeneralPhase::Running;
         return host.general_access;
     }
     if host.record_bound && bound_scalar(&host, &image, after_interface) {
@@ -3389,6 +3401,12 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
         state_slots::finish(&mut host.general, returned);
     }
     host.general_access = BoolAccess::Unavailable;
+    if host.general_phase == GeneralPhase::Running && returned {
+        host.general_phase = GeneralPhase::Published;
+    } else if host.general_phase == GeneralPhase::Running
+        || host.general_phase == GeneralPhase::Bound {
+        host.general_phase = GeneralPhase::Discarded;
+    }
     let active = host.record_access != BoolAccess::Unavailable;
     host.record_access = BoolAccess::Unavailable;
     if active {
@@ -3573,6 +3591,7 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
     host.journal = scalar_overlay::start(Cell::Missing);
     host.general = state_slots::empty();
     host.general_access = BoolAccess::Unavailable;
+    host.general_phase = GeneralPhase::Unbound;
     if !host.address_bound
         || iroha_hash::hash_bytes(&host.contract_address) != scope
         || size > rows.len() {
@@ -3651,18 +3670,17 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
     slots.count = n;
     slots.bound = true;
     host.general = slots;
+    host.general_phase = GeneralPhase::Bound;
     true
 }
 
 // Match every opened slot to its declared state before a protected entry.
 // An opening that names no declared state, or another record type, refuses
-// the whole general State for this invocation. The best hint access of the
-// opened states admits GET, or GET, SET and DEL; it does not gate one state.
-fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> BoolAccess {
+// the invocation. The best hint access of the opened states admits GET, or
+// GET, SET and DEL; it does not gate one state.
+fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Failure {
+    host.general_access = BoolAccess::Unavailable;
     let declared = contract_binding::declared_count(&image, after_interface);
-    if declared == 0 {
-        return BoolAccess::Unavailable;
-    }
     let mut best = BoolAccess::Unavailable;
     let n = host.general.count;
     let mut i = 0usize;
@@ -3677,14 +3695,14 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Bool
             let d = match contract_binding::declared(&image, after_interface, j) {
                 Some(v) => v,
                 None => {
-                    return BoolAccess::Unavailable;
+                    return Failure::UndeclaredOpening;
                 }
             };
             let mut slot = state_slots::get(&host.general, i);
             if iroha_hash::hash_range(&image, d.name.start, d.name.end - d.name.start)
                 == Some(slot.name) {
                 if d.tag != slot.tag {
-                    return BoolAccess::Unavailable;
+                    return Failure::OpeningType;
                 }
                 slot.access = d.access;
                 state_slots::put(&mut host.general, i, slot);
@@ -3697,12 +3715,13 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Bool
             j += 1;
         }
         if !found {
-            return BoolAccess::Unavailable;
+            return Failure::UndeclaredOpening;
         }
         i += 1;
     }
     state_slots::begin(&mut host.general);
-    best
+    host.general_access = best;
+    Failure::Clear
 }
 
 // 0: the first path segment names no declared state; 1: exactly one declared
@@ -3971,23 +3990,40 @@ pub fn general_count(host: &State) -> usize {
     if host.general.bound { host.general.count } else { 0usize }
 }
 
-pub fn general_changed(host: &State, index: usize) -> bool {
-    let slot = state_slots::get(&host.general, index);
-    host.general.bound && index < host.general.count && slot.journal.touched
+pub fn opening_refused(host: &State) -> bool {
+    host.general_phase == GeneralPhase::Refused
 }
 
-pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Option<usize> {
+pub fn general_changed(host: &State, index: usize) -> bool {
+    let slot = state_slots::get(&host.general, index);
+    host.general_phase == GeneralPhase::Published
+        && host.general.bound
+        && index < host.general.count
+        && slot.journal.touched
+}
+
+fn written(kind: Written, size: usize) -> Publication {
+    Publication { written: kind, size: size }
+}
+
+pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Publication {
+    if host.general_phase != GeneralPhase::Published {
+        return written(Written::Unpublished, 0);
+    }
     if !general_changed(&host, index) {
-        return None;
+        return written(Written::Unchanged, 0);
     }
     let slot = state_slots::get(&host.general, index);
     let record = slot.current;
     let n = record.size;
+    if n == 0 {
+        return written(Written::Tombstone, 0);
+    }
     if n > out.len() {
-        return None;
+        return written(Written::Short, n);
     }
     pointer_transport::copy_literal(&mut out, &record.bytes, 0, 0, n);
-    Some(n)
+    written(Written::Record, n)
 }
 
 fn load_record(
