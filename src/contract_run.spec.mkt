@@ -36,6 +36,12 @@ pub struct Outcome {
 /// guest state and host publications if the image or supported authority scope is refused.
 /// A funded EXIT before the protected return reports BadReturn and AssertionFailed, including
 /// after guest initialization of the Unit word. ABORT reports Execution and AssertionFailed.
+/// Every State call word in the image needs entry hints that cover a State
+/// read (contract_binding::entry_access is not Unavailable; SET and DEL need
+/// Write), on every State profile, or the run is refused before execution
+/// (RequiresHost): Rust's artifact verifier refuses complete hints that
+/// under-report a reachable State call, so with both hint lists empty no
+/// HAS, LEN, COUNT, SCAN or GET runs.
 /// A general State binding that breaks the bind_states contract (an opening
 /// that names no declared state or another record type, or a binding reused
 /// from an earlier invocation) reports Workspace and HostFault before any

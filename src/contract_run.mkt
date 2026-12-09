@@ -22,6 +22,7 @@ fn body(
     balances: bool,
     record: BoolAccess,
     general: bool,
+    hinted: bool,
 ) -> Stage {
     let mut prefix = true;
     let mut at = region.header + region.first;
@@ -67,9 +68,15 @@ fn body(
             if !baseline_surface::allows(n, true) || n == 0xfe {
                 return Stage::Bytecode;
             }
+            // Every State call needs entry hints that cover a State read
+            // (hinted, from contract_binding::entry_access; record for GET
+            // and writes): Rust refuses an artifact whose complete hints
+            // under-report a reachable State call.
             let state = (map_bound
+                && hinted
                 && (n == baseline_host::STATE_SCAN || n == baseline_host::STATE_COUNT))
                 || (scalar_bound
+                    && hinted
                     && (n == baseline_host::STATE_HAS
                         || (n == baseline_host::STATE_LEN && length_bound)
                         || (n == baseline_host::STATE_COUNT && prefix_bound)))
@@ -132,6 +139,7 @@ fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     assert stage == Stage::Bytecode;
 }
@@ -290,6 +298,7 @@ fn execute(
             && contract_binding::ledger_read(&image, selected.after_interface),
         access,
         baseline_host::general_bound(&host),
+        contract_binding::entry_access(&image, selected.after_interface) != BoolAccess::Unavailable,
     );
     if admitted != Stage::Execution {
         return outcome(admitted, Stop::ExternalInstruction);
@@ -572,6 +581,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let b = body(
         &beyond,
@@ -589,6 +599,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let c = body(
         &replaced,
@@ -606,6 +617,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let d = body(
         &late,
@@ -623,6 +635,7 @@ fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     assert a == Stage::Execution
         && b == Stage::Bytecode
@@ -650,6 +663,7 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let supplied = body(
         &image,
@@ -667,6 +681,7 @@ fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     assert missing == Stage::RequiresHost && supplied == Stage::Execution;
 }
@@ -691,6 +706,7 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let deployed = body(
         &code,
@@ -708,6 +724,7 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         false,
         BoolAccess::Unavailable,
         false,
+        true,
     );
     let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
     let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);
@@ -715,4 +732,56 @@ fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
         && !also_separate
         && generic == Stage::RequiresHost
         && deployed == Stage::Execution;
+}
+
+#[test]
+fn scalar_and_map_state_calls_need_entry_hints_covering_a_state_read() {
+    // Rust refuses complete entry hints that under-report a reachable State
+    // call, so with both hint lists empty no HAS, LEN, COUNT or SCAN runs.
+    let region = Segment { header: 0, first: 0, cycles: 10 };
+    let numbers = [0x31u8, 0x32, 0x33, 0x38];
+    let mut i = 0usize;
+    while i < 4
+        decreases 4 - i
+    {
+        let code = [numbers[i], 0, 1, 98, 0, 1, 0, 72];
+        let unhinted = body(
+            &code,
+            code.len(),
+            region,
+            0,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            BoolAccess::Unavailable,
+            false,
+            false,
+        );
+        let hinted = body(
+            &code,
+            code.len(),
+            region,
+            0,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            BoolAccess::Unavailable,
+            false,
+            true,
+        );
+        assert unhinted == Stage::RequiresHost && hinted == Stage::Execution;
+        i += 1;
+    }
 }
