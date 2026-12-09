@@ -1,0 +1,200 @@
+use baseline_run::Stop;
+use contract_run::Stage;
+use contract_binding::Binding;
+use contract_binding::Selected;
+
+fn number() -> u64
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(v) => v,
+            None => {
+                return u64::MAX;
+            }
+        };
+        n |= (b as u64) << ((8 * i) as u32);
+        i += 1;
+    }
+    n
+}
+
+fn fill(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    if used > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+// One signed general State call from the measurement case, without output.
+fn call(
+    image: &[u8],
+    length: usize,
+    frame: &[u8],
+    frame_length: usize,
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    hash: &[u8; 32],
+    rows: &[u8],
+    rows_length: usize,
+    gas: u64,
+) -> u64 {
+    let mut space = baseline_memory::windowed_layout(100, 256, false);
+    let heap = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut space, 0x200000, 4096);
+    if !heap || !input {
+        return 0;
+    }
+    let mut host = baseline_host::start(256);
+    baseline_host::set_account_network(&mut host, 753);
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let named = baseline_host::set_contract_address(&mut host, &address);
+    let scope = iroha_hash::hash_bytes(&address);
+    let opened = baseline_host::bind_states(&mut host, scope, &rows, rows_length);
+    if !named || !opened {
+        return 0;
+    }
+    let mut ram = [0u8; 8192];
+    let mut output = [0u8; 1];
+    let mut vm = baseline_run::start_with_memory(gas, &space);
+    let name = b"run";
+    let invocation = contract_run::run(
+        &image,
+        length,
+        &frame,
+        frame_length,
+        &key,
+        &signature,
+        &hash,
+        &name,
+        3,
+        &mut vm,
+        &mut space,
+        &mut ram,
+        &mut host,
+        &mut output,
+    );
+    if invocation.stage != Stage::Returned || !baseline_host::general_changed(&host, 2) {
+        return 0;
+    }
+    vm.gas
+}
+
+// The signed-image and manifest authentication that contract_run::run
+// repeats on every call, measured alone to attribute the Makoto time.
+fn authenticate(
+    image: &[u8],
+    length: usize,
+    frame: &[u8],
+    frame_length: usize,
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    hash: &[u8; 32],
+) -> u64 {
+    let mut selected = Selected { after_interface: 0, cycles: 0 };
+    let name = b"run";
+    let binding = contract_binding::select(
+        &image,
+        length,
+        &frame,
+        frame_length,
+        &key,
+        &signature,
+        &hash,
+        &name,
+        3,
+        &mut selected,
+    );
+    if binding == Binding::Accepted { selected.after_interface as u64 } else { 0u64 }
+}
+
+fn main() -> u8
+    uses io
+{
+    bench(&mut scratch_bytes(65536))
+}
+
+fn bench(image: &mut [u8]) -> u8
+    uses io
+{
+    let iterations = number();
+    let length = number();
+    let frame_length = number();
+    let gas = number();
+    let items = number();
+    let bytes = number();
+    let rows_length = number();
+    let kind = number();
+    let mut frame = [0u8; 4096];
+    let mut key = [0u8; 32];
+    let mut sig = [0u8; 64];
+    let mut hash = [0u8; 32];
+    let mut rows = [0u8; 8192];
+    let a = fill(&mut image, length as usize);
+    let b = fill(&mut frame, frame_length as usize);
+    let d = fill(&mut key, 32);
+    let e = fill(&mut sig, 64);
+    let f = fill(&mut hash, 32);
+    let g = fill(&mut rows, rows_length as usize);
+    if !a || !b || !d || !e || !f || !g || items != 4096 || bytes != 8388608 || kind != 0 {
+        return 2;
+    }
+    let mut last = 0u64;
+    let mut i = 0u64;
+    // An iteration count above 2^32 measures authentication alone.
+    let only_authenticate = iterations >= 4294967296;
+    let count = iterations % 4294967296;
+    while i < count && i < 1000000
+        decreases count - i
+    {
+        if only_authenticate {
+            last = authenticate(
+                &image,
+                length as usize,
+                &frame,
+                frame_length as usize,
+                &key,
+                &sig,
+                &hash,
+            );
+        } else {
+            last = call(
+                &image,
+                length as usize,
+                &frame,
+                frame_length as usize,
+                &key,
+                &sig,
+                &hash,
+                &rows,
+                rows_length as usize,
+                gas,
+            );
+        }
+        if last == 0 {
+            return 3;
+        }
+        i += 1;
+    }
+    print_uint(last);
+    println();
+    0
+}

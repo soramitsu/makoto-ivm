@@ -276,6 +276,9 @@ compares status, PC, gas, registers, retained items and bytes, the drained
 journal in order and the INPUT region. The WsvHost mock is reported as a
 diagnostic control only. `python3 conformance/prove_scalar_overlay.py
 --kamotsu PATH --state-reserve` replays the reservation proofs.
+`conformance/bench_general_state.py` times the heaviest of these calls in
+the checked Makoto build (`conformance/general_bench`) against the release
+Rust IVM, alternating processes; see its docstring for the arguments.
 
 For a certified comparison, build the Rust `iroha_core` example
 `makoto_certified_world_execution` with features `dev-tools,iroha-core-tests`.
