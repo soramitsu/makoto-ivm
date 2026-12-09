@@ -3054,6 +3054,7 @@ fn check_scalar_path(
     source: Value,
     pointer: u64,
     name: [u8; 32],
+    writing: bool,
     space: &Layout,
     backing: &[u8],
     image: &[u8],
@@ -3072,6 +3073,11 @@ fn check_scalar_path(
         }
     };
     if iroha_hash::hash_range(&framed, text.start, text.end - text.start) != Some(name) {
+        // CoreHost checks the namespace policy of a written path before its
+        // declaration; reads resolve the declaration first.
+        if writing && namespace_access(&framed, text.start, text.end) != 0 {
+            return Failure::PermissionDenied;
+        }
         return Failure::NoritoInvalid;
     }
     Failure::Clear
@@ -3139,7 +3145,15 @@ pub fn read_scalar(
         return effect(quote + count.work, true, count.total);
     }
     let reserved = if number == STATE_COUNT { budget } else { quote };
-    let checked = check_scalar_path(path, pointer, host.state_name, &space, &backing, &image);
+    let checked = check_scalar_path(
+        path,
+        pointer,
+        host.state_name,
+        false,
+        &space,
+        &backing,
+        &image,
+    );
     if checked != Failure::Clear {
         return pointer_failure(
             &mut host,
@@ -3933,7 +3947,15 @@ pub fn record_call(
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
     let reserved = if writing { cost } else { budget };
-    let checked = check_scalar_path(path, pointer, host.state_name, &space, &backing, &image);
+    let checked = check_scalar_path(
+        path,
+        pointer,
+        host.state_name,
+        writing,
+        &space,
+        &backing,
+        &image,
+    );
     if checked != Failure::Clear {
         return pointer_failure(
             &mut host,
@@ -4176,6 +4198,7 @@ pub fn scan(
         path,
         args[0],
         state_page::name_hash(&host.map),
+        false,
         &space,
         &backing,
         &image,

@@ -5,7 +5,8 @@ with a durable World snapshot and output limits, and writes the expected
 lines. The checked-native Makoto driver opens the same World as owner
 openings and prints its own lines. Kind 0 lines must be identical. Kind 1
 lines pin the local UnopenedState deferral (900), kind 2 the local admission
-refusal (901) and kind 3 a refused opening (902); each Rust line is reported.
+refusal (901), kind 3 a refused opening (902) and kind 4 the slot workspace
+deferral (903); each Rust line is reported.
 """
 import argparse
 from pathlib import Path
@@ -35,6 +36,7 @@ def main():
         fixture = (root / "crates/iroha_core/tests/contract_execution_header_binding.rs").read_text()
         start = fixture.index("fn contract_artifact() -> Vec<u8> {")
         end = fixture.index("\n}", start) + 2
+        (build / "general_programs.rs").write_bytes((HERE / "general_programs.rs").read_bytes())
         source = build / "general_state.rs"
         source.write_text((HERE / "general_state.rs").read_text() + "\n" + fixture[start:end] + "\n")
         cmd = [args.rustc, "--edition=2024", "-L", f"dependency={ivm.parent}"]
@@ -68,7 +70,7 @@ def main():
                 failures.append(f"case {i + 1}\n  rust   {rust}\n  makoto {local}")
         else:
             pinned += 1
-            want = {"1": "900", "2": "901", "3": "902"}[kind]
+            want = {"1": "900", "2": "901", "3": "902", "4": "903"}[kind]
             if local.split(" ")[1] != want:
                 failures.append(f"case {i + 1} expected local {want}\n  rust   {rust}\n  makoto {local}")
             else:

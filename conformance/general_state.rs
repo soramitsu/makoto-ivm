@@ -7,191 +7,14 @@
 //! stdout: binary cases for the checked-native Makoto driver.
 //! argv[1]: one expected result line per case.
 use iroha_core::smartcontracts::ivm::host::{CoreHost, HostOutputLimits};
-use ivm::{
-    EmbeddedStateType as Ty, IvmProfileId, Memory, VMError, VmTrap,
-    pointer_abi::{PointerType, encode_tlv},
-    syscalls::*,
-};
-use ivm_abi::state_value::{
-    StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
-    StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
-};
+mod general_programs;
+use general_programs::*;
+use ivm::{EmbeddedStateType as Ty, IvmProfileId, Memory, VMError, VmTrap};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-const END: [u32; 4] = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
-const ADDRESS: &str = "irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
 const UNLIMITED: (u64, u64) = (4096, 8_388_608);
-
-fn record(node: Node, atom: Atom) -> Vec<u8> {
-    let schema = norito::encode_canonical(&StateValueSchemaV1 { nodes: vec![node] }).unwrap();
-    norito::encode_canonical(&StateValueRecordV1 {
-        schema_hash: state_value_schema_hash_v1(&schema),
-        atoms: vec![atom],
-    })
-    .unwrap()
-}
-
-fn int_literal(word: i64) -> Vec<u8> {
-    let mut image =
-        ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::BASELINE_ABI_V1, 0);
-    for instruction in [0x62010100u32, 0x49000000] {
-        image.extend(instruction.to_le_bytes());
-    }
-    let mut vm = ivm::IVM::new(100);
-    vm.set_host(ivm::CoreHost::new());
-    vm.set_gas_limit(20_000);
-    vm.load_program_for_profile(&image, IvmProfileId::BASELINE_ABI_V1)
-        .unwrap();
-    vm.set_register(10, word as u64);
-    vm.run().unwrap();
-    let pointer = vm.register(10);
-    let mut header = [0; 7];
-    vm.load_bytes(pointer, &mut header).unwrap();
-    let mut tlv = vec![0; 39 + u32::from_be_bytes(header[3..].try_into().unwrap()) as usize];
-    vm.load_bytes(pointer, &mut tlv).unwrap();
-    tlv
-}
-
-fn int_record(word: i64) -> Vec<u8> {
-    record(Node::Leaf(Kind::Int), Atom::Pointer(int_literal(word)))
-}
-fn bool_record(value: bool) -> Vec<u8> {
-    record(Node::Leaf(Kind::Bool), Atom::Bool(value))
-}
-fn bytes_record(value: &[u8]) -> Vec<u8> {
-    record(
-        Node::Leaf(Kind::Bytes),
-        Atom::Pointer(encode_tlv(PointerType::Blob, value).unwrap()),
-    )
-}
-
-fn literal_workload(original: &[u8], instructions: &[u32], literals: &[Vec<u8>]) -> Vec<u8> {
-    let mut bytes = original[..original.len() - 16].to_vec();
-    if !literals.is_empty() {
-        let mut offset = 16 + 8 * literals.len();
-        let length: usize = literals.iter().map(Vec::len).sum();
-        let pad = (4 - (bytes.len() - 49 + offset + length) % 4) % 4;
-        bytes.extend(b"LTLB");
-        for field in [literals.len(), pad, length] {
-            bytes.extend((field as u32).to_le_bytes());
-        }
-        for tlv in literals {
-            bytes.extend((offset as u64).to_le_bytes());
-            offset += tlv.len();
-        }
-        for tlv in literals {
-            bytes.extend(tlv);
-        }
-        bytes.resize(bytes.len() + pad, 0);
-    }
-    for w in instructions {
-        bytes.extend(w.to_le_bytes());
-    }
-    bytes
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Op {
-    Get(usize),
-    Set(usize, usize),
-    Del(usize),
-}
-
-#[derive(Clone)]
-struct Program {
-    /// Declared (name, type, Makoto record tag) in CNTR order.
-    states: Vec<(&'static str, Ty, u8)>,
-    paths: Vec<String>,
-    values: Vec<Vec<u8>>,
-    ops: Vec<Op>,
-}
-
-fn tag_of(ty: &Ty) -> u8 {
-    match ty {
-        Ty::Int => 0,
-        Ty::Bool => 3,
-        Ty::Bytes => 5,
-        _ => unreachable!(),
-    }
-}
-
-impl Program {
-    fn image(&self, original: &[u8], ops: &[Op]) -> Vec<u8> {
-        let meta =
-            ivm::ProgramMetadata::parse_for_profile(original, IvmProfileId::BASELINE_ABI_V1)
-                .unwrap();
-        let mut cntr = meta.contract_interface.clone().unwrap();
-        cntr.states = self
-            .states
-            .iter()
-            .map(|(name, ty, _)| ivm::EmbeddedStateDescriptor {
-                name: (*name).into(),
-                ty: ty.clone(),
-            })
-            .collect();
-        let hints: Vec<String> = self.states.iter().map(|(n, _, _)| format!("state:{n}")).collect();
-        cntr.entrypoints[0].read_keys = hints.clone();
-        cntr.entrypoints[0].write_keys = hints;
-        let mut base = original[..meta.header_len].to_vec();
-        base.extend(cntr.encode_section());
-        base.extend(&original[meta.code_offset..]);
-        let packed = |bytes: &[u8]| encode_tlv(PointerType::NoritoBytes, bytes).unwrap();
-        let mut literals: Vec<Vec<u8>> = self
-            .paths
-            .iter()
-            .map(|p| {
-                let path: iroha_model_base::state_path::StatePath = p.parse().unwrap();
-                packed(&norito::encode_canonical(&path).unwrap())
-            })
-            .collect();
-        literals.extend(self.values.iter().map(|v| packed(v)));
-        let call = |n: u32| 0x62000000u32 | n;
-        let p = self.paths.len() as u32;
-        let mut words = vec![];
-        for op in ops {
-            match *op {
-                Op::Get(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_GET), 0x20050a00]),
-                Op::Set(a, v) => words.extend([
-                    0x340a0000 | a as u32,
-                    0x340b0000 | (p + v as u32),
-                    call(SYSCALL_STATE_SET),
-                ]),
-                Op::Del(a) => words.extend([0x340a0000 | a as u32, call(SYSCALL_STATE_DEL)]),
-            }
-        }
-        words.extend(END);
-        literal_workload(&base, &words, &literals)
-    }
-}
-
-struct Signed {
-    frame: Vec<u8>,
-    public: Vec<u8>,
-    signature: Vec<u8>,
-}
-
-fn sign(image: &[u8], keys: &iroha_crypto::KeyPair) -> Signed {
-    let verified = ivm::verify_contract_artifact_for_profile(image, IvmProfileId::BASELINE_ABI_V1)
-        .unwrap_or_else(|e| panic!("artifact refused: {e:?}"));
-    let budget = iroha_allocation::AllocationBudget::new(10_485_760);
-    let _scratch = budget.try_reserve_bytes(8_388_608).unwrap();
-    let ctx = norito::core::DecodeBudgetContext::try_new_owned(
-        norito::DecodeLimits::new(16_384, 1_048_576, 16_384, 8_388_608, 256),
-        &budget,
-    )
-    .unwrap();
-    let signed = verified.manifest.clone().try_signed(&ctx, 1_048_576, keys).unwrap();
-    let frame = signed.signature_payload_bytes(&ctx, 1_048_576).unwrap();
-    let prov = signed.provenance.as_ref().unwrap();
-    prov.signature.verify(&prov.signer, &frame).unwrap();
-    Signed {
-        frame,
-        public: prov.signer.to_bytes().1.to_vec(),
-        signature: prov.signature.payload().to_vec(),
-    }
-}
 
 fn status_of(result: Result<(), VMError>) -> u64 {
     match result {
@@ -380,18 +203,7 @@ impl Emitter<'_> {
                 ));
             }
         }
-        let mut names: Vec<&(&str, Ty, u8)> =
-            program.states.iter().filter(|s| opened.contains(&s.0)).collect();
-        names.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut rows = vec![];
-        for (name, _, tag) in names {
-            rows.extend((name.len() as u16).to_be_bytes());
-            rows.extend(name.as_bytes());
-            rows.push(*tag);
-            let value = world.get(*name).cloned().unwrap_or_default();
-            rows.extend((value.len() as u32).to_be_bytes());
-            rows.extend(value);
-        }
+        let rows = openings(program, opened, world);
         let hash = ivm::contract_code_hash(&image);
         for f in [
             image.len() as u64,
@@ -437,34 +249,8 @@ fn main() -> io::Result<()> {
 
     // Three declared states. CNTR order is not path order: publication must
     // follow the overlay's byte order alpha, beta, gamma.
-    let states = vec![("gamma", Ty::Bytes, 5), ("alpha", Ty::Int, 0), ("beta", Ty::Bool, 3)];
-    let paths: Vec<String> = ["alpha", "beta", "gamma", "delta", "multisig/x", "alpha/x", "VerifiedLaneRelays", "multisig"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let values = vec![
-        int_record(-987),      // 0
-        bool_record(false),    // 1
-        bytes_record(&[0, 255]), // 2
-        bytes_record(&[7; 40]),  // 3
-        bytes_record(&[1]),      // 4: wrong type for beta
-    ];
-    let program = Program { states: states.clone(), paths, values, ops: vec![] };
+    let (program, main_ops, world) = main_program();
     let all = ["alpha", "beta", "gamma"];
-    let mut world = BTreeMap::new();
-    world.insert("alpha".to_owned(), int_record(42));
-    world.insert("beta".to_owned(), bool_record(true));
-    let main_ops = vec![
-        Op::Get(1),
-        Op::Set(2, 2),
-        Op::Del(1),
-        Op::Set(0, 0),
-        Op::Set(2, 3),
-        Op::Get(2),
-        Op::Del(2),
-        Op::Set(1, 1),
-        Op::Get(0),
-    ];
     // Gas: every prefix's exact consumption, one unit below and one above.
     let entry = 100_000
         - run_core(&program.image(&original, &[]), &e.keys, &world, 100_000, UNLIMITED).remaining;
@@ -519,6 +305,25 @@ fn main() -> io::Result<()> {
     // Pinned local deferrals: Rust continues with gamma's World value.
     e.emit("unopened", &program, &main_ops, &["alpha", "beta"], &world, 100_000, UNLIMITED, 1)?;
     e.emit("unopened-read", &program, &[Op::Get(2)], &["alpha", "beta"], &world, 100_000, UNLIMITED, 1)?;
+    // Slot workspace bound: a record above 1,024 bytes. Rust stores and reads
+    // it; Makoto stops the SET with Workspace (903) and refuses the opening (902).
+    let mut big = program.clone();
+    big.values.push(bytes_record(&[9; 1100]));
+    e.emit("workspace", &big, &[Op::Set(2, 5)], &all, &world, 100_000, UNLIMITED, 4)?;
+    let mut heavy = world.clone();
+    heavy.insert("gamma".to_owned(), bytes_record(&[9; 1100]));
+    e.emit("large-opening", &program, &[Op::Get(2)], &all, &heavy, 100_000, UNLIMITED, 3)?;
+
+    // One declared state runs on the single-slot opening (bind_scalar and
+    // bind_record). Writes to other paths check the namespace first.
+    let single = Program {
+        states: vec![("alpha", Ty::Int, 0)],
+        ..program.clone()
+    };
+    for op in [Op::Set(4, 0), Op::Del(6), Op::Set(3, 0), Op::Set(5, 0), Op::Get(7), Op::Get(3)] {
+        e.emit("single", &single, &[Op::Set(0, 0), op], &["alpha"], &world, 100_000, UNLIMITED, 0)?;
+    }
+    e.emit("single", &single, &[Op::Get(0), Op::Set(0, 0), Op::Get(0)], &["alpha"], &world, 100_000, UNLIMITED, 0)?;
 
     // Eight states: the largest admitted declaration, published in byte order
     // with prefixes first. Nine states: Rust runs, Makoto refuses admission.

@@ -418,6 +418,9 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 /// the exact returned length. Absence returns zero. A present GET publishes a
 /// fresh NoritoBytes pointer. Mutations keep the argument registers intact.
 /// A verified path can reach only its signed, address-scoped declaration.
+/// Another path traps NoritoInvalid, except that SET and DEL of a path under
+/// an opaque or read-only system root trap PermissionDenied first, as
+/// CoreHost checks the namespace of a written path before its declaration.
 pub fn record_call(
     number: u32,
     pointer: u64,

@@ -105,6 +105,8 @@ fn status_of(invocation: contract_run::Outcome, host: &baseline_host::State) -> 
     }
     if host.fault == Failure::UnopenedState {
         900
+    } else if host.fault == Failure::Workspace {
+        903
     } else if host.fault == Failure::NoritoInvalid {
         11
     } else if host.fault == Failure::DecodeError {
@@ -130,6 +132,21 @@ fn journal(host: &baseline_host::State, rows: &[u8], size: usize)
     uses io
 {
     print_str(" ");
+    if baseline_host::general_count(&host) == 0 {
+        if baseline_host::scalar_changed(&host) && size >= 2 {
+            let last = 2 + (rows[0] as usize) * 256 + rows[1] as usize;
+            hex(&rows, 2, last);
+            print_str(":");
+            let mut record = [0u8; 1024];
+            let written = baseline_host::write_record(&host, &mut record);
+            match written {
+                Some(n) => hex(&record, 0, n),
+                None => print_str("-"),
+            }
+            print_str(";");
+        }
+        return;
+    }
     let mut at = 0usize;
     let mut index = 0usize;
     while at + 2 <= size && index < 8
@@ -163,7 +180,20 @@ fn journal(host: &baseline_host::State, rows: &[u8], size: usize)
     }
 }
 
+fn record_length(rows: &[u8], last: usize) -> usize {
+    if last + 5 > rows.len() {
+        return 0;
+    }
+    ((rows[last + 1] as usize) << 24)
+        + ((rows[last + 2] as usize) << 16)
+        + ((rows[last + 3] as usize) << 8)
+        + rows[last + 4] as usize
+}
+
 fn changed_any(host: &baseline_host::State) -> bool {
+    if baseline_host::scalar_changed(&host) {
+        return true;
+    }
     let mut i = 0usize;
     while i < 8
         decreases 8 - i
@@ -205,7 +235,37 @@ fn run_one(
     let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
     let named = baseline_host::set_contract_address(&mut host, &address);
     let scope = iroha_hash::hash_bytes(&address);
-    let opened = baseline_host::bind_states(&mut host, scope, &rows, rows_length);
+    let mut opened = false;
+    let length0 = if rows_length >= 2 {
+        (rows[0] as usize) * 256 + rows[1] as usize
+    } else {
+        0usize
+    };
+    if rows_length >= 2 && rows_length == 2 + length0 + 5 + record_length(&rows, 2 + length0) {
+        // A single declared state uses the single-slot opening.
+        let last = 2 + length0;
+        let n = record_length(&rows, last);
+        let scalar = baseline_host::bind_scalar(
+            &mut host,
+            scope,
+            &rows,
+            2,
+            last,
+            n != 0,
+            if n == 0 { None } else { Some(n) },
+        );
+        let record = baseline_host::bind_record(
+            &mut host,
+            rows[last],
+            &rows,
+            last + 5,
+            last + 5 + n,
+        );
+        opened = scalar && record;
+    } else {
+        let general = baseline_host::bind_states(&mut host, scope, &rows, rows_length);
+        opened = general;
+    }
     if !named {
         return false;
     }
