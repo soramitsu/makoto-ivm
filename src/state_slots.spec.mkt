@@ -23,6 +23,31 @@ use contract_binding::BoolAccess;
 /// the entry), and at most 1,024 record bytes per slot (state_record): a
 /// larger opening is refused and a larger SET stops with Workspace before
 /// any charge. Rust stores records up to 524,288 bytes.
+///
+/// Lifting the record bound (design, not implemented). A peer that meets a
+/// stored record above 1,024 bytes for a state it must open cannot run the
+/// invocation and must refuse to certify the block; this is the one local
+/// refusal on input Rust accepts that rerunning cannot cure.
+/// Cost today: each slot holds its opening and its current record inline,
+/// 2 x 1,024 bytes, so 16 KiB for eight slots, plus a 1,063-byte GET
+/// envelope, the 1,024-byte key scratch and the 16,439-byte path frame.
+/// Inline 524,288-byte records would need 2 x 8 x 512 KiB = 8 MiB per State
+/// value and a 524,327-byte GET envelope on the stack, which the checked
+/// build cannot hold. The change: Record keeps (offset, size) into a
+/// caller-owned arena instead of an inline array. The opening is a
+/// read-only span of the peer's row buffer (no copy); SET appends the new
+/// record to the arena and never overwrites, so restoring an invocation is
+/// truncating the arena to its mark and committing is publishing the last
+/// span per slot. The arena needs the bytes the invocation writes, which
+/// the retained-output reservation already bounds by the transaction's byte
+/// budget (1,048,576 by default), so about 1 MiB per invocation plus the
+/// opened rows the peer already holds. state_record::decode validates a
+/// span in place (it reads only its input range today), GET publishes from
+/// the arena straight into the guest heap, so the guest heap window rather
+/// than this crate becomes the limit, and map keys above 1,024 bytes
+/// (up to 4,096) are decoded from the path text in place. Gas, check order
+/// and every comparison suite are unchanged; the edge suites at 1,023 to
+/// 1,025 bytes and Rust's 524,288-byte bound need new cases.
 pub const SLOTS: usize = 8;
 
 #[derive(Copy)]
