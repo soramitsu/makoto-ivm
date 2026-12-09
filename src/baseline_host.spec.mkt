@@ -64,7 +64,7 @@ pub struct State {
 
 pub enum Failure {
     Clear,
-    Unavailable,
+    // Guest traps: CoreHost raises the same trap and the run commits it.
     OutOfMemory,
     NoritoInvalid,
     DecodeError,
@@ -73,8 +73,15 @@ pub enum Failure {
     HostOutputBytesExceeded,
     AbiTypeNotAllowed,
     OutOfGas,
+    StagedOutOfGas,
+    NumericFault,
+    PointerAbiFault,
+    // Local refusals preserve the instruction and never become guest traps;
+    // a peer must not commit them. Workspace is a bound of this crate (the
+    // 1,024-byte record bound among them, 903 in the comparisons) and
+    // Unavailable a call the binding does not admit.
     Workspace,
-    // Local refusals preserve the instruction and never become guest traps.
+    Unavailable,
     NeedsIdna,
     UnsupportedController,
     UnopenedState,
@@ -82,9 +89,6 @@ pub enum Failure {
     UndeclaredOpening,
     OpeningType,
     StaleOpening,
-    StagedOutOfGas,
-    NumericFault,
-    PointerAbiFault,
 }
 
 /// Life of one general State binding: bind_states binds it, one begin_scalar
@@ -661,6 +665,28 @@ pub fn scan(
 /// 7. A run that stops with UnopenedState (or another local refusal) is not a
 ///    result: open the missing declared states and run again; never commit it
 ///    as a trap. Its slots are restored and nothing is published (rule 5).
+/// 8. Rows are sorted strictly by path bytes, two to eight of them (open a
+///    second declared state even if the entry touches only one), each path at
+///    most 16,316 bytes and each record at most 1,024 bytes. Refused here.
+/// 9. Never commit any of these as a trap; each is local:
+///    900 (UnopenedState): rerun with the missing state, map entry or text-
+///      prefix inventory opened;
+///    901 (admission or bytecode refusal): with a successful bind_states it
+///      is a property of the artifact (unsupported declarations, ledger
+///      hints, calls outside this profile) and no opening cures it. Without
+///      a successful bind_states, an entry of a contract declaring two to
+///      eight states that makes State calls is refused (901) until the
+///      states are bound (not compared: the driver always binds);
+///    902 (bind_states refused the rows) and 904 to 906 (begin_scalar
+///      refused them): fix the rows per rules 1, 2, 4 and 8;
+///    903 or any Workspace stop, and an Unavailable fault: a bound of this
+///      crate. A record above 1,024 bytes (902 at the opening, 903 at SET)
+///      cannot be cured by rerunning: the peer must not certify the block
+///      (state_slots, Lifting the record bound).
+/// 10. The pipeline's header and cycle policy runs outside this library
+///    before entry: ivm_abi::baseline header policy (MissingMaxCycles, a zero
+///    max_cycles refused), the fuel and upper-bound checks, and the gas cap
+///    Rust derives from the cycle bound.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
 /// Bind the complete visible text-prefix inventory (state_candidates rows) of
 /// one opened general slot's logical path, after bind_states and before the
