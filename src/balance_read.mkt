@@ -1,6 +1,7 @@
 use numeric_frame::NumericKind;
 pub fn empty() -> Opening {
     Opening {
+        current: false,
         account: [0u8; 119],
         definition: [0u8; 72],
         status: Status::Unbound,
@@ -46,21 +47,95 @@ pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usi
     }
     o
 }
+pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening {
+    let account = match account_commitment::single_id(0, &key, 0, 32) {
+        Some(v) => v,
+        None => {
+            return empty();
+        }
+    };
+    let mut o = empty();
+    let a = authority_account::encode_current(&account, &mut o.account);
+    let d = asset_frame::encode(id, &mut o.definition);
+    if a != Some(98) || d != Some(72) {
+        return empty();
+    }
+    let amount = match value {
+        Some(v) => v,
+        None => quantity::zero(),
+    };
+    if !quantity::valid(amount) {
+        return empty();
+    }
+    let magnitude = match numeric_frame::from_magnitude(&amount.magnitude, false) {
+        Some(v) => v,
+        None => {
+            return empty();
+        }
+    };
+    let decimal = decimal_frame::Decimal { value: magnitude, scale: amount.scale as u8 };
+    let size = decimal_frame::write_quantity(&decimal, &mut o.quantity);
+    o.size = match size {
+        Some(v) => v,
+        None => {
+            return empty();
+        }
+    };
+    o.status = if value == None { Status::Absent } else { Status::Present };
+    o.current = true;
+    o
+}
+
+fn variant_size(body: u64) -> u64 {
+    let prefix = if body < 128 { 1u64 } else { 2u64 };
+    4 + prefix + body
+}
+
 pub fn gas(opening: &Opening) -> u64 {
-    if opening.size < 45 {
+    if opening.size < 45 || opening.size > 109 {
         return 0;
     }
     let payload = opening.size as u64;
     let mantissa = payload - 45;
-    // Global AssetId wraps a 79-byte controller, a 32-byte UUID and a
-    // four-byte scope, each with one compact length. The bare Quantity is
-    // a length-prefixed mantissa and scale. Both fit single-byte lengths.
-    let id = 1 + 79u64 + 1 + 32 + 1 + 4;
+    // Each field of AssetId and Asset itself fits a single compact
+    // length. Only the two outer enum payloads may cross the boundary.
+    let account = if opening.current { 58u64 } else { 79u64 };
+    let id = 1 + account + 1 + 32 + 1 + 4;
     let amount = 10 + mantissa;
     let asset = 1 + id + 1 + amount;
-    // Both enum variant bodies exceed 127 bytes and take two length bytes.
-    let singular = 4 + 2 + asset;
-    let response = 40 + 8 + 4 + 2 + singular;
+    let singular = variant_size(asset);
+    let response = 40 + 8 + variant_size(singular);
     let items = if opening.status == Status::Absent { 1u64 } else { 0u64 };
     1000 + 250 * items + 2 * (singular + response + payload)
+}
+
+#[test]
+fn measured_balance_charges_present_absent_and_both_variant_boundaries() {
+    let payer = b"\x19\x7f\x6b\x23\xe1\x6c\x85\x32\xc6\xab\xc8\x38\xfa\xcd\x5e\xa7\x89\xbe\x0c\x76\xb2\x92\x03\x34\x03\x9b\xfa\x8b\x3d\x36\x8d\x61";
+    let asset = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let present = bind_current(payer, asset, Some(quantity::from_u64(999276)));
+    let missing = bind_current(payer, asset, None);
+    let absent_charge = gas(&missing);
+    let amount_charge = gas(&present);
+    assert present.current
+        && present.status == Status::Present
+        && present.size == 48
+        && amount_charge == 1670;
+    assert missing.current
+        && missing.status == Status::Absent
+        && missing.size == 45
+        && absent_charge == 1902;
+    let mut at_boundary = present;
+    at_boundary.size = 58;
+    let small = gas(&at_boundary);
+    at_boundary.size = 59;
+    let larger_response = gas(&at_boundary);
+    at_boundary.size = 63;
+    let last = gas(&at_boundary);
+    at_boundary.size = 64;
+    let larger_asset = gas(&at_boundary);
+    assert small == 1730 && larger_response == 1738 && last == 1762 && larger_asset == 1772;
+    let old_frame = bind(payer, asset, Status::Present, &present.quantity, present.size);
+    let historical = gas(&old_frame);
+    assert !old_frame.current && historical == 1760;
 }

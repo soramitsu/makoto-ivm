@@ -861,6 +861,19 @@ pub fn bind_global_balance(
     used: usize,
 ) -> bool;
 pub fn balance_bound(host: &State) -> bool;
+/// Bind only a current caller's own Global holding. The owner attests
+/// the read permission, definition, membership and exact projected value.
+/// Replacing the identity invalidates this opening even on a failed bind.
+pub fn bind_current_balance(
+    host: &mut State,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool;
+pub fn current_balance_bound(host: &State) -> bool;
+/// Reserve the remaining budget after the 1,000 gas minimum. Validate
+/// the typed account and definition before issuing FindAssetById. Any
+/// other valid pair needs a different opening and defers locally.
+
 pub fn read_balance(
     account: u64,
     definition: u64,

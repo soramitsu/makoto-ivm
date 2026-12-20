@@ -129,6 +129,20 @@ pub fn bind_current_context(
     size: usize,
 ) -> bool;
 
+/// A balance lookup requires both the current invocation context and
+/// a separately authenticated read of that caller's Global fee holding.
+pub fn needs_balance(executable: &Executable) -> bool;
+/// Bind the pre-charge holding after bind_current_context and before run.
+/// The ledger owner verifies query permission and membership of the signer
+/// and Global definition. None requires a proven missing holding. The
+/// opening remains immutable across slices and calls within a transaction.
+/// Apply previous signed transactions' retained fees before the next bind.
+pub fn bind_current_balance(
+    machine: &mut Machine,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool;
+
 /// The signed logical name in the original image, if the entry needs
 /// a World binding. Bind the canonical address and exact scalar on the
 /// fresh machine before run, including for a proved missing key. A

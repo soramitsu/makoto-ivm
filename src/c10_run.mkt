@@ -205,6 +205,26 @@ pub fn bind_current_context(
     bound
 }
 
+pub fn needs_balance(executable: &Executable) -> bool {
+    executable.program.needs_balance
+}
+
+pub fn bind_current_balance(
+    machine: &mut Machine,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool {
+    if !machine.protected
+        || machine.access != BoolAccess::Write
+        || !machine.program.needs_balance
+        || machine.opened
+        || machine.cycles != 0 {
+        return false;
+    }
+    let bound = baseline_host::bind_current_balance(&mut machine.host, definition, value);
+    bound
+}
+
 pub fn writes_state(executable: &Executable) -> bool {
     executable.access == BoolAccess::Write
 }
@@ -722,6 +742,13 @@ fn service(
         m.pc += 4;
         return None;
     }
+    let balance = m.protected && number == balance_read::GET_ACCOUNT_BALANCE;
+    if balance
+        && (!m.program.needs_balance
+            || m.access != BoolAccess::Write
+            || !baseline_host::current_balance_bound(&m.host)) {
+        return Some(Stop::Unavailable);
+    }
     let identity = m.protected && c10_admission::identity_service(number);
     if identity
         && (m.access != BoolAccess::Write || !baseline_host::has_current_identity(&m.host)) {
@@ -763,7 +790,19 @@ fn service(
     let e = m.registers[14];
     let f = m.registers[15];
     let mut page = [0u64; 3];
-    let change = if scan {
+    let change = if balance {
+        let read = baseline_host::read_balance(
+            arg,
+            b,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        read
+    } else if scan {
         let args = [arg, b, c, d, e, f];
         let read = baseline_host::scan(
             args,
@@ -1146,6 +1185,9 @@ pub fn run(
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
     }
+    if machine.program.needs_balance && !baseline_host::current_balance_bound(&machine.host) {
+        return Stop::Unavailable;
+    }
     if machine.program.needs_context && !baseline_host::has_current_identity(&machine.host) {
         return Stop::Unavailable;
     }
@@ -1451,6 +1493,7 @@ fn probe_state(present: bool, length: Option<usize>, gas: u64, expected: Stop) {
     };
     let program = Program {
         needs_context: false,
+        needs_balance: false,
         header: 48,
         first: 492,
         entry_pc: 492,
@@ -1539,6 +1582,7 @@ fn probe_write(initial: Cell, cap: u64, gas: u64, expected: Stop, spent: u64, pc
     };
     let program = Program {
         needs_context: false,
+        needs_balance: false,
         header: 48,
         first: 776,
         entry_pc: 776,
@@ -1676,4 +1720,84 @@ fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
     let deployed = service(&image, &mut machine, 0x10023, 5, &mut backing, &mut published);
     let late = bind_current_context(&mut machine, 3, 1008, [0x55u8; 32], &address, &selector, 3);
     assert deployed == None && machine.gas == 0 && machine.registers[10] == 0x200000 && !late;
+}
+
+#[test]
+fn current_balance_requires_the_signed_pair_and_funds_one_quantity() {
+    let mut image = [0u8; 56];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[48] = 0xf9;
+    image[51] = 0x60;
+    image[55] = 0x49;
+    let mut executable = match load(profile, &image, 56) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    // Isolate the dispatcher following protected admission.
+    executable.protected = true;
+    executable.access = BoolAccess::Write;
+    executable.program.needs_context = true;
+    executable.program.needs_balance = true;
+    let regs = [0u64; 32];
+    let mut machine = start(executable, 5000, 0, &regs);
+    let mut backing = [0u8; 512];
+    let mut published = [0u8; 0];
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, 512);
+    let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
+    let selector = b"run";
+    let asset = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let key = b"\x19\x7f\x6b\x23\xe1\x6c\x85\x32\xc6\xab\xc8\x38\xfa\xcd\x5e\xa7\x89\xbe\x0c\x76\xb2\x92\x03\x34\x03\x9b\xfa\x8b\x3d\x36\x8d\x61";
+    let amount = Some(quantity::from_u64(999276));
+    let installed = baseline_host::set_contract_address(&mut machine.host, &address);
+    let early = bind_current_balance(&mut machine, asset, amount);
+    let context = bind_current_context(&mut machine, 3, 1008, key, &address, &selector, 3);
+    let unbound = run(&image, &mut machine, &mut backing, &mut published, 1);
+    let bound = bind_current_balance(&mut machine, asset, amount);
+    assert installed && mapped && !early && context && unbound == Stop::Unavailable && bound;
+    let mut payload = [0u8; 72];
+    let mut other = asset;
+    other[15] ^= 1;
+    let encoded_other = asset_frame::encode(other, &mut payload);
+    let literal = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
+    let reserved = baseline_host::reserve_input(&mut machine.host, 112);
+    assert encoded_other == Some(72) && literal == Some(111) && reserved;
+    let caller = service(&image, &mut machine, 0xa4, 5, &mut backing, &mut published);
+    assert caller == None && machine.registers[10] == 0x200070;
+    machine.registers[11] = 0x200000;
+    let before = machine.gas;
+    let unknown = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    assert unknown == Some(Stop::Unavailable) && machine.gas == before && machine.cycles == 1;
+    let encoded_asset = asset_frame::encode(asset, &mut payload);
+    let exact = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
+    assert encoded_asset == Some(72) && exact == Some(111);
+    machine.gas = 999;
+    let short = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    assert short == Some(Stop::OutOfGas) && machine.gas == 994 && machine.registers[10] == 0x200070;
+    machine.gas = 1674;
+    let under = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    assert under == Some(Stop::OutOfGas) && machine.gas == 0 && machine.registers[10] == 0x200070;
+    machine.gas = 1675;
+    let paid = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    let output = pointer_abi::open_range(&backing, 256, 343);
+    let typed = match output {
+        Some(v) => v.kind == Kind::Quantity && v.length == 48,
+        None => false,
+    };
+    assert paid == None && machine.gas == 0 && machine.registers[10] == 0x200100 && typed;
+    let reset = baseline_host::set_contract_address(&mut machine.host, &address);
+    let stale = baseline_host::current_balance_bound(&machine.host);
+    assert reset && !stale;
 }

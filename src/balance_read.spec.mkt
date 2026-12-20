@@ -13,6 +13,9 @@ pub enum Status {
 }
 #[derive(Copy)]
 pub struct Opening {
+    /// Current authorities occupy the first 98 bytes. Historical
+    /// controller frames occupy all 119 bytes.
+    pub current: bool,
     pub account: [u8; 119],
     pub definition: [u8; 72],
     pub status: Status,
@@ -21,8 +24,17 @@ pub struct Opening {
 }
 pub fn empty() -> Opening;
 pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usize) -> Opening;
+/// The authenticated current caller already passed signature verification.
+/// Bind its committed AccountId, the selected Global definition and the
+/// holding before this transaction. None requires proven nonmembership,
+/// as in CoreHost execute_account_balance_query_on_state.
+pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening;
+
 /// Count the bare singular output, framed QueryResponse and emitted Quantity.
 /// Rust records the synthetic missing holding as one processed item. The
 /// normal singular result contributes bytes and zero processed items. Both
 /// paths preflight capacity for one item before policy evaluation.
+/// Global IDs shrink from 118 to 97 bytes in the current model.
+/// The two independent compact variant lengths grow at payload size 128.
+/// QueryResponse has eight alignment bytes after the frame header.
 pub fn gas(opening: &Opening) -> u64;

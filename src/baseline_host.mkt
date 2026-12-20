@@ -1,3 +1,4 @@
+use literal_admission::LiteralStatus;
 use json_build::BuildStatus;
 use json_fields::Form;
 use account_text::AddressStatus;
@@ -102,7 +103,7 @@ pub fn set_block_context(host: &mut State, height: u64, time_ms: u64) {
 }
 
 pub fn set_ed25519_authority(host: &mut State, key: [u8; 32]) {
-    host.current_identity = false;
+    invalidate_current_identity(&mut host);
     host.authority = key;
     host.authority_bound = true;
 }
@@ -152,6 +153,13 @@ fn account_result(
     publish_bytes(&envelope, 0, 158, charge, &mut host, &space, &mut backing)
 }
 
+fn invalidate_current_identity(host: &mut State) {
+    host.current_identity = false;
+    if host.balance.current {
+        host.balance = balance_read::empty();
+    }
+}
+
 pub fn bind_current_identity(
     host: &mut State,
     authority: [u8; 32],
@@ -159,7 +167,7 @@ pub fn bind_current_identity(
     selector: &[u8],
     size: usize,
 ) -> bool {
-    host.current_identity = false;
+    invalidate_current_identity(&mut host);
     if !host.address_bound || host.contract_address != address {
         return false;
     }
@@ -228,7 +236,7 @@ pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool {
 }
 
 pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool {
-    host.current_identity = false;
+    invalidate_current_identity(&mut host);
     host.address_bound = false;
     host.state_name = [0u8; 32];
     host.map = state_page::empty();
@@ -321,7 +329,7 @@ pub fn has_contract_address(host: &State) -> bool {
 }
 
 pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool {
-    host.current_identity = false;
+    invalidate_current_identity(&mut host);
     host.selector_len = 0;
     if !host.address_bound || used == 0 || used > 64 || used > selector.len() {
         return false;
@@ -5843,6 +5851,22 @@ pub fn bind_global_balance(
 pub fn balance_bound(host: &State) -> bool {
     host.balance.status != Status::Unbound
 }
+pub fn bind_current_balance(
+    host: &mut State,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool {
+    if !host.current_identity {
+        return false;
+    }
+    host.balance = balance_read::bind_current(host.authority, definition, value);
+    current_balance_bound(&host)
+}
+
+pub fn current_balance_bound(host: &State) -> bool {
+    host.current_identity && host.balance.current && balance_bound(&host)
+}
+
 pub fn read_balance(
     account: u64,
     definition: u64,
@@ -5874,12 +5898,19 @@ pub fn read_balance(
             if auth == Failure::Workspace { 0u64 } else { budget },
         );
     }
-    if first.length != 119 {
+    if host.balance.current && first.length != 98 {
+        return pointer_failure(&mut host, Failure::DecodeError, budget);
+    }
+    if !host.balance.current && first.length != 119 {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let mut who = [0u8; 119];
     copy_blob(&mut who, first, &backing, &image);
     if host.balance.status == Status::Unbound || who != host.balance.account {
+        if host.balance.current
+            && literal_admission::account_id(&who, 0, 98) != LiteralStatus::Checked {
+            return pointer_failure(&mut host, Failure::DecodeError, budget);
+        }
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let b = quoted_value(definition, &mut host, &space, &backing, &image, &view);
