@@ -38,6 +38,9 @@ pub fn start(heap_ceiling: usize) -> State {
         state_name: [0u8; 32],
         physical_size: 0,
         balance: balance_read::empty(),
+        transfer_definition: [0u8; 16],
+        transfer_recipient: [0u8; 50],
+        transfer_amount: quantity::zero(),
         registration_owner: false,
         queue: ledger_effects::start(false),
         retained: host_output::start(4096, 8388608),
@@ -156,6 +159,9 @@ fn account_result(
 
 fn invalidate_current_identity(host: &mut State) {
     host.current_identity = false;
+    host.transfer_definition = [0u8; 16];
+    host.transfer_recipient = [0u8; 50];
+    host.transfer_amount = quantity::zero();
     if host.balance.current {
         host.balance = balance_read::empty();
     }
@@ -3574,7 +3580,10 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     host.result_word = 0;
     host.balance = balance_read::empty();
     ledger_effects::seal(&mut host.queue);
+    host.transfer_definition = [0u8; 16];
     if !returned {
+        host.transfer_recipient = [0u8; 50];
+        host.transfer_amount = quantity::zero();
         host.queue = ledger_effects::start(false);
         host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     }
@@ -5903,6 +5912,172 @@ pub fn register_account(
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     effect(account_registration::gas(), false, 0)
+}
+
+pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
+    if host.transfer_recipient != [0u8; 50] {
+        return false;
+    }
+    host.transfer_definition = [0u8; 16];
+    if !host.current_identity || !transfer_input::valid_definition(definition) {
+        return false;
+    }
+    host.transfer_definition = definition;
+    true
+}
+
+pub fn current_transfer_bound(host: &State) -> bool {
+    host.current_identity && host.transfer_definition != [0u8; 16]
+}
+
+pub fn current_transfer(host: &State) -> Option<quantity::Quantity> {
+    if host.transfer_definition == [0u8; 16] && host.transfer_recipient != [0u8; 50] {
+        return Some(host.transfer_amount);
+    }
+    None
+}
+
+pub fn transfer_recipient(host: &State) -> Option<[u8; 50]> {
+    if current_transfer(&host) != None { Some(host.transfer_recipient) } else { None }
+}
+
+pub fn transfer_scoped(
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if !current_transfer_bound(&host) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    if host.batch_active {
+        return pointer_failure(&mut host, Failure::PermissionDenied, 0);
+    }
+    let tags = [
+        Kind::AccountId,
+        Kind::AccountId,
+        Kind::AssetDefinitionId,
+        Kind::Quantity,
+        Kind::DataSpaceId,
+    ];
+    let count = if args[4] == 0 { 4usize } else { 5usize };
+    let mut offsets = [0usize; 5];
+    let mut lengths = [0usize; 5];
+    let mut literals = [false; 5];
+    let mut i = 0usize;
+    while i < count
+        decreases count - i
+    {
+        let inspected = quoted_value(args[i], &mut host, &space, &backing, &image, &view);
+        let value = match inspected {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        if value.type_id != pointer_abi::type_id(tags[i]) {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        offsets[i] = value.first;
+        lengths[i] = value.length;
+        literals[i] = value.literal;
+        i += 1;
+    }
+    let quote = 180u64;
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut source = [0u8; 50];
+    let mut recipient = [0u8; 50];
+    let mut definition = [0u8; 16];
+    let mut amount = quantity::zero();
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut value = Value {
+            first: offsets[i],
+            type_id: pointer_abi::type_id(tags[i]),
+            length: lengths[i],
+            literal: literals[i],
+        };
+        let fault = authenticate_value(&mut value, args[i], &space, &backing);
+        if fault != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                fault,
+                if fault == Failure::Workspace { 0u64 } else { quote },
+            );
+        }
+        let n = value.length;
+        if n > 109 {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+        let mut bytes = [0u8; 109];
+        copy_blob(&mut bytes, value, &backing, &image);
+        if i < 2 {
+            let id = match ledger_effects::transfer_account(&bytes, n) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::DecodeError, quote);
+                }
+            };
+            if i == 0 {
+                source = id;
+            } else {
+                recipient = id;
+            }
+        } else if i == 2 {
+            definition = match asset_frame::decode(&bytes, 0, n) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::DecodeError, quote);
+                }
+            };
+        } else if i == 3 {
+            if n < 45 || !numeric_frame::valid(NumericKind::Quantity, &bytes, 0, n) {
+                return pointer_failure(&mut host, Failure::DecodeError, quote);
+            }
+            amount = match quantity::from_le_bytes(&bytes, 44, n - 1, bytes[n - 1] as u32) {
+                Some(v) => v,
+                None => {
+                    return pointer_failure(&mut host, Failure::DecodeError, quote);
+                }
+            };
+        } else if !ledger_effects::transfer_dataspace(&bytes, n) {
+            return pointer_failure(&mut host, Failure::DecodeError, quote);
+        }
+        i += 1;
+    }
+    let signer = account_commitment::single_id(0, &host.authority, 0, 32);
+    if signer != Some(source) || definition != host.transfer_definition {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let bytes = match ledger_effects::retained_transfer_bytes(lengths[3]) {
+        Some(v) => v,
+        None => {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+    };
+    if bytes > host.retained.max_bytes - host.retained.bytes {
+        return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, quote);
+    }
+    if host.retained.items >= host.retained.max_items {
+        return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, quote);
+    }
+    if host.transfer_recipient != [0u8; 50] {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let reserved = reserve_output(&mut host.retained, 1, 0, bytes);
+    if reserved != Decision::Accepted {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    host.transfer_recipient = recipient;
+    host.transfer_amount = amount;
+    effect(quote, true, 0)
 }
 
 pub fn bind_global_balance(

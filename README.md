@@ -490,6 +490,33 @@ opening. The signed entry needs a wildcard read or write hint. The binding
 expires on return or rollback. Run `compare_contracts.py --balances --core-rlib PATH`
 with matching Iroha core and IVM builds for the signed query comparison.
 
+### Current deployed asset transfers
+
+A C10 State writer with a wildcard write hint can queue one
+`TRANSFER_ASSET_SCOPED` (0x2c) from its authenticated signer. When
+`c10_run::needs_transfer` is true, bind the invocation context and call
+`bind_current_transfer` with the authenticated transparent Global
+definition before the first slice. The destination remains its original
+50-byte account commitment. A nonzero r14 must name a valid DataSpaceId
+even though Global transfers use the same scope with or without it.
+
+The host checks the argument types before reserving 180 gas. It charges
+one retained item and the compact InstructionBox size plus 64 bytes.
+A successful queue returns zero in r10. A fault preserves the input pointer.
+The Rust capture transferring 30 requires 305 bytes for the transfer and
+227 more for the Boolean State write. Only a valid Unit return exposes
+`current_transfer` and `transfer_recipient`. The peer still checks the
+contract subject's permission, recipient and holdings before committing
+the State change and the transfer together. A different source or
+definition, or a second transfer in one invocation, needs more ledger
+support and leaves execution unretired.
+
+The Rust `ledger-transfer` and `ledger-transfer-ds` histories exercise
+omitted scope and dataspace 7. The `-return` case uses the syscall output
+as the protected Unit result. The `-fail`, `-denied`, `-items` and
+`-bytes` variants cover an invalid Unit return, missing authorization and
+the item and byte limits respectively.
+
 ### Typed utility calls
 
 In the historical profile, VALUE_TO_STRING renders all six public scalar kinds from a single aligned

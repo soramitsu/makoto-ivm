@@ -31,3 +31,12 @@ pub fn push(q: &mut Queue, key: [u8; 32]) -> bool;
 pub fn instruction(q: &Queue, index: usize, out: &mut [u8]) -> Option<usize>;
 
 pub fn seal(q: &mut Queue);
+
+/// Decode exactly one current AccountId frame and return its complete
+/// commitment. No controller is embedded in a current transfer.
+pub fn transfer_account(bytes: &[u8], length: usize) -> Option<[u8; 50]>;
+/// Validate a supplied DataSpaceId frame, even under Global policy.
+pub fn transfer_dataspace(bytes: &[u8], length: usize) -> bool;
+/// Compact InstructionBox and 64 bytes of retained item overhead for a
+/// Global transfer. The caller validates the QuantityValueV1 frame first.
+pub fn retained_transfer_bytes(quantity_length: usize) -> Option<u64>;

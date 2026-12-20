@@ -218,6 +218,30 @@ pub fn bind_current_context(
     bound
 }
 
+pub fn needs_transfer(executable: &Executable) -> bool {
+    executable.program.needs_transfer
+}
+
+pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool {
+    if !machine.protected
+        || machine.access != BoolAccess::Write
+        || !machine.program.needs_transfer
+        || machine.opened
+        || machine.cycles != 0 {
+        return false;
+    }
+    let bound = baseline_host::bind_current_transfer(&mut machine.host, definition);
+    bound
+}
+
+pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity> {
+    if returned_unit(&machine) { baseline_host::current_transfer(&machine.host) } else { None }
+}
+
+pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]> {
+    if returned_unit(&machine) { baseline_host::transfer_recipient(&machine.host) } else { None }
+}
+
 pub fn needs_balance(executable: &Executable) -> bool {
     executable.program.needs_balance
 }
@@ -755,6 +779,13 @@ fn service(
         m.pc += 4;
         return None;
     }
+    let transfer = m.protected && number == baseline_host::TRANSFER_ASSET_SCOPED;
+    if transfer
+        && (!m.program.needs_transfer
+            || m.access != BoolAccess::Write
+            || !baseline_host::current_transfer_bound(&m.host)) {
+        return Some(Stop::Unavailable);
+    }
     let balance = m.protected && number == balance_read::GET_ACCOUNT_BALANCE;
     if balance
         && (!m.program.needs_balance
@@ -803,7 +834,19 @@ fn service(
     let e = m.registers[14];
     let f = m.registers[15];
     let mut page = [0u64; 3];
-    let change = if balance {
+    let change = if transfer {
+        let args = [arg, b, c, d, e];
+        let queued = baseline_host::transfer_scoped(
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        queued
+    } else if balance {
         let read = baseline_host::read_balance(
             arg,
             b,
@@ -1198,6 +1241,9 @@ pub fn run(
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
     }
+    if machine.program.needs_transfer && !baseline_host::current_transfer_bound(&machine.host) {
+        return Stop::Unavailable;
+    }
     if machine.program.needs_balance && !baseline_host::current_balance_bound(&machine.host) {
         return Stop::Unavailable;
     }
@@ -1559,6 +1605,7 @@ fn probe_state(present: bool, length: Option<usize>, gas: u64, expected: Stop) {
     let program = Program {
         needs_context: false,
         needs_balance: false,
+        needs_transfer: false,
         header: 48,
         first: 492,
         entry_pc: 492,
@@ -1648,6 +1695,7 @@ fn probe_write(initial: Cell, cap: u64, gas: u64, expected: Stop, spent: u64, pc
     let program = Program {
         needs_context: false,
         needs_balance: false,
+        needs_transfer: false,
         header: 48,
         first: 776,
         entry_pc: 776,
@@ -1785,6 +1833,143 @@ fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
     let deployed = service(&image, &mut machine, 0x10023, 5, &mut backing, &mut published);
     let late = bind_current_context(&mut machine, 3, 1008, [0x55u8; 32], &address, &selector, 3);
     assert deployed == None && machine.gas == 0 && machine.registers[10] == 0x200000 && !late;
+}
+
+#[test]
+fn current_transfer_reserves_one_native_instruction_until_unit_return() {
+    let mut image = [0u8; 56];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[48] = 0x2c;
+    image[51] = 0x60;
+    image[55] = 0x49;
+    let mut executable = match load(profile, &image, 56) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    // Isolate the dispatcher following protected admission.
+    executable.protected = true;
+    executable.access = BoolAccess::Write;
+    executable.program.needs_context = true;
+    executable.program.needs_transfer = true;
+    let needed = needs_transfer(&executable);
+    assert needed;
+    let regs = [0u64; 32];
+    let mut machine = start(executable, 5000, 0, &regs);
+    // Rust ledger-transfer-ds H2 image, r10..r14 literals and two bytes of window padding.
+    let mut backing = b"\x00\x01\x01\x00\x00\x00\x62\x4e\x52\x54\x30\x00\x00\x60\xe8\x14\x73\xae\xd0\xa1\x27\x6f\x1c\x57\x76\xd0\xf6\x9c\x38\x00\x3a\x00\x00\x00\x00\x00\x00\x00\x00\x2c\x42\x7e\x06\xa1\xc9\xc9\x00\x32\x00\x00\x00\x00\x00\x00\x00\x04\x01\x75\x6c\x8d\x38\x52\x81\x0b\x15\x65\x3e\xcd\x93\xa4\xf0\xdf\xef\xc9\x0e\x64\x17\xd4\xb5\x0e\xaa\xaa\x88\xd9\xe3\xe3\x7a\xa0\xd2\x77\x4f\xc1\x22\x4c\xcb\x39\x4a\x82\xba\x7b\xf9\x31\x40\x7e\x8c\xe7\x70\x7e\x72\xa3\xef\xe6\x3b\x1b\x67\xb9\x32\x2c\x85\xfa\xa3\x5a\xeb\xfd\x82\x8a\x9b\x63\x2e\xe4\x72\x26\x44\x63\x62\xa8\x8b\x00\x01\x01\x00\x00\x00\x62\x4e\x52\x54\x30\x00\x00\x60\xe8\x14\x73\xae\xd0\xa1\x27\x6f\x1c\x57\x76\xd0\xf6\x9c\x38\x00\x3a\x00\x00\x00\x00\x00\x00\x00\x2b\x55\x37\x22\x54\x84\xc2\x25\x00\x32\x00\x00\x00\x00\x00\x00\x00\x04\x01\x11\xa8\x90\xfa\x95\xc3\xe8\x73\xb1\x73\x09\x4a\x82\x74\x15\x3c\x87\xcc\x97\x6e\x21\xe6\x88\x49\x47\xe3\x1f\x92\xd2\xd9\x42\x48\x2c\xcf\x4f\x25\xb6\x8a\xbc\xec\xb7\x77\xff\xa4\x57\x33\x6f\xae\x19\x7d\x60\x2f\xf2\x48\xa5\x05\xf6\x9b\x43\xd7\x14\x70\xc5\xdc\xe9\x7e\xc8\x96\x32\x7d\x57\x59\x99\xa2\xcc\x89\x51\xc3\x38\xef\x00\x02\x01\x00\x00\x00\x48\x4e\x52\x54\x30\x00\x00\x84\x4f\x4a\xcd\x5a\x7d\x4f\x30\x09\xaa\x58\x8b\xa0\x8a\x32\x0f\x00\x20\x00\x00\x00\x00\x00\x00\x00\x32\xd4\x4d\x72\x29\x9b\xce\xe6\x02\x01\x87\x01\x5a\x01\x0d\x01\xfb\x01\x59\x01\x98\x01\x41\x01\x67\x01\x92\x01\xb1\x01\x6e\x01\x30\x01\x82\x01\x95\x01\x37\x01\x2d\x40\x6d\x27\xf0\x85\x68\x47\x52\x82\xe8\x9c\xd5\xdc\x4b\x9e\x50\xc9\x6a\x00\x4f\xe7\xb6\xd9\x0c\x50\x78\xa6\x09\x8c\x31\x01\x41\x00\x10\x01\x00\x00\x00\x2e\x4e\x52\x54\x30\x00\x00\xe4\x76\x99\x84\xc8\x1c\xe0\xe8\xb6\x78\xf2\xeb\x06\x27\x4e\xe3\x00\x06\x00\x00\x00\x00\x00\x00\x00\x7a\x74\xb4\x9b\xf8\x00\x79\x68\x00\x01\x00\x00\x00\x1e\x00\xf1\x72\xda\x30\x10\x8c\xad\xfa\x60\x26\x5f\xdd\x90\xf8\x20\x06\x27\xea\x95\x27\xc7\x2e\x17\xfb\x33\xe3\xb3\x6e\x9a\xef\xb9\xdf\x00\x0a\x01\x00\x00\x00\x31\x4e\x52\x54\x30\x00\x00\x3d\x41\x71\x4f\xe9\xa3\x94\x79\x21\xda\xca\x61\x32\x40\x2f\x7a\x00\x09\x00\x00\x00\x00\x00\x00\x00\xc5\xb0\xdb\xe4\xc1\x5a\x44\x06\x02\x08\x07\x00\x00\x00\x00\x00\x00\x00\xe6\x1d\x41\xe6\x51\xfc\x6e\x28\x36\xd5\x00\x92\x8f\x02\x3b\x80\x09\x87\x4d\x51\x77\x9d\xfb\x27\x27\xce\x1b\x3c\x41\x98\xcb\x9b\x00\x00";
+    let mut published = [0u8; 0];
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, 560);
+    let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
+    let selector = b"run";
+    let asset = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let key = b"\x19\x7f\x6b\x23\xe1\x6c\x85\x32\xc6\xab\xc8\x38\xfa\xcd\x5e\xa7\x89\xbe\x0c\x76\xb2\x92\x03\x34\x03\x9b\xfa\x8b\x3d\x36\x8d\x61";
+
+    let recipient = b"\x04\x01\x11\xa8\x90\xfa\x95\xc3\xe8\x73\xb1\x73\x09\x4a\x82\x74\x15\x3c\x87\xcc\x97\x6e\x21\xe6\x88\x49\x47\xe3\x1f\x92\xd2\xd9\x42\x48\x2c\xcf\x4f\x25\xb6\x8a\xbc\xec\xb7\x77\xff\xa4\x57\x33\x6f\xae";
+    let installed = baseline_host::set_contract_address(&mut machine.host, &address);
+    let early = bind_current_transfer(&mut machine, asset);
+    let context = bind_current_context(&mut machine, 3, 1008, key, &address, &selector, 3);
+    let unbound = run(&image, &mut machine, &mut backing, &mut published, 1);
+    let bound = bind_current_transfer(&mut machine, asset);
+    let reserved = baseline_host::reserve_input(&mut machine.host, 558);
+    assert installed
+        && mapped
+        && !early
+        && context
+        && unbound == Stop::Unavailable
+        && bound
+        && reserved;
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200089;
+    machine.registers[12] = 0x200112;
+    machine.registers[13] = 0x200181;
+    machine.registers[14] = 0x200181;
+    // A wrong r14 tag fails during the quote, before the fixed charge.
+    machine.gas = 185;
+    let tag = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert tag == Some(Stop::HostFault)
+        && machine.host.fault == Failure::NoritoInvalid
+        && machine.gas == 180;
+    machine.registers[14] = 0x2001d6;
+    backing[557] ^= 1;
+    machine.gas = 184;
+    let short = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert short == Some(Stop::OutOfGas) && machine.gas == 179;
+    machine.gas = 185;
+    let corrupt = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert corrupt == Some(Stop::HostFault)
+        && machine.host.fault == Failure::NoritoInvalid
+        && machine.gas == 0;
+    backing[557] ^= 1;
+    let mut scope = [0u8; 88];
+    let empty = [0u8; 49];
+    let mut invalid = [0u8; 88];
+    let encoded_scope = pointer_abi::encode(Kind::DataSpaceId, &empty, 49, &mut invalid);
+    assert encoded_scope == Some(88);
+    pointer_transport::copy_literal(&mut scope, &backing, 470, 0, 88);
+    pointer_transport::copy_literal(&mut backing, &invalid, 0, 470, 88);
+    machine.gas = 185;
+    let malformed = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert malformed == Some(Stop::HostFault)
+        && machine.host.fault == Failure::DecodeError
+        && machine.gas == 0;
+    pointer_transport::copy_literal(&mut backing, &scope, 0, 470, 88);
+    machine.registers[10] = 0x200089;
+    machine.gas = 185;
+    let unknown = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert unknown == Some(Stop::Unavailable) && machine.gas == 185 && machine.cycles == 0;
+    machine.registers[10] = 0x200000;
+    baseline_host::set_output_limits(&mut machine.host, 0, 304);
+    let bytes = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert bytes == Some(Stop::HostFault)
+        && machine.host.fault == Failure::HostOutputBytesExceeded
+        && machine.gas == 0;
+    machine.gas = 185;
+    baseline_host::set_output_limits(&mut machine.host, 0, 305);
+    let items = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert items == Some(Stop::HostFault)
+        && machine.registers[10] == 0x200000
+        && machine.host.fault == Failure::HostOutputItemsExceeded
+        && machine.gas == 0;
+    machine.gas = 185;
+    baseline_host::set_output_limits(&mut machine.host, 1, 305);
+    let paid = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    let retained = baseline_host::retained_output_bytes(&machine.host);
+    assert paid == None && machine.gas == 0 && machine.registers[10] == 0 && retained == 305;
+    let pending = baseline_host::current_transfer(&machine.host);
+    let premature = baseline_host::bind_current_transfer(&mut machine.host, asset);
+    let hidden = baseline_host::current_transfer(&machine.host);
+    assert pending == None && !premature && hidden == None;
+    baseline_host::finish_scalar(&mut machine.host, false);
+    let reverted = baseline_host::retained_output_items(&machine.host);
+    let missing = baseline_host::transfer_recipient(&machine.host);
+    assert reverted == 0 && missing == None;
+    let rebound = baseline_host::bind_current_transfer(&mut machine.host, asset);
+    assert rebound;
+    machine.registers[10] = 0x200000;
+    machine.registers[14] = 0;
+    machine.gas = 185;
+    let omitted = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert omitted == None && machine.gas == 0 && machine.registers[10] == 0;
+    baseline_host::finish_scalar(&mut machine.host, true);
+    machine.ready = true;
+    machine.terminal = Stop::Halted;
+    let sent = current_transfer(&machine);
+    let to = transfer_recipient(&machine);
+    let expected = quantity::from_u64(30);
+    assert sent == Some(expected) && to == Some(recipient);
 }
 
 #[test]

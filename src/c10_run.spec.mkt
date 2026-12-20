@@ -133,6 +133,23 @@ pub fn bind_current_context(
     size: usize,
 ) -> bool;
 
+/// A direct protected transfer needs the invocation signer and one
+/// authenticated, registered, transparent Global definition.
+pub fn needs_transfer(executable: &Executable) -> bool;
+
+/// Bind after bind_current_context and before the first slice. Rust
+/// CoreHost::transfer_balance_policy resolves the definition before
+/// queuing its native instruction. Keep that definition fixed here.
+pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
+
+/// The single queued transfer is visible only on a valid Unit return.
+/// The peer resolves the original recipient commitment against the
+/// authenticated World and checks the contract's authority before
+/// settlement. Commit the transfer and State writes atomically. The
+/// syscall already paid BASE_TRANSFER. Never charge it again.
+pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity>;
+pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
+
 /// A balance lookup requires both the current invocation context and
 /// a separately authenticated read of that caller's Global fee holding.
 pub fn needs_balance(executable: &Executable) -> bool;

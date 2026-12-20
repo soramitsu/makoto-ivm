@@ -26,6 +26,9 @@ pub struct State {
     state_name: [u8; 32],
     physical_size: usize,
     balance: balance_read::Opening,
+    transfer_definition: [u8; 16],
+    transfer_recipient: [u8; 50],
+    transfer_amount: quantity::Quantity,
     registration_owner: bool,
     queue: ledger_effects::Queue,
     retained: host_output::Budget,
@@ -859,6 +862,33 @@ pub fn instruction_count(host: &State) -> usize;
 pub fn write_instruction(host: &State, index: usize, out: &mut [u8]) -> Option<usize>;
 pub fn register_account(
     pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// CoreHost TRANSFER_ASSET_SCOPED, specs/ivm_syscalls.md §0x2c. A
+/// protected writer with a ledger write hint queues one native transfer.
+/// The authenticated definition must be Global. The peer owns permission,
+/// supply, account and holding checks and applies the transfer after return.
+pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
+pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
+pub fn current_transfer_bound(host: &State) -> bool;
+/// finish_scalar publishes the pair only on a valid protected return.
+pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
+pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
+/// CoreHost::prepare_syscall checks all five TLV headers before reserving
+/// BASE_TRANSFER (180). A null r14 omits the scope. A named DataSpaceId
+/// must decode even though a Global definition ignores its value. The
+/// source must name the authenticated signer. After a successful queue
+/// the ABI writes zero to r10. On a fault the source pointer survives.
+/// Balances remain unchanged until settlement. The InstructionBox occupies
+/// one output item and the compact transfer length plus 64 retained bytes.
+pub fn transfer_scoped(
+    args: [u64; 5],
     budget: u64,
     host: &mut State,
     space: &Layout,
