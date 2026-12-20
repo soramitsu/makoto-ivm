@@ -1,6 +1,7 @@
 use contract_binding::Arguments;
 use byteorder::Endian;
 use payload::Layout;
+use payload::Span;
 
 /// Validate the original canonical schema-bound record and decode each Boolean argument into a guest table word.
 /// Coordinates come from contract_binding::select_arguments. Writes the destination only on complete success.
@@ -11,6 +12,34 @@ pub fn decode(
     used: usize,
     decoded: &mut [u64; 16],
 ) -> bool;
+
+/// Fresh public C10 argument table and INPUT prefix. Each Int envelope
+/// takes at most 147 bytes, rounded to 152 before the next allocation.
+/// lengths[i] is zero for a scalar Boolean. used ends at the final byte
+/// of the last envelope, excluding any trailing alignment allowance.
+#[derive(Copy)]
+pub struct Plan {
+    pub words: [u64; 16],
+    pub lengths: [usize; 16],
+    pub input: [u8; 2432],
+    pub used: usize,
+    pub exact: u64,
+    pub minimum: u64,
+}
+pub fn empty() -> Plan;
+
+/// Rust argument_record.rs and ivm.rs at a1fce15b31. Bind the complete
+/// atom tape to the signed schema before returning any guest data. Reserve
+/// the record plus up to seven bytes per possible pointer before decoding.
+/// Debit the actual table and each independently aligned allocation. INPUT
+/// starts at 0x200000. Equal values still allocate distinct envelopes.
+pub fn prepare(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    gas: u64,
+) -> Option<Plan>;
 
 /// Validated pointer bytes and preparation costs for one public Int argument.
 /// The result word and guest instructions are charged separately.

@@ -1,5 +1,6 @@
 use byteorder::Endian;
 use contract_binding::Arguments;
+use argument_record::Plan;
 use program_header::Profile;
 use baseline_memory::Fault;
 use baseline_host::Failure;
@@ -44,9 +45,7 @@ pub struct Machine {
     ready: bool,
     returned: u64,
     arg_pointer: u64,
-    arguments: [u64; 16],
-    envelope: [u8; 256],
-    envelope_size: usize,
+    plan: Plan,
     limbs: [u64; 8],
     pending: bool,
     // One bit per aligned STORE64 in a frame of at most four MiB.
@@ -60,11 +59,7 @@ pub struct Executable {
     profile: Profile,
     protected: bool,
     prepared: bool,
-    arguments: [u64; 16],
-    envelope: [u8; 256],
-    envelope_size: usize,
-    precharge: u64,
-    minimum: u64,
+    plan: Plan,
 }
 /// Admit the full immutable image before executing any word, including HALT.
 /// This standalone public-input entry accepts ordinary and generic-carrier
@@ -72,9 +67,9 @@ pub struct Executable {
 pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
 
 /// Authenticate the single public callable using the image's signed type.
-/// Supports no-argument Unit, Bool with zero to sixteen Boolean inputs, or one Int
-/// argument and an Int result. A View
-/// is valid here for standalone execution. The transaction caller must
+/// Supports no-argument Unit, zero-argument Bool and one to sixteen
+/// public Bool or Int inputs with a Bool or Int result. A View is valid
+/// here for standalone execution. The transaction caller must
 /// separately enforce the Kotoage entry kind and the World authorization.
 /// Bind a required record with prepare before starting the invocation.
 pub fn public_call(
@@ -104,7 +99,7 @@ pub fn unit(
     selector_size: usize,
 ) -> Option<Executable>;
 
-/// Authenticate a Boolean callable with up to sixteen Boolean arguments.
+/// Authenticate a Boolean callable with up to sixteen Bool or Int arguments.
 /// Use needs_record and prepare before start. The signed order gives the
 /// read-only heap table, one little-endian word per parameter. The result
 /// starts immediately after that table. Each argument costs one node and
@@ -122,10 +117,12 @@ pub fn boolean(
     selector_size: usize,
 ) -> Option<Executable>;
 
-/// One public Int parameter and one Int result. The fresh VM reserves the
-/// authenticated TLV in read-only INPUT, then places its pointer in the
-/// heap argument table. The gas bound includes seven bytes of alignment
-/// slack. The actual charge includes the aligned length of the envelope.
+/// One to sixteen public Bool or Int parameters and one Int result.
+/// The fresh VM reserves each authenticated TLV in read-only INPUT and
+/// places its pointer in the heap argument table. The gas bound includes
+/// seven bytes of alignment slack per Int. Each envelope incurs its own
+/// aligned materialization cost. Rust call_runtime/values.rs visits
+/// arguments in declaration order independently of the result type.
 /// In addition to the node and word checks, each pointer costs 16 plus
 /// its complete TLV size on both entry and return, before payload validation.
 pub fn integer(

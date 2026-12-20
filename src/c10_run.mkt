@@ -8,11 +8,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
             profile: profile,
             protected: false,
             prepared: true,
-            arguments: [0u64; 16],
-            envelope: [0u8; 256],
-            envelope_size: 0,
-            precharge: 0,
-            minimum: 0,
+            plan: argument_record::empty(),
         }),
         None => None,
     }
@@ -74,7 +70,7 @@ pub fn public_call(
         }
     };
     if program.argument_words > 16
-        || (program.int_result && (program.bool_result || program.argument_words != 1))
+        || (program.int_result && (program.bool_result || program.argument_words == 0))
         || (!program.int_result && !program.bool_result && program.argument_words != 0) {
         return None;
     }
@@ -83,11 +79,7 @@ pub fn public_call(
         profile: Profile::C10AbiV1,
         protected: true,
         prepared: program.argument_words == 0,
-        arguments: [0u64; 16],
-        envelope: [0u8; 256],
-        envelope_size: 0,
-        precharge: 0,
-        minimum: 0,
+        plan: argument_record::empty(),
     })
 }
 
@@ -164,47 +156,13 @@ pub fn prepare(
         end: executable.program.schema_end,
         words: executable.program.argument_words,
     };
-    let exact = match argument_record::charge(&args, used) {
+    let plan = match argument_record::prepare(&image, &args, &record, used, gas) {
         Some(v) => v,
         None => {
             return false;
         }
     };
-    if executable.program.int_result {
-        if gas < exact + used as u64 + 7 {
-            return false;
-        }
-        let mut envelope = [0u8; 256];
-        let checked = argument_record::integer(&image, &args, &record, used, &mut envelope);
-        let plan = match checked {
-            Some(v) => v,
-            None => {
-                return false;
-            }
-        };
-        if gas < plan.minimum || gas < plan.exact || plan.size == 0 || plan.size > envelope.len() {
-            return false;
-        }
-        executable.arguments[0] = 0x200000;
-        executable.envelope = envelope;
-        executable.envelope_size = plan.size;
-        executable.precharge = plan.exact;
-        executable.minimum = plan.minimum;
-        executable.prepared = true;
-        return true;
-    }
-    let minimum = exact + used as u64;
-    if minimum > gas {
-        return false;
-    }
-    let mut words = [0u64; 16];
-    let valid = argument_record::decode(&image, &args, &record, used, &mut words);
-    if !valid {
-        return false;
-    }
-    executable.arguments = words;
-    executable.precharge = exact;
-    executable.minimum = minimum;
+    executable.plan = plan;
     executable.prepared = true;
     true
 }
@@ -229,8 +187,8 @@ fn enter(m: &mut Machine) -> Stop {
     }
     m.gas -= 8;
     let area = m.space;
-    if m.envelope_size > 0 {
-        let length = m.envelope_size;
+    if m.plan.used > 0 {
+        let length = m.plan.used;
         let reserved = baseline_host::reserve_input(&mut m.host, length);
         if !reserved {
             return Stop::Unavailable;
@@ -281,8 +239,9 @@ fn enter(m: &mut Machine) -> Stop {
             return Stop::OutOfGas;
         }
         m.gas -= 8;
-        if m.program.int_result {
-            let pointer_charge = 16 + m.envelope_size as u64;
+        let length = m.plan.lengths[m.program.argument_words - remaining - 1];
+        if length != 0 {
+            let pointer_charge = 16 + length as u64;
             if m.gas < pointer_charge {
                 return Stop::OutOfGas;
             }
@@ -339,19 +298,17 @@ pub fn start(
         ready: false,
         returned: 0,
         arg_pointer: 0,
-        arguments: executable.arguments,
-        envelope: executable.envelope,
-        envelope_size: executable.envelope_size,
+        plan: executable.plan,
         limbs: [0u64; 8],
         pending: false,
         written: [0u64; 8192],
     };
     if !executable.prepared {
         m.terminal = Stop::Unavailable;
-    } else if gas < executable.minimum {
+    } else if gas < executable.plan.minimum {
         m.terminal = Stop::OutOfGas;
     } else if m.protected {
-        m.gas -= executable.precharge;
+        m.gas -= executable.plan.exact;
         let outcome = enter(&mut m);
         m.entered = outcome == Stop::SliceComplete;
         m.terminal = outcome;
@@ -940,27 +897,27 @@ pub fn run(
         if pos > backing.len() || backing.len() - pos < bytes {
             return Stop::Unavailable;
         }
-        if machine.envelope_size != 0 {
+        if machine.plan.used != 0 {
             let source = match baseline_memory::offset(
                 &machine.space,
-                machine.arguments[0],
-                machine.envelope_size,
+                0x200000,
+                machine.plan.used,
             ) {
                 Some(v) => v,
                 None => {
                     return Stop::Unavailable;
                 }
             };
-            if machine.envelope_size > machine.envelope.len()
+            if machine.plan.used > machine.plan.input.len()
                 || source > backing.len()
-                || machine.envelope_size > backing.len() - source {
+                || machine.plan.used > backing.len() - source {
                 return Stop::Unavailable;
             }
             let mut j: usize = 0;
-            while j < machine.envelope_size
-                decreases machine.envelope_size - j
+            while j < machine.plan.used
+                decreases machine.plan.used - j
             {
-                backing[source + j] = machine.envelope[j];
+                backing[source + j] = machine.plan.input[j];
                 j += 1;
             }
         }
@@ -969,7 +926,7 @@ pub fn run(
         while i < bytes
             decreases bytes - i
         {
-            backing[pos + i] = (machine.arguments[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
+            backing[pos + i] = (machine.plan.words[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
             i += 1;
         }
         machine.pending = false;
@@ -1167,7 +1124,7 @@ fn the_second_argument_is_read_only_and_the_result_table_is_disjoint() {
     executable.protected = true;
     executable.program.bool_result = true;
     executable.program.argument_words = 2;
-    executable.arguments[1] = 1;
+    executable.plan.words[1] = 1;
     let initial = [0u64; 32];
     let mut m = start(executable, 345, 0, &initial);
     assert m.registers[10] == 0x100000 && m.registers[11] == 2;

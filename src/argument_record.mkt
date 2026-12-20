@@ -148,14 +148,12 @@ pub fn decode(
                 return false;
             }
         };
-        // Boolean atom discriminant is 1, with one separately delimited Boolean.
-        if a.end - a.start != 6
-            || byteorder::read_uint(&record, a.start, a.end, 4, Endian::Little) != Some(1)
-            || record[a.start + 4] != 1
-            || record[a.start + 5] > 1 {
-            return false;
-        }
-        local[i] = record[a.start + 5] as u64;
+        local[i] = match boolean_atom(&record, a) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
         at = a.end;
         i += 1;
     }
@@ -172,37 +170,19 @@ pub fn decode(
     true
 }
 
-pub fn integer(
-    image: &[u8],
-    args: &Arguments,
-    record: &[u8],
-    used: usize,
-    envelope: &mut [u8; 256],
-) -> Option<IntArgument> {
-    let base = match charge(&args, used) {
-        Some(v) => v,
-        None => {
-            return None;
-        }
-    };
-    if args.words != 1 || !contract_binding::integer_argument(&image, args.start, args.end) {
+fn boolean_atom(record: &[u8], atom: Span) -> Option<u64> {
+    if atom.end - atom.start != 6
+        || byteorder::read_uint(&record, atom.start, atom.end, 4, Endian::Little) != Some(1)
+        || record[atom.start + 4] != 1
+        || record[atom.start + 5] > 1 {
         return None;
     }
-    let start = match atoms(&image, &args, &record, used) {
-        Some(v) => v,
-        None => {
-            return None;
-        }
-    };
-    let atom = match payload::read_field(&record, start, used, Layout::Compact) {
-        Some(v) => v,
-        None => {
-            return None;
-        }
-    };
+    Some(record[atom.start + 5] as u64)
+}
+
+fn int_atom(record: &[u8], atom: Span) -> Option<Span> {
     // Pointer(Vec<u8>) is variant 2. Its sole field contains a counted byte vector.
-    if atom.end != used
-        || byteorder::read_uint(&record, atom.start, atom.end, 4, Endian::Little) != Some(2) {
+    if byteorder::read_uint(&record, atom.start, atom.end, 4, Endian::Little) != Some(2) {
         return None;
     }
     let field = match payload::read_field(&record, atom.start + 4, atom.end, Layout::Compact) {
@@ -218,7 +198,7 @@ pub fn integer(
         }
     };
     let n = bytes.end - bytes.start;
-    if field.end != atom.end || bytes.end != field.end || n > envelope.len() {
+    if field.end != atom.end || bytes.end != field.end || n > 147 {
         return None;
     }
     let tlv = match pointer_abi::open_range(&record, bytes.start, bytes.end) {
@@ -232,18 +212,165 @@ pub fn integer(
         || !numeric_frame::valid(NumericKind::Integer, &record, tlv.start, tlv.start + tlv.length) {
         return None;
     }
+    Some(bytes)
+}
+
+pub fn empty() -> Plan {
+    Plan {
+        words: [0u64; 16],
+        lengths: [0usize; 16],
+        input: [0u8; 2432],
+        used: 0,
+        exact: 0,
+        minimum: 0,
+    }
+}
+
+pub fn prepare(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    gas: u64,
+) -> Option<Plan> {
+    let base = match charge(&args, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mask = match contract_binding::integer_mask(&image, &args) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut pointers: usize = 0;
     let mut i = 0usize;
-    while i < n
-        decreases n - i
+    while i < args.words
+        decreases args.words - i
     {
-        envelope[i] = record[bytes.start + i];
+        if mask & (1u32 <<% (i as u32)) != 0 {
+            pointers += 1;
+        }
         i += 1;
     }
-    Some(IntArgument {
-        size: n,
-        exact: base + (8 * ((n + 7) / 8)) as u64,
-        minimum: base + used as u64 + 7,
-    })
+    if pointers > used / 39 {
+        pointers = used / 39;
+    }
+    let minimum = base + used as u64 + 7 * (pointers as u64);
+    if gas < minimum {
+        return None;
+    }
+    let mut at = match atoms(&image, &args, &record, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut plan = empty();
+    plan.exact = base;
+    plan.minimum = minimum;
+    i = 0;
+    while i < args.words
+        decreases args.words - i
+    {
+        let item = match payload::read_field(&record, at, used, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if mask & (1u32 <<% (i as u32)) == 0 {
+            plan.words[i] = match boolean_atom(&record, item) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+        } else {
+            let span = match int_atom(&record, item) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            let n = span.end - span.start;
+            let start = (plan.used + 7) & !7usize;
+            if start + n > plan.input.len() {
+                return None;
+            }
+            plan.words[i] = 0x200000 + start as u64;
+            plan.lengths[i] = n;
+            plan.used = start + n;
+            plan.exact += ((n + 7) & !7usize) as u64;
+            let mut j = 0usize;
+            while j < n
+                decreases n - j
+            {
+                plan.input[start + j] = record[span.start + j];
+                j += 1;
+            }
+        }
+        at = item.end;
+        i += 1;
+    }
+    if at != used || plan.exact > minimum {
+        return None;
+    }
+    Some(plan)
+}
+
+pub fn integer(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    envelope: &mut [u8; 256],
+) -> Option<IntArgument> {
+    if args.words != 1 {
+        return None;
+    }
+    let plan = match prepare(&image, &args, &record, used, u64::MAX) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if plan.used == 0 || plan.used > envelope.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < plan.used
+        decreases plan.used - i
+    {
+        envelope[i] = plan.input[i];
+        i += 1;
+    }
+    Some(IntArgument { size: plan.used, exact: plan.exact, minimum: plan.minimum })
+}
+
+#[test]
+fn mixed_arguments_align_each_pointer_and_meter_exact_lengths() {
+    // Rust run(true, 2, 3). The first word is a Boolean. INPUT holds two
+    // 84-byte envelopes separated by a four-byte alignment gap.
+    let schema = b"\x53\x03\x00\x00\x00\x00\x00\x00\x00\x1a\x05\x04\x66\x6c\x61\x67\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x03\x00\x00\x00\x17\x02\x01\x69\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x00\x00\x00\x00\x17\x02\x01\x6a\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x00\x00\x00\x00";
+    let record = b"\x4e\x52\x54\x30\x00\x00\x87\xea\xbd\x05\xa0\xda\xe4\x71\x9e\x42\x1c\xa8\x15\xf3\x44\x49\x00\xf6\x00\x00\x00\x00\x00\x00\x00\xbb\x80\x05\x38\xc3\x02\xae\x7c\x02\x20\xb9\xe9\x6e\xff\x31\x44\x85\x81\x56\xfe\x53\xed\xfc\xac\xdb\xc1\x82\x4a\x7d\xfb\xfa\x07\xb0\x0a\x6e\xda\xb7\x3a\x91\xd2\xd1\xe1\xd3\x01\x03\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x00\x01\x01\x61\x02\x00\x00\x00\x5c\x54\x00\x00\x00\x00\x00\x00\x00\x00\x11\x01\x00\x00\x00\x2d\x4e\x52\x54\x30\x00\x00\x07\xc0\x39\x45\x73\x63\xb9\xe1\xd3\x6b\xbd\x31\xd9\x3d\xec\x4a\x00\x05\x00\x00\x00\x00\x00\x00\x00\x30\x60\xc7\x75\xe8\x93\x4d\x63\x00\x01\x00\x00\x00\x02\xf2\xbc\x4b\xed\x6a\x66\x00\x34\xac\x61\xb0\xd1\xa0\x85\x45\xe0\x59\xf8\x1e\xe3\x0a\x5f\x7b\xf9\x49\xff\x75\x5a\xc3\x5a\x52\x79\x61\x02\x00\x00\x00\x5c\x54\x00\x00\x00\x00\x00\x00\x00\x00\x11\x01\x00\x00\x00\x2d\x4e\x52\x54\x30\x00\x00\x07\xc0\x39\x45\x73\x63\xb9\xe1\xd3\x6b\xbd\x31\xd9\x3d\xec\x4a\x00\x05\x00\x00\x00\x00\x00\x00\x00\x5f\x3f\x60\x76\x56\xdf\x63\xd0\x00\x01\x00\x00\x00\x03\xe3\x44\xa4\x03\xb5\xa1\xfa\xb9\x5b\x52\xbe\x78\x54\xb9\xc2\x23\x72\xa9\x24\x14\xcb\x56\x08\x11\xee\x8b\xe7\xe6\x1a\x30\x77\x2d";
+    let args = Arguments { start: 0, end: schema.len(), words: 3 };
+    let short = prepare(&schema, &args, &record, record.len(), 765);
+    assert short == None;
+    let prepared = prepare(&schema, &args, &record, record.len(), 766);
+    let plan = match prepared {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    assert plan.minimum == 766 && plan.exact == 642 && plan.used == 172;
+    assert plan.words[0] == 1 && plan.words[1] == 0x200000 && plan.words[2] == 0x200058;
+    assert plan.lengths[0] == 0 && plan.lengths[1] == 84 && plan.lengths[2] == 84;
+    assert plan.input[51] == 2 && plan.input[84] == 0 && plan.input[139] == 3;
 }
 
 #[test]
