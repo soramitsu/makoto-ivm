@@ -66,6 +66,23 @@ pub struct Executable {
 /// programs.
 pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
 
+/// Authenticate the single public callable using the image's signed type.
+/// Supports no-argument Unit and zero- or one-argument Bool results. A View
+/// is valid here for standalone execution. The transaction caller must
+/// separately enforce the Kotoage entry kind and the World authorization.
+/// Bind a required record with prepare before starting the invocation.
+pub fn public_call(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable>;
+
 /// Admit a signed single-entry, no-argument, no-effect Unit call as specified
 /// by c10_admission::unit. The caller supplies an independently trusted signer
 /// and code hash. The selector chooses the root PC, never the HALT sentinel.

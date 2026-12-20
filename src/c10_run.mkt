@@ -13,42 +13,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
     }
 }
 
-pub fn unit(
-    image: &[u8],
-    used: usize,
-    manifest: &[u8],
-    signed_bytes: usize,
-    signer: &[u8; 32],
-    signature: &[u8; 64],
-    registered: &[u8; 32],
-    selector: &[u8],
-    selector_size: usize,
-) -> Option<Executable> {
-    match c10_admission::unit(
-        &image,
-        used,
-        &manifest,
-        signed_bytes,
-        &signer,
-        &signature,
-        &registered,
-        &selector,
-        selector_size,
-    ) {
-        Some(v) => Some(Executable {
-            program: v,
-            profile: Profile::C10AbiV1,
-            protected: true,
-            prepared: true,
-            argument: 0,
-            precharge: 0,
-            minimum: 0,
-        }),
-        None => None,
-    }
-}
-
-pub fn boolean(
+pub fn public_call(
     image: &[u8],
     used: usize,
     manifest: &[u8],
@@ -75,7 +40,7 @@ pub fn boolean(
             return None;
         }
     };
-    if !program.bool_result || program.argument_words > 1 {
+    if program.argument_words > 1 || (!program.bool_result && program.argument_words != 0) {
         return None;
     }
     Some(Executable {
@@ -87,6 +52,60 @@ pub fn boolean(
         precharge: 0,
         minimum: 0,
     })
+}
+
+pub fn unit(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    match public_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    ) {
+        Some(v) => if !v.program.bool_result { Some(v) } else { None },
+        None => None,
+    }
+}
+
+pub fn boolean(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    match public_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    ) {
+        Some(v) => if v.program.bool_result { Some(v) } else { None },
+        None => None,
+    }
 }
 
 pub fn needs_record(executable: Executable) -> bool {
