@@ -1,5 +1,6 @@
 use byteorder::Endian;
 use contract_binding::Arguments;
+use contract_binding::BoolAccess;
 use argument_record::Plan;
 use payload::Span;
 use program_header::Profile;
@@ -40,7 +41,8 @@ pub struct Machine {
     trace_override: u64,
     terminal: Stop,
     protected: bool,
-    state_reader: bool,
+    access: BoolAccess,
+    opened: bool,
     result_pointer: u64,
     initialized: bool,
     entered: bool,
@@ -61,6 +63,7 @@ pub struct Executable {
     profile: Profile,
     protected: bool,
     slot: Span,
+    access: BoolAccess,
     prepared: bool,
     plan: Plan,
 }
@@ -88,7 +91,8 @@ pub fn public_call(
 ) -> Option<Executable>;
 
 /// In addition to public_call, accept a Kotoage returning Unit with a
-/// single declared Bool and only the STATE_HAS and STATE_LEN host calls.
+/// single declared Bool. Reads use STATE_HAS and STATE_LEN. A signed
+/// writer may also call STATE_GET, STATE_SET and STATE_DEL.
 /// The ledger owner must authenticate the deployed contract and open
 /// the declared slot against the trusted parent World before execution.
 /// The standalone worker cannot supply this access.
@@ -109,6 +113,17 @@ pub fn deployed_call(
 /// fresh machine before run, including for a proved missing key. A
 /// present key needs its authenticated payload length.
 pub fn state_slot(executable: &Executable) -> Option<Span>;
+
+/// A writer requires a verified KRV1 Bool opening (an empty span for
+/// absence) and the ledger's output limits. Rust CoreHost at a1fce15b31
+/// retains one output per physical path. Later writes replace the same
+/// reservation. The current view persists over slices. A failed protected
+/// call discards every staged change, including a preceding DEL.
+pub fn writes_state(executable: &Executable) -> bool;
+
+/// Return the relative PC only for a guest host fault inside a deployed
+/// state access. Local resource and opening failures remain unavailable.
+pub fn state_fault_at(machine: &Machine) -> Option<u64>;
 
 /// Admit a signed single-entry, no-argument, no-effect Unit call as specified
 /// by c10_admission::unit. The caller supplies an independently trusted signer

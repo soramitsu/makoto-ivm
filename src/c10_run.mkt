@@ -1,3 +1,4 @@
+use scalar_overlay::Cell;
 use numeric_frame::NumericKind;
 use pointer_abi::Kind;
 
@@ -8,6 +9,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
             profile: profile,
             protected: false,
             slot: Span { start: 0, end: 0 },
+            access: BoolAccess::Unavailable,
             prepared: true,
             plan: argument_record::empty(),
         }),
@@ -80,6 +82,7 @@ pub fn public_call(
         profile: Profile::C10AbiV1,
         protected: true,
         slot: Span { start: 0, end: 0 },
+        access: BoolAccess::Unavailable,
         prepared: program.argument_words == 0,
         plan: argument_record::empty(),
     })
@@ -110,7 +113,8 @@ pub fn deployed_call(
     if pure != None {
         return pure;
     }
-    let program = match c10_admission::state_reader(
+    let mut access = BoolAccess::Read;
+    let reader = c10_admission::state_reader(
         &image,
         used,
         &manifest,
@@ -120,7 +124,24 @@ pub fn deployed_call(
         &registered,
         &selector,
         selector_size,
-    ) {
+    );
+    let selected = if reader != None {
+        reader
+    } else {
+        access = BoolAccess::Write;
+        c10_admission::state_writer(
+            &image,
+            used,
+            &manifest,
+            signed_bytes,
+            &signer,
+            &signature,
+            &registered,
+            &selector,
+            selector_size,
+        )
+    };
+    let program = match selected {
         Some(v) => v,
         None => {
             return None;
@@ -143,9 +164,21 @@ pub fn deployed_call(
         profile: Profile::C10AbiV1,
         protected: true,
         slot: slot,
+        access: access,
         prepared: true,
         plan: argument_record::empty(),
     })
+}
+
+pub fn writes_state(executable: &Executable) -> bool {
+    executable.access == BoolAccess::Write
+}
+
+pub fn state_fault_at(machine: &Machine) -> Option<u64> {
+    if machine.access == BoolAccess::Unavailable || machine.terminal != Stop::HostFault {
+        return None;
+    }
+    execution_position(&machine)
 }
 
 pub fn state_slot(executable: &Executable) -> Option<Span> {
@@ -361,7 +394,8 @@ pub fn start(
         trace_override: trace_override,
         terminal: Stop::SliceComplete,
         protected: executable.protected,
-        state_reader: executable.slot.start < executable.slot.end,
+        access: executable.access,
+        opened: false,
         result_pointer: 0,
         initialized: false,
         entered: false,
@@ -595,9 +629,14 @@ fn service(
         m.pc += 4;
         return None;
     }
-    let state_read = m.state_reader
+    let record_op = m.access == BoolAccess::Write
+        && (number == baseline_host::STATE_GET
+            || number == baseline_host::STATE_SET
+            || number == baseline_host::STATE_DEL);
+    let state_read = m.access != BoolAccess::Unavailable
         && (number == baseline_host::STATE_HAS || number == baseline_host::STATE_LEN);
     if !state_read
+        && !record_op
         && number != 0xf4
         && !baseline_host::handles(number)
         && !baseline_host::int_constructor(number)
@@ -620,7 +659,20 @@ fn service(
     let d = m.registers[13];
     let e = m.registers[14];
     let f = m.registers[15];
-    let change = if state_read {
+    let change = if record_op {
+        let changed = baseline_host::record_call(
+            number,
+            arg,
+            b,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        changed
+    } else if state_read {
         let read = baseline_host::read_scalar(
             number,
             arg,
@@ -973,10 +1025,18 @@ pub fn run(
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
     }
-    if machine.state_reader
+    if machine.access != BoolAccess::Unavailable
         && (!baseline_host::bound_scalar(&machine.host, &image, machine.program.directory)
             || !baseline_host::has_scalar_length(&machine.host)) {
         return Stop::Unavailable;
+    }
+    if machine.access == BoolAccess::Write && !machine.opened {
+        let after = machine.program.directory;
+        let access = baseline_host::begin_scalar(&mut machine.host, &image, after);
+        if access != BoolAccess::Write {
+            return Stop::Unavailable;
+        }
+        machine.opened = true;
     }
     if machine.pending {
         let bytes = 8 * machine.program.argument_words;
@@ -1032,6 +1092,11 @@ pub fn run(
         match action {
             Some(v) => {
                 if v != Stop::Unavailable {
+                    if machine.opened {
+                        let success = v == Stop::Halted && machine.ready;
+                        baseline_host::finish_scalar(&mut machine.host, success);
+                        machine.opened = false;
+                    }
                     machine.terminal = v;
                 }
                 return v;
@@ -1270,6 +1335,7 @@ fn probe_state(present: bool, length: Option<usize>, gas: u64, expected: Stop) {
         profile: Profile::C10AbiV1,
         protected: true,
         slot: slot,
+        access: BoolAccess::Read,
         prepared: true,
         plan: argument_record::empty(),
     };
@@ -1319,4 +1385,107 @@ fn signed_state_queries_keep_presence_separate_from_length() {
     probe_state(true, Some(88), 1000, Stop::Halted);
     probe_state(true, None, 1000, Stop::Unavailable);
     probe_state(false, None, 100, Stop::OutOfGas);
+}
+
+// The signed --contract-state-write probe reserves a DEL at byte 16.
+// Its SET at byte 40 replaces the same reservation. Rust output-limits.txt
+// includes both the 226/227-byte threshold and the 313/314 gas boundary.
+fn probe_write(initial: Cell, cap: u64, gas: u64, expected: Stop, spent: u64, pc: u64) {
+    let image = b"IVM\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01SpOS\xd8\xca^\xef!\x07\x7f?g\x8b\x89\xdc\xd3\xd2H\xa7\xad%\xeb^3QGC\xdc\xd7,\xa5CNTR\x83\x01\x00\x00NRT0\x00\x00Bx\xc4\x14\x19}h\xd9\xcb\xb2\xda\xde\xa7@#\x87\x00[\x01\x00\x00\x00\x00\x00\x00=\x18gR\xb2\xde\xa1)\x02\x0b\x0aStateProbe\x10\x0fworld-read-test SpOS\xd8\xca^\xef!\x07\x7f?g\x8b\x89\xdc\xd3\xd2H\xa7\xad%\xeb^3QGC\xdc\xd7,\xa5\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x8a\x01\x01\x00\x00\x00\x00\x00\x00\x00\x80\x01\x04\x03run\x04\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x01\x03\x02()\x10\x01\x0e\x0d\x01\x00\x00\x00\x00\x00\x00\x00\x04\x06\x00\x00\x00\x04\x00\x00\x00\x00\x17\x01\x00\x00\x00\x00\x00\x00\x00\x0e\x0dstate:balance\x17\x01\x00\x00\x00\x00\x00\x00\x00\x0e\x0dstate:balance\x03\x01\x01\x01\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x002\x01\x00\x00\x00\x00\x00\x00\x00)\x08\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x0cCS1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0dCS1\x00\x01\x00\x00\x00\x00\x00\x00\x00\x06\x1c\x01\x00\x00\x00\x00\x00\x00\x00\x13\x08\x07balance\x09\x01\x00\x00\x00\x00\x00\x00\x00\x03\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00LTLB\x03\x00\x00\x00\x00\x00\x00\x00U\x01\x00\x00(\x00\x00\x00\x00\x00\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\xfe\x00\x00\x00\x00\x00\x00\x00\x00\x09\x01\x00\x00\x000NRT0\x00\x00\xfen\x03\xef\xc4I\x0c\x1f\xa4m\x81\x00\xce\xef\x89\x9d\x00\x08\x00\x00\x00\x00\x00\x00\x00g\xe8\xde@k'\xc4\xbc\x02\x07balancei\xef\x0a\x84\xf5\xc3\xbep\xe4\x8e\xc8\x0d\x8f\xe2s\xc0k\x15|\xb9b_d\xbc\xf5/u\xb5s\x02\x8c=\x00\x09\x01\x00\x00\x00XNRT0\x00\x00\x18t\xb9\xc5\xa5-\xe4>7\xb4C5\xa3\xc9};\x000\x00\x00\x00\x00\x00\x00\x00\xe7\xe7\xa4\xc7\xff\xa3\x81\x9b\x00(\x00\x00\x00\x00\x00\x00\x00KRV1\xd3\xc3lE1\xf0\xc4\x94\x90\xaf9\xa6\x81Au\x18\xfe\xaf\x1d\xfa\xb1\x86\xc2\xf4GU\x8a\xf8\xee\x94\xc5\x15\x01\x00\x01\x01\xc6\xcf\xaa$-I\xdb\xbdod\xa4\x1f\x01\x18s\x00\x95\x80\x8e(\x86\x10\xef\xf3\xa5\xcc\xf2\x9f\x05\x92:\x91\x00\x09\x01\x00\x00\x00XNRT0\x00\x00\x18t\xb9\xc5\xa5-\xe4>7\xb4C5\xa3\xc9};\x000\x00\x00\x00\x00\x00\x00\x00\x88\xb8\x03\xc4A\xef\xaf(\x00(\x00\x00\x00\x00\x00\x00\x00KRV1\xd3\xc3lE1\xf0\xc4\x94\x90\xaf9\xa6\x81Au\x18\xfe\xaf\x1d\xfa\xb1\x86\xc2\xf4GU\x8a\xf8\xee\x94\xc5\x15\x01\x00\x01\x00S\x93\xd7zJ\x11\xf0\xfd\xf1\xa2\xe7\x85\xed\xa5'\xc4t\x13a\xda\xc8\xe3\xb1\x07<\x94\xe0h\xa7\xbe\xad\x85\x00\x00P41\x00\x01`\x00\x80B \x00\x00P4R\x00\x00`\x01\x00X4\x02\x00H4\x00VJ\x02\x00PJ\x10\x00\xd2Z\x01Q\x00\x00`\x00\x00P4P\x00\x00`\x00\x80J \x00\x00P41\x00\x01`\x00\x80* \x00\x00P42\x00\x01`\x00\x802 \x00\xc0: \x00\x00\x031\x00\x00S \x01\x00X \x00@\x00H";
+    let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
+    let slot = match contract_binding::scalar_name(&image, 443) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let program = Program {
+        header: 48,
+        first: 776,
+        entry_pc: 776,
+        frame_bytes: 0,
+        argument_words: 0,
+        schema_start: 0,
+        schema_end: 0,
+        bool_result: false,
+        int_result: false,
+        end: 876,
+        cycles: 0,
+        mode: 0,
+        count: 3,
+        directory: 443,
+        data_end: 824,
+    };
+    let executable = Executable {
+        program: program,
+        profile: Profile::C10AbiV1,
+        protected: true,
+        slot: slot,
+        access: BoolAccess::Write,
+        prepared: true,
+        plan: argument_record::empty(),
+    };
+    let regs = [0u64; 32];
+    let mut machine = start(executable, gas, 0, &regs);
+    baseline_memory::clear_windows(&mut machine.space);
+    let heap = baseline_memory::add_window(&mut machine.space, 0x100000, 16);
+    let input = baseline_memory::add_window(&mut machine.space, 0x200000, 128);
+    assert heap && input;
+    let mut backing = [0u8; 144];
+    let mut published = [0u8; 0];
+    let scope = iroha_hash::hash_bytes(&address);
+    let installed = baseline_host::set_contract_address(&mut machine.host, &address);
+    let mut original = [0u8; 88];
+    let prior = initial != Cell::Missing;
+    let mut size: Option<usize> = None;
+    if prior {
+        size = state_bool::encode(initial, &mut original);
+        assert size == Some(88);
+    }
+    let bound = baseline_host::bind_scalar(
+        &mut machine.host,
+        scope,
+        &image,
+        slot.start,
+        slot.end,
+        prior,
+        size,
+    );
+    let n = if prior { 88usize } else { 0usize };
+    let opened = baseline_host::bind_bool_record(&mut machine.host, &original, 0, n);
+    assert installed && bound && opened;
+    baseline_host::set_output_limits(&mut machine.host, 1, cap);
+    let paused = run(&image, &mut machine, &mut backing, &mut published, 5);
+    assert paused == Stop::SliceComplete && machine.opened;
+    let provisional = baseline_host::retained_output_bytes(&machine.host);
+    assert provisional == 139;
+    let stop = run(&image, &mut machine, &mut backing, &mut published, 30);
+    assert stop == expected && machine.gas == gas - spent && !machine.opened;
+    let written = baseline_host::retained_output_bytes(&machine.host);
+    let mut final_bytes = [0u8; 88];
+    let recorded = baseline_host::write_bool_record(&machine.host, &mut final_bytes);
+    if expected == Stop::Halted {
+        let decoded = state_bool::decode(&final_bytes, 0, 88);
+        let chosen = if prior { Cell::Off } else { Cell::On };
+        assert recorded == Some(88) && decoded == Some(chosen) && written == 227;
+        assert machine.registers[5] == 1 && machine.registers[6] == 88 && machine.registers[7] == 1;
+    } else {
+        assert written == 0 && recorded == size && final_bytes == original;
+        let site = execution_position(&machine);
+        assert site == Some(pc);
+        if stop == Stop::HostFault {
+            assert machine.host.fault == Failure::HostOutputBytesExceeded;
+        }
+    }
+}
+
+#[test]
+fn a_sliced_state_write_replaces_or_discards_the_original_deletion() {
+    probe_write(Cell::Missing, 227, 2000, Stop::Halted, 632, 100);
+    probe_write(Cell::On, 228, 2000, Stop::Halted, 632, 100);
+    probe_write(Cell::Off, 227, 220, Stop::OutOfGas, 162, 40);
+    probe_write(Cell::Missing, 226, 313, Stop::OutOfGas, 162, 40);
+    probe_write(Cell::Missing, 226, 314, Stop::HostFault, 314, 40);
+    probe_write(Cell::On, 227, 314, Stop::OutOfGas, 314, 44);
 }
