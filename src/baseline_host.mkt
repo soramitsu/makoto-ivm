@@ -51,6 +51,7 @@ pub fn start(heap_ceiling: usize) -> State {
         state_write_denied: false,
         record_bound: false,
         record_tag: 0,
+        record_limit: state_record::SCALAR_BYTES,
         original: state_record::empty(),
         current: state_record::empty(),
         record_access: BoolAccess::Unavailable,
@@ -3473,6 +3474,27 @@ pub fn bind_bool_record(host: &mut State, data: &[u8], start: usize, end: usize)
 }
 
 pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: usize) -> bool {
+    bind_scalar_record(&mut host, tag, &data, start, end, state_record::SCALAR_BYTES)
+}
+
+pub fn bind_current_record(
+    host: &mut State,
+    tag: u8,
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> bool {
+    bind_scalar_record(&mut host, tag, &data, start, end, state_record::GROUP_BYTES)
+}
+
+fn bind_scalar_record(
+    host: &mut State,
+    tag: u8,
+    data: &[u8],
+    start: usize,
+    end: usize,
+    limit: usize,
+) -> bool {
     host.record_bound = false;
     host.record_access = BoolAccess::Unavailable;
     if !contract_binding::record_type(tag)
@@ -3483,9 +3505,7 @@ pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: us
     }
     let mut record = state_record::empty();
     let value = if host.state_present {
-        if !host.state_length_known
-            || host.state_length != end - start
-            || end - start > state_record::SCALAR_BYTES {
+        if !host.state_length_known || host.state_length != end - start || end - start > limit {
             return false;
         }
         let parsed = state_record::decode(tag, &data, start, end, &mut record);
@@ -3500,6 +3520,7 @@ pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: us
         Cell::Missing
     };
     host.record_tag = tag;
+    host.record_limit = limit;
     host.current = record;
     host.journal = scalar_overlay::start(value);
     host.record_bound = true;
@@ -4170,16 +4191,15 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Fail
     Failure::Clear
 }
 
-fn load_slot(
+fn load_record(
     host: &mut State,
-    index: usize,
+    record: &state_record::Record,
+    foreign: bool,
     cost: u64,
     budget: u64,
     space: &Layout,
     backing: &mut [u8],
 ) -> Effect {
-    let opened = state_slots::get(&host.general, index);
-    let record = opened.current;
     if record.size == 0 {
         return effect(cost, true, 0);
     }
@@ -4187,7 +4207,7 @@ fn load_slot(
     if actual > budget {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
-    if opened.foreign && !opened.journal.touched {
+    if foreign {
         return pointer_failure(&mut host, Failure::DecodeError, budget);
     }
     let mut output = [0u8; 2087];
@@ -4203,6 +4223,38 @@ fn load_slot(
         return effect(actual, true, published.value);
     }
     published
+}
+
+// The caller has authenticated and funded the entire NoritoBytes envelope.
+// Check the local record bound separately from the guest-visible decoder.
+fn decode_record(
+    tag: u8,
+    limit: usize,
+    data: Value,
+    backing: &[u8],
+    image: &[u8],
+    record: &mut state_record::Record,
+) -> Failure {
+    // Neither Boolean nor Unit can be a valid record of any other length.
+    if (tag == 3 && data.length != 88) || (tag == 20 && data.length != 87) {
+        return Failure::DecodeError;
+    }
+    if data.length > limit {
+        return Failure::Workspace;
+    }
+    let start = data.first + 7;
+    let decoded = if data.literal {
+        let parsed = state_record::decode(tag, &image, start, start + data.length, &mut record);
+        parsed
+    } else {
+        let parsed = state_record::decode(tag, &backing, start, start + data.length, &mut record);
+        parsed
+    };
+    match decoded {
+        Check::Valid => Failure::Clear,
+        Check::NoritoInvalid => Failure::NoritoInvalid,
+        Check::DecodeError => Failure::DecodeError,
+    }
 }
 
 fn general_call(
@@ -4347,7 +4399,15 @@ fn general_call(
         return effect(cost, true, size as u64);
     }
     if !writing {
-        let loaded = load_slot(&mut host, index, cost, budget, &space, &mut backing);
+        let loaded = load_record(
+            &mut host,
+            &slot.current,
+            slot.foreign && !slot.journal.touched,
+            cost,
+            budget,
+            &space,
+            &mut backing,
+        );
         return loaded;
     }
     let mut next = Cell::Missing;
@@ -4361,39 +4421,20 @@ fn general_call(
                 if fault == Failure::Workspace { 0u64 } else { cost },
             );
         }
-        if (slot.tag == 3 && data.length != 88) || (slot.tag == 20 && data.length != 87) {
-            return pointer_failure(&mut host, Failure::DecodeError, cost);
-        }
-        if data.length > host.general.record_limit {
-            return pointer_failure(&mut host, Failure::Workspace, 0);
-        }
-        let start = data.first + 7;
-        let decoded = if data.literal {
-            let parsed = state_record::decode(
-                slot.tag,
-                &image,
-                start,
-                start + data.length,
-                &mut record,
+        let decoded = decode_record(
+            slot.tag,
+            host.general.record_limit,
+            data,
+            &backing,
+            &image,
+            &mut record,
+        );
+        if decoded != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                decoded,
+                if decoded == Failure::Workspace { 0u64 } else { cost },
             );
-            parsed
-        } else {
-            let parsed = state_record::decode(
-                slot.tag,
-                &backing,
-                start,
-                start + data.length,
-                &mut record,
-            );
-            parsed
-        };
-        if decoded != Check::Valid {
-            let fault = if decoded == Check::NoritoInvalid {
-                Failure::NoritoInvalid
-            } else {
-                Failure::DecodeError
-            };
-            return pointer_failure(&mut host, fault, cost);
         }
         next = record.cell;
     }
@@ -4594,40 +4635,6 @@ pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Publication 
     written(Written::Record, n)
 }
 
-fn load_record(
-    host: &mut State,
-    cost: u64,
-    budget: u64,
-    space: &Layout,
-    backing: &mut [u8],
-) -> Effect {
-    if !host.state_present {
-        return effect(cost, true, 0);
-    }
-    let actual = cost + host.current.size as u64;
-    if actual > budget {
-        return pointer_failure(&mut host, Failure::OutOfGas, budget);
-    }
-    let mut output = [0u8; 1063];
-    let n = pointer_abi::encode(
-        Kind::NoritoBytes,
-        &host.current.bytes,
-        host.current.size,
-        &mut output,
-    );
-    let length = match n {
-        Some(v) => v,
-        None => {
-            return pointer_failure(&mut host, Failure::Workspace, 0);
-        }
-    };
-    let published = publish_bytes(&output, 0, length, budget, &mut host, &space, &mut backing);
-    if published.write_register {
-        return effect(actual, true, published.value);
-    }
-    published
-}
-
 pub fn record_call(
     number: u32,
     pointer: u64,
@@ -4710,7 +4717,8 @@ pub fn record_call(
         return pointer_failure(&mut host, Failure::PermissionDenied, reserved);
     }
     if !writing {
-        let loaded = load_record(&mut host, cost, budget, &space, &mut backing);
+        let record = host.current;
+        let loaded = load_record(&mut host, &record, false, cost, budget, &space, &mut backing);
         return loaded;
     }
     let mut next = Cell::Missing;
@@ -4724,43 +4732,20 @@ pub fn record_call(
                 if fault == Failure::Workspace { 0u64 } else { cost },
             );
         }
-        // Unit and Boolean have a single fixed encoded length. Even a
-        // fully funded half-MiB payload cannot be a valid record of either
-        // type. Classify it before consulting local variable-record storage.
-        if (host.record_tag == 3 && data.length != 88)
-            || (host.record_tag == 20 && data.length != 87) {
-            return pointer_failure(&mut host, Failure::DecodeError, cost);
-        }
-        if data.length > state_record::SCALAR_BYTES {
-            return pointer_failure(&mut host, Failure::Workspace, 0);
-        }
-        let start = data.first + 7;
-        let decoded = if data.literal {
-            let parsed = state_record::decode(
-                host.record_tag,
-                &image,
-                start,
-                start + data.length,
-                &mut record,
+        let decoded = decode_record(
+            host.record_tag,
+            host.record_limit,
+            data,
+            &backing,
+            &image,
+            &mut record,
+        );
+        if decoded != Failure::Clear {
+            return pointer_failure(
+                &mut host,
+                decoded,
+                if decoded == Failure::Workspace { 0u64 } else { cost },
             );
-            parsed
-        } else {
-            let parsed = state_record::decode(
-                host.record_tag,
-                &backing,
-                start,
-                start + data.length,
-                &mut record,
-            );
-            parsed
-        };
-        if decoded != Check::Valid {
-            let fault = if decoded == Check::NoritoInvalid {
-                Failure::NoritoInvalid
-            } else {
-                Failure::DecodeError
-            };
-            return pointer_failure(&mut host, fault, cost);
         }
         next = record.cell;
     }
@@ -4781,6 +4766,89 @@ pub fn record_call(
     host.journal = scalar_overlay::stage(host.journal, permitted, next);
     refresh_scalar(&mut host);
     effect(cost, false, 0)
+}
+
+#[test]
+fn scalar_set_distinguishes_a_bad_record_from_a_local_workspace_bound() {
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let scope = iroha_hash::hash_bytes(&address);
+    let name = b"balance";
+    let mut host = start(0);
+    let deployed = set_contract_address(&mut host, &address);
+    let bound = bind_scalar(&mut host, scope, &name, 0, name.len(), false, None);
+    let mut path = [0u8; 48];
+    let framed = state_path::encode(&name, 0, name.len(), &mut path);
+    let mut backing = [0u8; 2192];
+    let encoded = pointer_abi::encode(Kind::NoritoBytes, &path, path.len(), &mut backing);
+    let mut space = baseline_memory::windowed_layout(500, 0, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, backing.len());
+    assert deployed && bound && framed == Some(48) && encoded == Some(87) && mapped;
+    let image = b"";
+    let view = baseline_image::raw(0);
+    let mut i = 0usize;
+    while i < 3
+        decreases 3 - i
+    {
+        let n = if i == 1 { 2049usize } else { 2048usize };
+        let opened = if i == 2 {
+            let historical = bind_record(&mut host, 5, &image, 0, 0);
+            historical
+        } else {
+            let current = bind_current_record(&mut host, 5, &image, 0, 0);
+            current
+        };
+        // The outer envelope is valid. A zeroed frame fails KRV1 decoding
+        // only when it fits the local profile's workspace.
+        let sealed = value_syscall::finish_envelope(Kind::NoritoBytes, &mut backing, 96, n);
+        assert opened && sealed;
+        host.record_access = BoolAccess::Write;
+        let set = record_call(
+            STATE_SET,
+            0x200000,
+            0x200060,
+            3000,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        if i == 0 {
+            assert host.fault == Failure::DecodeError && set.charge == 2112;
+        } else {
+            assert host.fault == Failure::Workspace && set.charge == 0;
+        }
+        assert !host.journal.touched && host.retained.bytes == 0 && !host.state_present;
+        i += 1;
+    }
+}
+
+#[test]
+fn get_charges_for_the_full_record_but_publishes_the_envelope() {
+    let mut host = start(0);
+    let mut space = baseline_memory::windowed_layout(500, 0, false);
+    let mut backing = [0u8; 2096];
+    let mapped = baseline_memory::add_window(&mut space, 0x200000, backing.len());
+    let mut record = state_record::empty();
+    record.size = 2048;
+    record.bytes[2047] = 42;
+    let short = load_record(&mut host, &record, false, 64, 2111, &space, &mut backing);
+    assert mapped
+        && short.charge == 2111
+        && host.fault == Failure::OutOfGas
+        && host.input_used == 0;
+    host.fault = Failure::Clear;
+    let full = load_record(&mut host, &record, false, 64, 3000, &space, &mut backing);
+    let verified = pointer_abi::open_range(&backing, 0, host.input_used);
+    assert full.charge == 2112
+        && full.write_register
+        && full.value == 0x200000
+        && host.input_used == 2087
+        && backing[2054] == 42;
+    assert match verified {
+        Some(v) => v.kind == Kind::NoritoBytes && v.length == 2048,
+        None => false,
+    };
 }
 
 #[test]

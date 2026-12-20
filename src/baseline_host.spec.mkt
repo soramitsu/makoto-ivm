@@ -39,6 +39,7 @@ pub struct State {
     state_write_denied: bool,
     record_bound: bool,
     record_tag: u8,
+    record_limit: usize,
     original: state_record::Record,
     current: state_record::Record,
     record_access: contract_binding::BoolAccess,
@@ -545,7 +546,8 @@ pub fn finish_scalar(host: &mut State, returned: bool);
 ///      scalar with no suffix: NoritoInvalid.
 ///   local: the declared state is not opened: UnopenedState, no charge.
 ///   13. The value envelope digest is wrong (pointer ABI).
-///   local: a record above 1,024 bytes: Workspace, no charge. Unit and
+///   local: records over 2,048 bytes for current openings or 1,024 bytes
+///      for historical openings stop with Workspace and no charge. Unit and
 ///      Boolean first check their fixed encoded length (DecodeError).
 ///   14. The value is not a canonical record of the declared type:
 ///      DecodeError (NoritoInvalid for a non-canonical frame).
@@ -759,7 +761,22 @@ pub fn write_general(host: &State, index: usize, out: &mut [u8]) -> Publication;
 /// Bind the exact predecessor record or proved absence for an embedded
 /// scalar tag supported by contract_binding::record_type. A failed bind
 /// revokes prior access. The signed declaration must match before execution.
+/// Historical openings and SET retain their 1,024-byte workspace.
 pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: usize) -> bool;
+/// Bind a current C10 scalar after authenticating its World value or absence.
+/// As with current groups, allow 2,048 bytes for the entire KRV1 frame, both
+/// on opening and on every SET. For Bytes this leaves 1,918 payload bytes.
+/// CoreHost charges GET for the stored frame before wrapping it in the
+/// 39-byte NoritoBytes envelope. The authenticated World vector's eight-byte
+/// length is outside the frame. Wider openings and SETs require more local
+/// workspace even though Rust STATE_MAX_VALUE_BYTES permits 524,288 bytes.
+pub fn bind_current_record(
+    host: &mut State,
+    tag: u8,
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> bool;
 /// Copy the current canonical record. Absence, insufficient output capacity
 /// and an unbound slot return None without modifying the destination.
 pub fn write_record(host: &State, out: &mut [u8]) -> Option<usize>;

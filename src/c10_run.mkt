@@ -1,3 +1,5 @@
+use payload::Layout;
+use state_record::Check;
 use scalar_overlay::Cell;
 use numeric_frame::NumericKind;
 use pointer_abi::Kind;
@@ -1800,4 +1802,73 @@ fn current_balance_requires_the_signed_pair_and_funds_one_quantity() {
     let reset = baseline_host::set_contract_address(&mut machine.host, &address);
     let stale = baseline_host::current_balance_bound(&machine.host);
     assert reset && !stale;
+}
+
+#[test]
+fn current_bytes_limit_includes_the_frame_and_the_pointer() {
+    // A KRV1 Bytes value has 91 frame bytes and a 39-byte TLV overhead.
+    let data = [42u8; 1919];
+    let mut atom = [0u8; 1958];
+    let mut bytes = [0u8; 2049];
+    let magic = b"KRV1";
+    let hash = state_record::schema_hash(5);
+    pointer_transport::copy_literal(&mut bytes, &magic, 0, 48, 4);
+    pointer_transport::copy_literal(&mut bytes, &hash, 0, 52, 32);
+    bytes[84] = 1;
+    bytes[86] = 2;
+    let id = state_record::RECORD_TYPE;
+    let mut record = state_record::empty();
+    let mut n = 2048usize;
+    while n < 2050
+        decreases 2050 - n
+    {
+        let payload = n - 130;
+        let encoded = pointer_abi::encode(Kind::Blob, &data, payload, &mut atom);
+        let length = n - 91;
+        assert encoded == Some(length);
+        let vector_size = byteorder::write_uint(
+            &mut bytes,
+            40,
+            n,
+            8,
+            Endian::Little,
+            (n - 48) as u64,
+        );
+        let pointer_size = byteorder::write_uint(
+            &mut bytes,
+            87,
+            n,
+            4,
+            Endian::Little,
+            (n - 91) as u64,
+        );
+        assert vector_size && pointer_size;
+        pointer_transport::copy_literal(&mut bytes, &atom, 0, 91, n - 91);
+        let sealed = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 8, n);
+        assert sealed == Some(n);
+        let parsed = state_record::decode(5, &bytes, 0, n, &mut record);
+        let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+        let scope = iroha_hash::hash_bytes(&address);
+        let name = b"balance";
+        let mut host = baseline_host::start(0);
+        let deployed = baseline_host::set_contract_address(&mut host, &address);
+        let bound = baseline_host::bind_scalar(&mut host, scope, &name, 0, 7, true, Some(n));
+        let current = baseline_host::bind_current_record(&mut host, 5, &bytes, 0, n);
+        let mut original = [0u8; 2048];
+        let copied = baseline_host::write_record(&host, &mut original);
+        assert deployed && bound;
+        if n == 2048 {
+            assert parsed == Check::Valid
+                && current
+                && copied == Some(n)
+                && original == record.bytes;
+        } else {
+            assert parsed == Check::DecodeError && !current && copied == None;
+        }
+        let historical = baseline_host::bind_record(&mut host, 5, &bytes, 0, n);
+        let stale = baseline_host::write_record(&host, &mut original);
+        assert !historical && stale == None;
+        assert record.size == 2048 && record.bytes[98] == 42;
+        n += 1;
+    }
 }

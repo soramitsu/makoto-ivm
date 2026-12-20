@@ -1,8 +1,8 @@
 use scalar_overlay::Cell;
 
 /// Size of the complete stored KRV1 frame, including the inner pointer
-/// envelope. Current grouped values can use the full workspace. Scalar
-/// openings and historical groups retain the previous local bound.
+/// envelope. Current scalar and grouped openings use the full workspace.
+/// Both historical opening paths retain their original scalar bound.
 pub const GROUP_BYTES: usize = 2048;
 pub const SCALAR_BYTES: usize = 1024;
 

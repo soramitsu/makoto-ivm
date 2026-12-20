@@ -275,8 +275,11 @@ projection and size bound. The World opening and scoped key live in
 For Int, Decimal, Quantity, Bool, String, bytes, Name and Unit the ledger owner
 can additionally install the authenticated KRV1 original with
 `baseline_host::bind_record`. The tag must match the signed embedded type.
-The local workspace holds a complete record of up to 1,024 bytes. This covers
-every numeric value. Larger String and byte records require a wider workspace.
+For a current single-key writer use `baseline_host::bind_current_record`
+instead. This accepts a 2,048-byte framed record, the same bound as a current
+group. The historical binding retains its 1,024-byte limit. An authenticated
+value beyond the local capacity defers execution. In Iroha `7c60ceff30` a
+1,918-byte Blob fills the current frame. The World adds an eight-byte length.
 The Boolean convenience entry is `baseline_host::bind_bool_record`. Pass an empty
 range for proved absence. A stored false requires its complete record. GET reads
 the staged value. SET and DEL require a matching signed write hint and the same
