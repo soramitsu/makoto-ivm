@@ -45,8 +45,15 @@ fn main() -> io::Result<()> {
     for opcode in 0..=255u32 {
         let word = (opcode << 24) | 0x00ab_cdef;
         for lanes in [0, 1, 2, 3, 8, usize::MAX] {
+            #[cfg(legacy_baseline)]
             let baseline = ivm::gas::baseline::cost_of_with_vector_len(word, lanes);
             let c10 = ivm::gas::cost_of(word);
+            #[cfg(not(legacy_baseline))]
+            emit(
+                &mut out,
+                &[4, word.into(), lanes as u64, c10.unwrap_or(u64::MAX)],
+            )?;
+            #[cfg(legacy_baseline)]
             emit(
                 &mut out,
                 &[
@@ -124,6 +131,8 @@ fn main() -> io::Result<()> {
         }
     }
     out.flush()?;
-    eprintln!("{count} Rust IVM instruction fetches, source shapes, gas samples and scalar executions");
+    eprintln!(
+        "{count} Rust IVM instruction fetches, source shapes, gas samples and scalar executions"
+    );
     Ok(())
 }

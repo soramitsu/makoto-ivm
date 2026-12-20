@@ -104,12 +104,12 @@ fn main() -> u8
                         i += 1;
                     }
                 } else {
-                    if kind == 3 {
+                    if kind == 3 || kind == 4 {
                         let word = number() as u32;
                         let lanes = number();
-                        let baseline = number();
+                        let baseline = if kind == 3 { number() } else { 0u64 };
                         let c10 = number();
-                        if price(Profile::BaselineAbiV1, word, lanes) != baseline
+                        if (kind == 3 && price(Profile::BaselineAbiV1, word, lanes) != baseline)
                             || price(Profile::C10AbiV1, word, lanes) != c10
                             || price(Profile::C10RuntimeLifecycle, word, lanes) != c10
                             || price(Profile::C10GenericCarrier, word, lanes) != c10 {
