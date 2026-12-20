@@ -91,7 +91,7 @@ pub fn public_call(
 ) -> Option<Executable>;
 
 /// In addition to public_call, accept a Kotoage returning Unit with a
-/// single declared scalar. Boolean reads use STATE_HAS and STATE_LEN. A signed
+/// group of up to eight declared scalars. Boolean reads use STATE_HAS and STATE_LEN. A signed
 /// writer may also call STATE_GET, STATE_SET, STATE_DEL and STATE_COUNT.
 /// COUNT requires bind_scalar_prefix with a complete authenticated range.
 /// It observes staged changes and charges for each examined key, including
@@ -116,6 +116,12 @@ pub fn deployed_call(
 /// fresh machine before run, including for a proved missing key. A
 /// present key needs its authenticated payload length.
 pub fn state_slot(executable: &Executable) -> Option<Span>;
+
+/// A writer with two to eight declarations returns the end of the signed
+/// interface. Bind its physical rows with bind_states before running.
+/// Opening validation precedes all state operations. Transactions share
+/// one output budget across the rows and roll back the group on failure.
+pub fn state_group(executable: &Executable) -> Option<usize>;
 
 /// The authenticated single-node CNTR tag to use with bind_record and
 /// write_record. Read from the same image used to load the executable.

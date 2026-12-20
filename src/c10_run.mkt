@@ -148,15 +148,21 @@ pub fn deployed_call(
         }
     };
     let slot = match contract_binding::scalar_name(&image, program.directory) {
-        Some(v) => v,
+        Some(v) => {
+            if v.start >= v.end {
+                return None;
+            }
+            v
+        }
         None => {
-            return None;
+            if access != BoolAccess::Write
+                || contract_binding::declared_count(&image, program.directory) == 0 {
+                return None;
+            }
+            Span { start: 0, end: 0 }
         }
     };
-    if slot.start >= slot.end
-        || program.argument_words != 0
-        || program.int_result
-        || program.bool_result {
+    if program.argument_words != 0 || program.int_result || program.bool_result {
         return None;
     }
     Some(Executable {
@@ -202,6 +208,14 @@ pub fn state_fault_at(machine: &Machine) -> Option<u64> {
     match state_failure(&machine) {
         Some(v) => if v.kind == StateTrap::Host { Some(v.pc) } else { None },
         None => None,
+    }
+}
+
+pub fn state_group(executable: &Executable) -> Option<usize> {
+    if executable.access == BoolAccess::Write && executable.slot.start == executable.slot.end {
+        Some(executable.program.directory)
+    } else {
+        None
     }
 }
 
@@ -691,7 +705,7 @@ fn service(
     let d = m.registers[13];
     let e = m.registers[14];
     let f = m.registers[15];
-    let change = if record_op {
+    let change = if record_op || (state_read && baseline_host::general_bound(&m.host)) {
         let changed = baseline_host::record_call(
             number,
             arg,
@@ -1057,10 +1071,16 @@ pub fn run(
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
     }
-    if machine.access != BoolAccess::Unavailable
-        && (!baseline_host::bound_scalar(&machine.host, &image, machine.program.directory)
-            || !baseline_host::has_scalar_length(&machine.host)) {
-        return Stop::Unavailable;
+    if machine.access != BoolAccess::Unavailable {
+        if baseline_host::general_bound(&machine.host) {
+            if machine.access != BoolAccess::Write
+                || contract_binding::declared_count(&image, machine.program.directory) == 0 {
+                return Stop::Unavailable;
+            }
+        } else if !baseline_host::bound_scalar(&machine.host, &image, machine.program.directory)
+            || !baseline_host::has_scalar_length(&machine.host) {
+            return Stop::Unavailable;
+        }
     }
     if machine.access == BoolAccess::Write && !machine.opened {
         let after = machine.program.directory;
