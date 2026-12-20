@@ -39,6 +39,7 @@ pub fn start(heap_ceiling: usize) -> State {
         physical_size: 0,
         balance: balance_read::empty(),
         transfer_definition: [0u8; 16],
+        transfer_holder: [0u8; 32],
         secondary_definition: [0u8; 16],
         additional_definition: [0u8; 16],
         transfer_recipients: [0u8; 1600],
@@ -166,6 +167,7 @@ fn account_result(
 fn invalidate_current_identity(host: &mut State) {
     host.current_identity = false;
     host.transfer_definition = [0u8; 16];
+    host.transfer_holder = [0u8; 32];
     host.secondary_definition = [0u8; 16];
     host.additional_definition = [0u8; 16];
     host.transfer_used = 0;
@@ -3588,6 +3590,7 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     host.balance = balance_read::empty();
     ledger_effects::seal(&mut host.queue);
     host.transfer_definition = [0u8; 16];
+    host.transfer_holder = [0u8; 32];
     host.secondary_definition = [0u8; 16];
     host.additional_definition = [0u8; 16];
     if !returned {
@@ -5923,7 +5926,7 @@ pub fn register_account(
 }
 
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
-    if host.transfer_used != 0 {
+    if host.transfer_used != 0 || host.transfer_holder != [0u8; 32] {
         return false;
     }
     host.transfer_definition = [0u8; 16];
@@ -5933,6 +5936,18 @@ pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
         return false;
     }
     host.transfer_definition = definition;
+    true
+}
+
+pub fn bind_current_holder(host: &mut State, holder: [u8; 32]) -> bool {
+    if !current_transfer_bound(&host)
+        || !host.authority_bound
+        || host.transfer_used != 0
+        || host.transfer_holder != [0u8; 32]
+        || holder == [0u8; 32] {
+        return false;
+    }
+    host.transfer_holder = holder;
     true
 }
 
@@ -6251,17 +6266,23 @@ fn ledger_instruction(
         }
         i += 1;
     }
-    let signer = account_commitment::single_id(0, &host.authority, 0, 32);
+    let holder = if host.transfer_holder == [0u8; 32] {
+        host.authority
+    } else {
+        host.transfer_holder
+    };
     // Keep the definition independent of the opcode. A burn may use
     // either business holding or the separately bound fee currency.
-    if signer != Some(source) || definition == [0u8; 16] {
+    if account_commitment::single_id(0, &holder, 0, 32) != Some(source) || definition == [0u8; 16] {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let bucket = if definition == host.transfer_definition {
         0u8
     } else if definition == host.additional_definition {
         2u8
-    } else if number == BURN_ASSET && definition == host.secondary_definition {
+    } else if number == BURN_ASSET
+        && holder == host.authority
+        && definition == host.secondary_definition {
         1u8
     } else {
         return pointer_failure(&mut host, Failure::Workspace, 0);
@@ -7278,6 +7299,43 @@ fn current_contract_identity_prices_the_actual_payload_and_invalidates_on_rebind
     let reset = set_contract_address(&mut host, &address);
     let valid = has_current_identity(&host);
     assert reset && !valid;
+}
+
+#[test]
+fn binding_a_business_holder_preserves_caller_identity_and_read_opening() {
+    let mut host = start(0);
+    let signer = b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff";
+    let holder = b"\x19\x7fk#\xe1l\x852\xc6\xab\xc88\xfa\xcd^\xa7\x89\xbe\x0cv\xb2\x92\x034\x03\x9b\xfa\x8b=6\x8da";
+    let asset = b"\x87Z\x0d\xfbY\x98Ag\x92\xb1n0\x82\x957-";
+    let early = bind_current_holder(&mut host, holder);
+    set_ed25519_authority(&mut host, signer);
+    host.current_identity = true;
+    let no_asset = bind_current_holder(&mut host, holder);
+    let opened = bind_current_transfer(&mut host, asset);
+    let invalid = bind_current_holder(&mut host, [0u8; 32]);
+    let selected = bind_current_holder(&mut host, holder);
+    let repeated = bind_current_holder(&mut host, signer);
+    let reset = bind_current_transfer(&mut host, asset);
+    assert !early && !no_asset && opened && !invalid && selected && !repeated && !reset;
+    let opening = Some(quantity::from_u64(170));
+    let loaded = bind_current_balance(&mut host, asset, opening);
+    let expected = balance_read::bind_current(signer, asset, opening);
+    assert loaded && host.balance == expected && host.authority == signer;
+    finish_scalar(&mut host, false);
+    let expired = bind_current_holder(&mut host, holder);
+    let again = bind_current_transfer(&mut host, asset);
+    assert !expired && again && host.transfer_holder == [0u8; 32];
+    let queued = queue_ledger_effect(
+        &mut host,
+        [0u8; 50],
+        quantity::from_u64(5),
+        241,
+        150,
+        MINT_ASSET,
+        0,
+    );
+    let late = bind_current_holder(&mut host, holder);
+    assert queued.charge == 150 && !late;
 }
 
 #[test]

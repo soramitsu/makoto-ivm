@@ -143,6 +143,12 @@ pub fn needs_transfer(executable: &Executable) -> bool;
 /// mint, transfer and burn. The fee definition may differ.
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
+/// After bind_current_transfer and before the first slice, bind the
+/// registered deployer's business holding for every queued instruction.
+/// As in Rust ledger-cross-payers, GET_AUTHORITY and balance queries still
+/// use the transaction signer. Omit the binding for a signer-owned holding.
+pub fn bind_current_holder(machine: &mut Machine, holder: [u8; 32]) -> bool;
+
 /// After bind_current_transfer, bind the distinct Global fee definition
 /// for explicit guest burns before the first slice. This is independent
 /// of the balance query and never authorizes a mint or a transfer.

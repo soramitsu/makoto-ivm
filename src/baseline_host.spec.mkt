@@ -27,6 +27,8 @@ pub struct State {
     physical_size: usize,
     balance: balance_read::Opening,
     transfer_definition: [u8; 16],
+    /// Zero selects the caller until the ledger owner binds a distinct source.
+    transfer_holder: [u8; 32],
     secondary_definition: [u8; 16],
     additional_definition: [u8; 16],
     transfer_recipients: [u8; 1600],
@@ -878,13 +880,19 @@ pub fn register_account(
 
 /// CoreHost ledger instructions, specs/ivm_syscalls.md §0x22, §0x23, §0x2c.
 /// A protected writer with a ledger write hint may queue mints
-/// or burns on the signer's holding, or transfers in order.
+/// or burns on the selected holding, or transfers in order.
 /// The authenticated definition must be Global. The peer owns permission,
 /// supply, account and holding checks and applies each effect after return.
 pub const MINT_ASSET: u32 = 0x22;
 pub const BURN_ASSET: u32 = 0x23;
 pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
+/// Select the authenticated business holder once, after the primary
+/// definition and before execution. The default is the signed caller.
+/// Rust ledger-cross-payers keeps the deployer's business holding across
+/// callers. This does not grant rights or change the caller or read account.
+/// An explicit burn on a separate fee definition requires the same payer.
+pub fn bind_current_holder(host: &mut State, holder: [u8; 32]) -> bool;
 /// Bind a second, distinct Global definition for explicit BURN_ASSET
 /// instructions only, after the primary movement binding.
 pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool;

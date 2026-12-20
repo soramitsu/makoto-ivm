@@ -238,6 +238,14 @@ pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> boo
     bound
 }
 
+pub fn bind_current_holder(machine: &mut Machine, holder: [u8; 32]) -> bool {
+    if !may_bind_movement(&machine) {
+        return false;
+    }
+    let bound = baseline_host::bind_current_holder(&mut machine.host, holder);
+    bound
+}
+
 pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bool {
     if !may_bind_movement(&machine) {
         return false;
@@ -2179,7 +2187,12 @@ fn current_mixed_queue_uses_an_independent_balance_definition() {
 
 #[test]
 fn current_mixed_queue_can_burn_the_secondary_asset_only_with_explicit_binding() {
-    probe_bound_ledger(0x22, 3, false, true);
+    probe_bound_ledger(0x22, 3, false, true, false);
+}
+
+#[test]
+fn mixed_business_movements_can_name_the_deployer_under_a_different_caller() {
+    probe_bound_ledger(0x2c, 3, false, false, true);
 }
 
 fn probe_mixed_ledger(
@@ -2390,10 +2403,10 @@ fn probe_routes(
 }
 
 fn probe_ledger(number: u32, count: usize, overdraw: bool) {
-    probe_bound_ledger(number, count, overdraw, false);
+    probe_bound_ledger(number, count, overdraw, false, false);
 }
 
-fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool) {
+fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool, distinct: bool) {
     let pair = count == 2;
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
@@ -2439,7 +2452,12 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
     let recipient = b"\x04\x01\x11\xa8\x90\xfa\x95\xc3\xe8\x73\xb1\x73\x09\x4a\x82\x74\x15\x3c\x87\xcc\x97\x6e\x21\xe6\x88\x49\x47\xe3\x1f\x92\xd2\xd9\x42\x48\x2c\xcf\x4f\x25\xb6\x8a\xbc\xec\xb7\x77\xff\xa4\x57\x33\x6f\xae";
     let installed = baseline_host::set_contract_address(&mut machine.host, &address);
     let early = bind_current_transfer(&mut machine, asset);
-    let context = bind_current_context(&mut machine, 3, 1008, key, &address, &selector, 3);
+    let caller = if distinct {
+        b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff"
+    } else {
+        key
+    };
+    let context = bind_current_context(&mut machine, 3, 1008, caller, &address, &selector, 3);
     let unbound = run(&image, &mut machine, &mut backing, &mut published, 1);
     let bound = bind_current_transfer(&mut machine, asset);
     let reserved = baseline_host::reserve_input(&mut machine.host, 558);
@@ -2454,6 +2472,16 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
+    if distinct {
+        let selected = bind_current_holder(&mut machine, key);
+        let changed = bind_current_holder(&mut machine, caller);
+        // The second literal is the caller. The instruction still has to
+        // name the first literal, the deployer's authenticated holding.
+        machine.registers[10] = 0x200089;
+        let wrong = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+        machine.registers[10] = 0x200000;
+        assert selected && !changed && wrong == Some(Stop::Unavailable);
+    }
     if count == 3 && number == 0x2c {
         probe_routes(&image, &mut machine, &backing, asset, recipient);
         return;
