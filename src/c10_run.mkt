@@ -250,6 +250,22 @@ pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]> {
     if returned_unit(&machine) { baseline_host::transfer_recipient(&machine.host) } else { None }
 }
 
+pub fn supply_count(machine: &Machine) -> usize {
+    if returned_unit(&machine) { baseline_host::supply_count(&machine.host) } else { 0 }
+}
+
+pub fn supply_at(machine: &Machine, index: usize) -> Option<quantity::Quantity> {
+    if returned_unit(&machine) { baseline_host::supply_at(&machine.host, index) } else { None }
+}
+
+pub fn current_supply(machine: &Machine) -> Option<quantity::Quantity> {
+    if returned_unit(&machine) { baseline_host::current_supply(&machine.host) } else { None }
+}
+
+pub fn supply_mint(machine: &Machine) -> bool {
+    returned_unit(&machine) && baseline_host::supply_mint(&machine.host)
+}
+
 pub fn needs_balance(executable: &Executable) -> bool {
     executable.program.needs_balance
 }
@@ -788,7 +804,9 @@ fn service(
         return None;
     }
     let transfer = m.protected && number == baseline_host::TRANSFER_ASSET_SCOPED;
-    if transfer
+    let supply = m.protected
+        && (number == baseline_host::MINT_ASSET || number == baseline_host::BURN_ASSET);
+    if (transfer || supply)
         && (!m.program.needs_transfer
             || m.access != BoolAccess::Write
             || !baseline_host::current_transfer_bound(&m.host)) {
@@ -816,6 +834,8 @@ fn service(
             || number == baseline_host::STATE_LEN
             || number == baseline_host::STATE_COUNT);
     if !identity
+        && !supply
+        && !transfer
         && !state_read
         && !scan
         && !record_op
@@ -842,7 +862,20 @@ fn service(
     let e = m.registers[14];
     let f = m.registers[15];
     let mut page = [0u64; 3];
-    let change = if transfer {
+    let change = if supply {
+        let args = [arg, b, c];
+        let queued = baseline_host::supply(
+            number,
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        queued
+    } else if transfer {
         let args = [arg, b, c, d, e];
         let queued = baseline_host::transfer_scoped(
             args,
@@ -1845,20 +1878,40 @@ fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
 
 #[test]
 fn current_transfer_reserves_one_native_instruction_until_unit_return() {
-    probe_transfers(false, false);
+    probe_ledger(0x2c, false, false);
 }
 
 #[test]
 fn current_transfers_publish_in_order_and_a_second_output_fault_discards_both() {
-    probe_transfers(true, false);
+    probe_ledger(0x2c, true, false);
 }
 
 #[test]
 fn current_transfers_leave_insufficient_funds_to_ordered_peer_settlement() {
-    probe_transfers(true, true);
+    probe_ledger(0x2c, true, true);
 }
 
-// Both transfers can reuse the same guest pointer. The queue must own
+#[test]
+fn current_mint_checks_quote_limits_and_unit_publication() {
+    probe_ledger(0x22, false, false);
+}
+
+#[test]
+fn current_burn_checks_quote_limits_and_unit_publication() {
+    probe_ledger(0x23, false, false);
+}
+
+#[test]
+fn current_mints_publish_in_order_and_a_second_output_fault_discards_both() {
+    probe_ledger(0x22, true, false);
+}
+
+#[test]
+fn current_burns_publish_in_order_and_a_second_output_fault_discards_both() {
+    probe_ledger(0x23, true, false);
+}
+
+// Both ledger calls can reuse the same guest pointer. The queue must own
 // the first amount before the second call changes the pointed-to bytes.
 fn transfer_amount(backing: &mut [u8], amount: quantity::Quantity) -> bool {
     let m = match numeric_frame::from_magnitude(&amount.magnitude, false) {
@@ -1885,7 +1938,188 @@ fn transfer_amount(backing: &mut [u8], amount: quantity::Quantity) -> bool {
     true
 }
 
-fn probe_transfers(pair: bool, overdraw: bool) {
+fn probe_supply(
+    number: u32,
+    image: &[u8],
+    machine: &mut Machine,
+    backing: &mut [u8],
+    asset: [u8; 16],
+) {
+    let mut published = [0u8; 0];
+    // A mismatched r11 fails the quote. A malformed r12 digest is
+    // examined only after the fixed charge. r13 and r14 are unused.
+    machine.registers[12] = 0x200181;
+    machine.registers[13] = 1;
+    machine.registers[14] = 1;
+    machine.gas = 155;
+    let tag = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert tag == Some(Stop::HostFault)
+        && machine.host.fault == Failure::NoritoInvalid
+        && machine.gas == 150;
+    machine.registers[11] = 0x200112;
+    backing[469] ^= 1;
+    machine.gas = 154;
+    let short = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert short == Some(Stop::OutOfGas) && machine.gas == 149;
+    machine.gas = 155;
+    let corrupt = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert corrupt == Some(Stop::HostFault)
+        && machine.host.fault == Failure::NoritoInvalid
+        && machine.gas == 0;
+    backing[469] ^= 1;
+    machine.gas = 155;
+    machine.registers[10] = 0x200089;
+    let foreign = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert foreign == Some(Stop::Unavailable) && machine.gas == 155 && machine.cycles == 0;
+    machine.registers[10] = 0x200000;
+    let zero = quantity::zero();
+    let empty = transfer_amount(&mut backing, zero);
+    let unsupported = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert empty && unsupported == Some(Stop::Unavailable) && machine.gas == 155;
+    let amount = quantity::from_u64(30);
+    let restored = transfer_amount(&mut backing, amount);
+    baseline_host::set_output_limits(&mut machine.host, 0, 240);
+    let bytes = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert restored
+        && bytes == Some(Stop::HostFault)
+        && machine.host.fault == Failure::HostOutputBytesExceeded
+        && machine.gas == 0
+        && machine.registers[10] == 0x200000;
+    machine.gas = 155;
+    baseline_host::set_output_limits(&mut machine.host, 0, 241);
+    let items = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert items == Some(Stop::HostFault)
+        && machine.host.fault == Failure::HostOutputItemsExceeded
+        && machine.gas == 0
+        && machine.registers[10] == 0x200000;
+    machine.gas = 340;
+    baseline_host::set_output_limits(&mut machine.host, 2, 546);
+    let paid = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    let pending = baseline_host::current_supply(&machine.host);
+    let hidden = baseline_host::supply_mint(&machine.host);
+    assert paid == None && machine.gas == 185 && machine.registers[10] == 0;
+    assert pending == None && !hidden;
+    machine.registers[10] = 0x200000;
+    let other = if number == 0x22 { 0x23u32 } else { 0x22u32 };
+    let opposite = service(&image, &mut machine, other, 5, &mut backing, &mut published);
+    machine.registers[11] = 0x200089;
+    machine.registers[12] = 0x200112;
+    machine.registers[13] = 0x200181;
+    machine.registers[14] = 0;
+    let mixed = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    let retained = baseline_host::retained_output_bytes(&machine.host);
+    assert opposite == Some(Stop::Unavailable) && mixed == Some(Stop::Unavailable);
+    assert machine.gas == 185 && machine.registers[10] == 0x200000 && retained == 241;
+    baseline_host::finish_scalar(&mut machine.host, false);
+    let discarded = baseline_host::current_supply(&machine.host);
+    let reverted = baseline_host::retained_output_items(&machine.host);
+    assert discarded == None && reverted == 0;
+    let rebound = baseline_host::bind_current_transfer(&mut machine.host, asset);
+    machine.registers[11] = 0x200112;
+    machine.registers[12] = 0x200181;
+    machine.gas = 155;
+    baseline_host::set_output_limits(&mut machine.host, 1, 241);
+    let valid = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert rebound && valid == None && machine.gas == 0 && machine.registers[10] == 0;
+    baseline_host::finish_scalar(&mut machine.host, true);
+    let early = current_supply(&machine);
+    let early_mint = supply_mint(&machine);
+    assert early == None && !early_mint;
+    machine.ready = true;
+    machine.terminal = Stop::Halted;
+    let issued = current_supply(&machine);
+    let mint = supply_mint(&machine);
+    let size = supply_count(&machine);
+    let only = supply_at(&machine, 0);
+    let end = supply_at(&machine, 1);
+    let count = transfer_count(&machine);
+    let sent = current_transfer(&machine);
+    let first = transfer_at(&machine, 0);
+    let to = transfer_recipient(&machine);
+    assert issued == Some(amount) && mint == (number == 0x22);
+    assert size == 1 && only == issued && end == None;
+    assert count == 0 && sent == None && first == None && to == None;
+}
+
+fn probe_supply_pair(
+    number: u32,
+    image: &[u8],
+    machine: &mut Machine,
+    literals: &[u8],
+    asset: [u8; 16],
+) {
+    // 558 bytes of arguments, padding to offset 560, an 87-byte balance
+    // TLV and padding to the next 16-byte resident window boundary.
+    let mut backing = [0u8; 656];
+    let mut published = [0u8; 0];
+    pointer_transport::copy_literal(&mut backing, &literals, 0, 0, 558);
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, backing.len());
+    assert mapped;
+    // After a 227-byte SET the Rust 708-byte cap leaves one byte too
+    // little for the second InstructionBox. Both calls pay their gas.
+    baseline_host::set_output_limits(&mut machine.host, 2, 708 - 227);
+    machine.gas = 310;
+    machine.registers[11] = 0x200112;
+    machine.registers[12] = 0x200181;
+    let first = quantity::from_u64(30);
+    let second = quantity::from_u64(17);
+    let one = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    let pending = baseline_host::supply_count(&machine.host);
+    assert one == None && pending == 0 && machine.gas == 155 && machine.registers[10] == 0;
+    let changed = transfer_amount(&mut backing, second);
+    machine.registers[10] = 0x200000;
+    let short = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    let retained = baseline_host::retained_output_bytes(&machine.host);
+    assert changed && short == Some(Stop::HostFault) && machine.gas == 0;
+    assert machine.host.fault == Failure::HostOutputBytesExceeded
+        && machine.registers[10] == 0x200000
+        && retained == 241;
+    baseline_host::finish_scalar(&mut machine.host, false);
+    let dropped = baseline_host::supply_count(&machine.host);
+    let missing = baseline_host::supply_at(&machine.host, 0);
+    let cleared = baseline_host::retained_output_items(&machine.host);
+    assert dropped == 0 && missing == None && cleared == 0;
+    let rebound = baseline_host::bind_current_transfer(&mut machine.host, asset);
+    let opening = quantity::from_u64(999276);
+    let bound = baseline_host::bind_current_balance(&mut machine.host, asset, Some(opening));
+    let reset = transfer_amount(&mut backing, first);
+    assert rebound && bound && reset;
+    baseline_host::set_output_limits(&mut machine.host, 2, 709 - 227);
+    machine.gas = 310 + 1675;
+    let a = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    assert a == None && machine.registers[10] == 0;
+    // Rust CoreHost reads the opening via query_state. Its queued mint
+    // or burn must not alter the result of this in-call balance query.
+    machine.registers[10] = 0x200000;
+    let read = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    let observed = quantity::from_le_bytes(&backing, 611, 614, backing[614] as u32);
+    assert read == None && machine.registers[10] == 0x200230 && observed == Some(opening);
+    let next = transfer_amount(&mut backing, second);
+    machine.registers[10] = 0x200000;
+    let b = service(&image, &mut machine, number, 5, &mut backing, &mut published);
+    let bytes = baseline_host::retained_output_bytes(&machine.host);
+    let hidden = baseline_host::supply_at(&machine.host, 1);
+    assert next && b == None && machine.gas == 0 && machine.registers[10] == 0;
+    assert bytes == 482 && hidden == None;
+    baseline_host::finish_scalar(&mut machine.host, true);
+    let early = supply_count(&machine);
+    let early_mint = supply_mint(&machine);
+    assert early == 0 && !early_mint;
+    machine.ready = true;
+    machine.terminal = Stop::Halted;
+    let size = supply_count(&machine);
+    let mint = supply_mint(&machine);
+    let singleton = current_supply(&machine);
+    let x = supply_at(&machine, 0);
+    let y = supply_at(&machine, 1);
+    let end = supply_at(&machine, 2);
+    let transfers = transfer_count(&machine);
+    assert size == 2 && mint == (number == 0x22) && singleton == None;
+    assert x == Some(first) && y == Some(second) && end == None && transfers == 0;
+}
+
+fn probe_ledger(number: u32, pair: bool, overdraw: bool) {
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
     let header = program_header::Metadata {
@@ -1897,7 +2131,7 @@ fn probe_transfers(pair: bool, overdraw: bool) {
     };
     let encoded = program_header::encode(profile, header, 0, &mut image);
     assert encoded == Some(48);
-    image[48] = 0x2c;
+    image[48] = number as u8;
     image[51] = 0x60;
     image[55] = 0x49;
     let mut executable = match load(profile, &image, 56) {
@@ -1912,6 +2146,7 @@ fn probe_transfers(pair: bool, overdraw: bool) {
     executable.access = BoolAccess::Write;
     executable.program.needs_context = true;
     executable.program.needs_transfer = true;
+    executable.program.needs_balance = number != 0x2c && pair;
     let needed = needs_transfer(&executable);
     assert needed;
     let regs = [0u64; 32];
@@ -1944,6 +2179,14 @@ fn probe_transfers(pair: bool, overdraw: bool) {
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
+    if number != 0x2c && pair {
+        probe_supply_pair(number, &image, &mut machine, &backing, asset);
+        return;
+    }
+    if number != 0x2c {
+        probe_supply(number, &image, &mut machine, &mut backing, asset);
+        return;
+    }
     if pair {
         // Rust ledger-pair-bytes leaves 609 bytes after its 227-byte SET.
         // The second call must keep the first charge until rollback.
@@ -2090,6 +2333,9 @@ fn probe_transfers(pair: bool, overdraw: bool) {
     let expected = quantity::from_u64(30);
     let count = transfer_count(&machine);
     let only = transfer_at(&machine, 0);
+    let supply = current_supply(&machine);
+    let mint = supply_mint(&machine);
+    assert supply == None && !mint;
     assert count == 1 && sent == Some(expected) && only == sent && to == Some(recipient);
 }
 

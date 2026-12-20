@@ -89,3 +89,30 @@ pub fn retained_transfer_bytes(quantity_length: usize) -> Option<u64> {
     // tag, 2-byte length and 40-byte header. InstructionBox adds 26 bytes.
     Some(64 + 240 + (quantity_length - 45) as u64)
 }
+
+pub fn retained_supply_bytes(quantity_length: usize) -> Option<u64> {
+    if quantity_length < 45 || quantity_length > 109 {
+        return None;
+    }
+    // Global AssetId (97), Quantity (10 + signed width), two field lengths.
+    // MintBox and BurnBox add 4 tag bytes, a compact length and 40 header
+    // bytes. Both outer InstructionBox names add the same 22 bytes.
+    let body = 109 + (quantity_length - 45) as u64;
+    let prefix = if body < 128 { 1u64 } else { 2u64 };
+    Some(64 + 22 + 40 + 4 + prefix + body)
+}
+
+#[test]
+fn compact_mint_and_burn_lengths_follow_the_inner_box_boundary() {
+    // CoreHost::try_reserve_serialized_output using quantities 30, 128,
+    // 2^136, 2^144 and 2^504 for each of MintBox::Asset and BurnBox::Asset.
+    let tiny = retained_supply_bytes(46);
+    let signed = retained_supply_bytes(47);
+    let last = retained_supply_bytes(63);
+    let next = retained_supply_bytes(64);
+    let largest = retained_supply_bytes(109);
+    let short = retained_supply_bytes(44);
+    let long = retained_supply_bytes(110);
+    assert tiny == Some(241) && signed == Some(242) && last == Some(258) && next == Some(260);
+    assert largest == Some(305) && short == None && long == None;
+}

@@ -40,3 +40,6 @@ pub fn transfer_dataspace(bytes: &[u8], length: usize) -> bool;
 /// Compact InstructionBox and 64 bytes of retained item overhead for a
 /// Global transfer. The caller validates the QuantityValueV1 frame first.
 pub fn retained_transfer_bytes(quantity_length: usize) -> Option<u64>;
+/// Compact Global mint or burn plus 64 bytes of retained item overhead.
+/// The caller validates the QuantityValueV1 frame first.
+pub fn retained_supply_bytes(quantity_length: usize) -> Option<u64>;

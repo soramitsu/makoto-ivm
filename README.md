@@ -526,6 +526,29 @@ and 17 each take 305 bytes after a 227-byte Boolean State write.
 second transfer. In `ledger-overdraw`, the VM queues 600000 then 500000
 and the ledger rejects the second debit during settlement.
 
+### Current deployed mint and burn
+
+When `c10_run::needs_transfer` is true, call `bind_current_transfer` after
+`bind_current_context` with the authenticated Global fee definition. This
+binding covers a transfer queue, up to 32 mints or up to 32 burns on the
+signer's holding. A different account for a supply change, a different
+definition, a zero quantity or a mixed queue defers locally.
+
+`MINT_ASSET` and `BURN_ASSET` check the account, definition and quantity
+headers before reserving 150 gas each. A successful call clears r10 and
+retains one instruction against the same output limits as State writes.
+For example, amounts of 30 and 17 each retain 241 bytes. Together with
+a 227-byte Boolean State write they fit exactly in 709 bytes. At 708 bytes
+the second call faults and both instructions and the State write roll back.
+An in-call balance query still sees the opening holding.
+
+After a valid Unit return, use `supply_count` and zero-based `supply_at`
+to read each amount in order. `supply_mint` identifies a nonempty mint
+queue. `current_supply` returns an amount only for a singleton. Transfer
+accessors omit supply instructions. The ledger owner checks the contract's
+authority, applies each change in order and commits all holding, supply
+and State changes atomically.
+
 ### Typed utility calls
 
 In the historical profile, VALUE_TO_STRING renders all six public scalar kinds from a single aligned

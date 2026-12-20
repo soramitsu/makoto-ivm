@@ -41,6 +41,7 @@ pub fn start(heap_ceiling: usize) -> State {
         transfer_definition: [0u8; 16],
         transfer_recipient: [0u8; 50],
         transfer_used: 0,
+        supply_kind: 0,
         transfer_magnitudes: [0u8; 2048],
         transfer_scales: [0u8; 32],
         registration_owner: false,
@@ -164,6 +165,7 @@ fn invalidate_current_identity(host: &mut State) {
     host.transfer_definition = [0u8; 16];
     host.transfer_recipient = [0u8; 50];
     host.transfer_used = 0;
+    host.supply_kind = 0;
     if host.balance.current {
         host.balance = balance_read::empty();
     }
@@ -3586,6 +3588,7 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     if !returned {
         host.transfer_recipient = [0u8; 50];
         host.transfer_used = 0;
+        host.supply_kind = 0;
         host.queue = ledger_effects::start(false);
         host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     }
@@ -5933,7 +5936,7 @@ pub fn current_transfer_bound(host: &State) -> bool {
 }
 
 pub fn transfer_count(host: &State) -> usize {
-    if host.transfer_definition == [0u8; 16] && host.transfer_used <= 32 {
+    if host.supply_kind == 0 && host.transfer_definition == [0u8; 16] && host.transfer_used <= 32 {
         host.transfer_used
     } else {
         0
@@ -5942,6 +5945,37 @@ pub fn transfer_count(host: &State) -> usize {
 
 pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity> {
     if index >= transfer_count(&host) {
+        return None;
+    }
+    queued_amount(&host, index)
+}
+
+pub fn supply_count(host: &State) -> usize {
+    if host.transfer_definition != [0u8; 16]
+        || host.transfer_used > 32
+        || (host.supply_kind != MINT_ASSET && host.supply_kind != BURN_ASSET) {
+        return 0;
+    }
+    host.transfer_used
+}
+
+pub fn supply_at(host: &State, index: usize) -> Option<quantity::Quantity> {
+    if index >= supply_count(&host) {
+        return None;
+    }
+    queued_amount(&host, index)
+}
+
+pub fn current_supply(host: &State) -> Option<quantity::Quantity> {
+    if supply_count(&host) == 1 { supply_at(&host, 0) } else { None }
+}
+
+pub fn supply_mint(host: &State) -> bool {
+    host.supply_kind == MINT_ASSET && supply_count(&host) > 0
+}
+
+fn queued_amount(host: &State, index: usize) -> Option<quantity::Quantity> {
+    if index >= host.transfer_used || index >= 32 {
         return None;
     }
     let mut amount = quantity::zero();
@@ -5973,20 +6007,58 @@ pub fn transfer_scoped(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    ledger_instruction(0, args, budget, &mut host, &space, &backing, &image, &view)
+}
+
+pub fn supply(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if number != MINT_ASSET && number != BURN_ASSET {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    let inputs = [args[0], args[1], args[2], 0, 0];
+    ledger_instruction(number, inputs, budget, &mut host, &space, &backing, &image, &view)
+}
+
+fn ledger_instruction(
+    supply_kind: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
     if !current_transfer_bound(&host) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
-    if host.batch_active {
+    if supply_kind == 0 && host.batch_active {
         return pointer_failure(&mut host, Failure::PermissionDenied, 0);
     }
-    let tags = [
+    let mut tags = [
         Kind::AccountId,
         Kind::AccountId,
         Kind::AssetDefinitionId,
         Kind::Quantity,
         Kind::DataSpaceId,
     ];
-    let count = if args[4] == 0 { 4usize } else { 5usize };
+    let count = if supply_kind != 0 {
+        tags[1] = Kind::AssetDefinitionId;
+        tags[2] = Kind::Quantity;
+        3usize
+    } else if args[4] == 0 {
+        4usize
+    } else {
+        5usize
+    };
     let mut offsets = [0usize; 5];
     let mut lengths = [0usize; 5];
     let mut literals = [false; 5];
@@ -6009,7 +6081,7 @@ pub fn transfer_scoped(
         literals[i] = value.literal;
         i += 1;
     }
-    let quote = 180u64;
+    let quote = if supply_kind == 0 { 180u64 } else { 150u64 };
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
     }
@@ -6041,7 +6113,7 @@ pub fn transfer_scoped(
         }
         let mut bytes = [0u8; 109];
         copy_blob(&mut bytes, value, &backing, &image);
-        if i < 2 {
+        if tags[i] == Kind::AccountId {
             let id = match ledger_effects::transfer_account(&bytes, n) {
                 Some(v) => v,
                 None => {
@@ -6053,14 +6125,14 @@ pub fn transfer_scoped(
             } else {
                 recipient = id;
             }
-        } else if i == 2 {
+        } else if tags[i] == Kind::AssetDefinitionId {
             definition = match asset_frame::decode(&bytes, 0, n) {
                 Some(v) => v,
                 None => {
                     return pointer_failure(&mut host, Failure::DecodeError, quote);
                 }
             };
-        } else if i == 3 {
+        } else if tags[i] == Kind::Quantity {
             if n < 45 || !numeric_frame::valid(NumericKind::Quantity, &bytes, 0, n) {
                 return pointer_failure(&mut host, Failure::DecodeError, quote);
             }
@@ -6079,29 +6151,38 @@ pub fn transfer_scoped(
     if signer != Some(source) || definition != host.transfer_definition {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
-    let bytes = match ledger_effects::retained_transfer_bytes(lengths[3]) {
+    let retained = if supply_kind == 0 {
+        ledger_effects::retained_transfer_bytes(lengths[3])
+    } else {
+        ledger_effects::retained_supply_bytes(lengths[2])
+    };
+    let bytes = match retained {
         Some(v) => v,
         None => {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
-    queue_transfer(&mut host, recipient, amount, bytes, quote)
+    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, supply_kind)
 }
 
-fn queue_transfer(
+fn queue_ledger_effect(
     host: &mut State,
     recipient: [u8; 50],
     amount: quantity::Quantity,
     bytes: u64,
     quote: u64,
+    supply_kind: u32,
 ) -> Effect {
+    let at = host.transfer_used;
+    if at != 0 && host.supply_kind != supply_kind {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
     if bytes > host.retained.max_bytes - host.retained.bytes {
         return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, quote);
     }
     if host.retained.items >= host.retained.max_items {
         return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, quote);
     }
-    let at = host.transfer_used;
     if at >= 32 || (at != 0 && host.transfer_recipient != recipient) || amount == quantity::zero() {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
@@ -6111,6 +6192,7 @@ fn queue_transfer(
     }
     // Copy each validated value now. Later guest writes can reuse its pointer.
     host.transfer_recipient = recipient;
+    host.supply_kind = supply_kind;
     pointer_transport::copy_literal(
         &mut host.transfer_magnitudes,
         &amount.magnitude,
@@ -7082,6 +7164,52 @@ fn current_contract_identity_prices_the_actual_payload_and_invalidates_on_rebind
 }
 
 #[test]
+fn supply_capacity_preserves_scale_and_discards_stale_bindings() {
+    let mut host = start(0);
+    let mut amount = quantity::from_u64(17);
+    let recipient = [0u8; 50];
+    let mut kind = MINT_ASSET;
+    while kind <= BURN_ASSET
+        decreases BURN_ASSET + 1 - kind
+    {
+        host.transfer_definition = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+        set_output_limits(&mut host, 33, 33 * 241);
+        let mut i = 0usize;
+        while i < 32
+            decreases 32 - i
+        {
+            amount.scale = (i % 29) as u32;
+            let paid = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind);
+            assert paid.charge == 150 && paid.write_register && paid.value == 0;
+            i += 1;
+        }
+        let hidden = supply_count(&host);
+        let extra = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind);
+        assert hidden == 0 && extra.charge == 0 && host.fault == Failure::Workspace;
+        assert host.retained.items == 32 && host.retained.bytes == 32 * 241;
+        finish_scalar(&mut host, true);
+        let count = supply_count(&host);
+        let end = supply_at(&host, 32);
+        let mint = supply_mint(&host);
+        assert count == 32 && end == None && mint == (kind == MINT_ASSET);
+        i = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            amount.scale = (i % 29) as u32;
+            let original = supply_at(&host, i);
+            assert original == Some(amount);
+            i += 1;
+        }
+        set_ed25519_authority(&mut host, [1u8; 32]);
+        let stale = supply_at(&host, 0);
+        let cleared = supply_count(&host);
+        assert stale == None && cleared == 0;
+        kind += 1;
+    }
+}
+
+#[test]
 fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
     let mut host = start(0);
     host.transfer_definition = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
@@ -7094,8 +7222,14 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
         decreases 32 - i
     {
         amount.scale = (i % 29) as u32;
-        let paid = queue_transfer(&mut host, recipient, amount, 305, 180);
+        let paid = queue_ledger_effect(&mut host, recipient, amount, 305, 180, 0);
         assert paid.charge == 180 && paid.write_register && paid.value == 0;
+        if i == 0 {
+            let mixed = queue_ledger_effect(&mut host, [0u8; 50], amount, 241, 150, MINT_ASSET);
+            assert mixed.charge == 0
+                && host.fault == Failure::Workspace
+                && host.retained.items == 1;
+        }
         i += 1;
     }
     let pending = transfer_count(&host);
@@ -7103,13 +7237,13 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
     assert pending == 0 && hidden == None && host.retained.items == 32;
     host.retained.max_items = 32;
     host.retained.max_bytes = 32 * 305 + 304;
-    let bytes = queue_transfer(&mut host, recipient, amount, 305, 180);
+    let bytes = queue_ledger_effect(&mut host, recipient, amount, 305, 180, 0);
     assert bytes.charge == 180 && host.fault == Failure::HostOutputBytesExceeded;
     host.retained.max_bytes += 1;
-    let items = queue_transfer(&mut host, recipient, amount, 305, 180);
+    let items = queue_ledger_effect(&mut host, recipient, amount, 305, 180, 0);
     assert items.charge == 180 && host.fault == Failure::HostOutputItemsExceeded;
     host.retained.max_items = 33;
-    let extra = queue_transfer(&mut host, recipient, amount, 305, 180);
+    let extra = queue_ledger_effect(&mut host, recipient, amount, 305, 180, 0);
     assert extra.charge == 0 && host.fault == Failure::Workspace && host.retained.items == 32;
     assert host.retained.bytes == 32 * 305 && host.transfer_used == 32;
     // Model a successful return at the capacity boundary on the same

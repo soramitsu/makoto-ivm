@@ -29,6 +29,7 @@ pub struct State {
     transfer_definition: [u8; 16],
     transfer_recipient: [u8; 50],
     transfer_used: usize,
+    supply_kind: u32,
     transfer_magnitudes: [u8; 2048],
     transfer_scales: [u8; 32],
     registration_owner: bool,
@@ -872,10 +873,13 @@ pub fn register_account(
     view: &View,
 ) -> Effect;
 
-/// CoreHost TRANSFER_ASSET_SCOPED, specs/ivm_syscalls.md §0x2c. A
-/// protected writer with a ledger write hint queues native transfers in order.
+/// CoreHost ledger instructions, specs/ivm_syscalls.md §0x22, §0x23, §0x2c.
+/// A protected writer with a ledger write hint may queue mints
+/// or burns on the signer's holding, or transfers in order.
 /// The authenticated definition must be Global. The peer owns permission,
-/// supply, account and holding checks and applies each transfer after return.
+/// supply, account and holding checks and applies each effect after return.
+pub const MINT_ASSET: u32 = 0x22;
+pub const BURN_ASSET: u32 = 0x23;
 pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
@@ -888,6 +892,32 @@ pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
 /// Convenience for a queue containing exactly one transfer.
 pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
+/// Each invocation can queue up to 32 mints or up to 32 burns. Each call
+/// owns its original amount and scale in syscall order. Only finish_scalar
+/// on a valid return reveals them. They are never visible as transfers.
+pub fn supply_count(host: &State) -> usize
+    ensures result <= 32;
+pub fn supply_at(host: &State, index: usize) -> Option<quantity::Quantity>;
+/// Convenience for a queue containing exactly one mint or burn.
+pub fn current_supply(host: &State) -> Option<quantity::Quantity>;
+/// True for a nonempty published mint queue.
+pub fn supply_mint(host: &State) -> bool;
+/// Check AccountId, AssetDefinitionId and Quantity headers in r10 through
+/// r12 before reserving BASE_MINT or BASE_BURN (150). A successful call
+/// consumes one item and 64 bytes plus its compact InstructionBox length,
+/// and writes zero to r10. A different account, definition or movement
+/// kind defers before reservation. Within the queue check bytes before
+/// items, then defer any zero quantity or a 33rd instruction.
+pub fn supply(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
 /// CoreHost::prepare_syscall checks all five TLV headers before reserving
 /// BASE_TRANSFER (180). A null r14 omits the scope. A named DataSpaceId
 /// must decode even though a Global definition ignores its value. The

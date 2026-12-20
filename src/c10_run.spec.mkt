@@ -133,13 +133,14 @@ pub fn bind_current_context(
     size: usize,
 ) -> bool;
 
-/// A direct protected transfer needs the invocation signer and one
+/// A protected mint, burn or transfer needs the invocation signer and one
 /// authenticated, registered, transparent Global definition.
 pub fn needs_transfer(executable: &Executable) -> bool;
 
 /// Bind after bind_current_context and before the first slice. Rust
-/// CoreHost::transfer_balance_policy resolves the definition before
-/// queuing its native instruction. Keep that definition fixed here.
+/// CoreHost::transfer_balance_policy resolves a transfer definition before
+/// queuing its native instruction. Bind the same Global fee definition
+/// for supply effects and keep it fixed for the invocation.
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
 /// A valid Unit return publishes up to 32 positive transfers from the
@@ -157,6 +158,23 @@ pub fn transfer_at(machine: &Machine, index: usize) -> Option<quantity::Quantity
 pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity>;
 /// The common destination of any nonempty queue.
 pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
+
+/// A valid Unit return may publish up to 32 positive mints or up to 32
+/// positive burns on the signer's Global holding. The zero-based queue
+/// preserves the original quantities in order. A trap discards every item.
+/// As in Rust CoreHost::execute_singular_query_payload_as, GET_ACCOUNT_BALANCE
+/// reads the opening holding throughout the call. The peer checks the
+/// contract's authority and applies every holding and supply transition
+/// in order, committing them atomically with State. Each instruction already
+/// paid 150 gas. Queues with mixed movement kinds defer locally.
+pub fn supply_count(machine: &Machine) -> usize
+    ensures result <= 32;
+/// A hidden or out-of-range position returns None.
+pub fn supply_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
+/// Return an amount only for a single mint or burn.
+pub fn current_supply(machine: &Machine) -> Option<quantity::Quantity>;
+/// True only for a nonempty published mint queue.
+pub fn supply_mint(machine: &Machine) -> bool;
 
 /// A balance lookup requires both the current invocation context and
 /// a separately authenticated read of that caller's Global fee holding.
