@@ -3,9 +3,10 @@ use pointer_abi::Kind;
 /// and one aligned, owned public HEAP word. The admitted text domain is
 /// Bool, Int, Decimal, Quantity, String and Name. The same domain supports
 /// exact single-leaf return records. Records also accept canonical Json,
-/// arbitrary Blob and Single Ed25519 AccountId. These three have no
+/// arbitrary Blob and AccountId. The historical profile admits Single
+/// Ed25519 accounts here. C10 uses current_account. These three have no
 /// VALUE_TO_STRING spelling and Rust traps DecodeError at schema decode.
-/// Rust VALUE_ENCODE also records an AccountId leaf with a multisig
+/// Historical Rust VALUE_ENCODE also records an AccountId leaf with a multisig
 /// controller (conformance/int_operands/value_records.py pins one). Here any
 /// AccountId payload other than the 119-byte Single Ed25519 frame stops with
 /// Failure::UnsupportedController before the leaf is charged, leaving PC, gas
@@ -36,3 +37,15 @@ pub fn render(
 
 /// Render a single public leaf into 32 KiB of scratch text.
 pub fn scalar(tag: u8, word: u64, data: &[u8], size: usize, out: &mut [u8]) -> Option<usize>;
+
+/// C10 VALUE_ENCODE, Rust value_record.rs and account_id_commitment.md.
+/// The original authenticated schema selects one AccountId pointer.
+/// Accept only a canonical fixed NRT0 frame with a length of 50 and a
+/// structurally valid commitment. No witness is part of the return value.
+/// Preserve the complete TLV in the compact EntrypointReturnRecordV1.
+pub fn current_account(
+    schema: &[u8; 59],
+    data: &[u8],
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize>;

@@ -5823,6 +5823,33 @@ pub fn render_entry(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    render_for_profile(number, args, budget, &mut host, &space, &mut backing, &image, &view, false)
+}
+
+pub fn render_entry_current(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    render_for_profile(number, args, budget, &mut host, &space, &mut backing, &image, &view, true)
+}
+
+fn render_for_profile(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    current: bool,
+) -> Effect {
     if budget < 32 {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
@@ -5959,10 +5986,17 @@ pub fn render_entry(
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
     let mut payload = [0u8; 33024];
-    if tag == 7 && !entry_value::known_controller(&bytes, size) {
-        return pointer_failure(&mut host, Failure::UnsupportedController, 0);
-    }
-    let rendered = entry_value::render(text, &schema, tag, word, &bytes, size, &mut payload);
+    let rendered = if current && tag == 7 {
+        // VALUE_TO_STRING already rejected record-only schemas above.
+        let encoded = entry_value::current_account(&schema, &bytes, size, &mut payload);
+        encoded
+    } else {
+        if tag == 7 && !entry_value::known_controller(&bytes, size) {
+            return pointer_failure(&mut host, Failure::UnsupportedController, 0);
+        }
+        let encoded = entry_value::render(text, &schema, tag, word, &bytes, size, &mut payload);
+        encoded
+    };
     let n = match rendered {
         Some(v) => v,
         None => {

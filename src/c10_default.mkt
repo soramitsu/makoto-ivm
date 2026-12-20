@@ -1034,7 +1034,7 @@ pub fn invoke(
         return change;
     }
     if n == 0x10050 || n == 0x10053 {
-        let change = baseline_host::render_entry(
+        let change = baseline_host::render_entry_current(
             n,
             [a, b, c],
             budget,

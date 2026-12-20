@@ -854,6 +854,19 @@ pub fn render_entry(
     image: &[u8],
     view: &View,
 ) -> Effect;
+/// C10 follows the same gas phases as render_entry. For a public
+/// AccountId, validate the commitment frame after charging the original
+/// envelope. The retired controller layout is a guest DecodeError here.
+pub fn render_entry_current(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
 /// Materialize a validated Boolean argument table atomically into owned HEAP.
 /// The Rust raw decoder rejects an empty field list with DecodeError after
 /// reserving the full quote, before publishing a table or changing registers.

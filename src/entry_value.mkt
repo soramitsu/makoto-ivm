@@ -307,3 +307,79 @@ pub fn render(
     let written = record(&schema, tag, word, &data, size, &mut out);
     written
 }
+
+const ACCOUNT_SCHEMA: [u8; 16] = [
+    96u8,
+    232,
+    20,
+    115,
+    174,
+    208,
+    161,
+    39,
+    111,
+    28,
+    87,
+    118,
+    208,
+    246,
+    156,
+    56,
+];
+
+fn commitment(data: &[u8], size: usize) -> bool {
+    if size != 98 || size > data.len() {
+        return false;
+    }
+    let id = ACCOUNT_SCHEMA;
+    let checked = match frame::open_frame(&data, size, &id, 8) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    checked.layout == Layout::Fixed
+        && checked.start == 40
+        && account_commitment::read(&data, checked.start, size, checked.layout) != None
+}
+
+pub fn current_account(
+    schema: &[u8; 59],
+    data: &[u8],
+    size: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if out.len() < 33024 || schema[55] != 7 || !commitment(&data, size) {
+        return None;
+    }
+    let written = record(&schema, 7, 0, &data, size, &mut out);
+    written
+}
+
+#[test]
+fn current_account_leaf_uses_only_the_canonical_commitment_frame() {
+    let id = ACCOUNT_SCHEMA;
+    let mut bytes = [0u8; 119];
+    bytes[40] = 50;
+    bytes[48] = 4;
+    bytes[49] = 1;
+    let fixed = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 8, 98);
+    let valid = commitment(&bytes, 98);
+    let short = commitment(&bytes, 97);
+    let legacy = account(&bytes, 98);
+    assert fixed == Some(98) && valid && !short && !legacy;
+    let compact = frame::seal_frame(&mut bytes, &id, Layout::Compact, 8, 98);
+    let other_layout = commitment(&bytes, 98);
+    assert compact == Some(98) && !other_layout;
+    bytes[49] = 0;
+    let resealed = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 8, 98);
+    let invalid = commitment(&bytes, 98);
+    assert resealed == Some(98) && !invalid;
+    bytes[48] = 12;
+    let multisig = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 8, 98);
+    let policy = commitment(&bytes, 98);
+    assert multisig == Some(98) && policy;
+    bytes[97] ^= 1;
+    let checksum = commitment(&bytes, 98);
+    assert !checksum;
+}
