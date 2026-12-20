@@ -302,6 +302,12 @@ production journal's staging and rollback obligations in isolation.
 
 ### General contract State
 
+The current C10 owner calls `baseline_host::bind_current_states` after
+authenticating every original against its World. Preserve nonempty
+malformed records until a guest GET charges for the read and reports
+DecodeError. A failed invocation preserves every byte of the opening.
+The historical reader still requires a decodable original.
+
 An entry whose CNTR declares two to eight scalar record states runs with
 up to eight owner-opened slots. Call `baseline_host::bind_states` after
 `set_contract_address` with one row per opened state, in strictly

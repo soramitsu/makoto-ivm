@@ -702,6 +702,15 @@ pub fn scan(
 ///    max_cycles refused), the fuel and upper-bound checks, and the gas cap
 ///    Rust derives from the cycle bound.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
+/// As bind_states for current C10 openings authenticated by the ledger.
+/// The caller must verify presence and every value hash first. Rust
+/// CoreHost (iroha_core smartcontracts/ivm/host.rs, STATE_GET) charges
+/// before checking the declared schema. Preserve a nonempty malformed
+/// opening until GET, including on rollback. A GET of that original fails
+/// with DecodeError, consuming the reserved gas. Never use this rule for
+/// guest SET input. Zero length still denotes absence.
+pub fn bind_current_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
+
 /// Bind the complete visible text-prefix inventory (state_candidates rows) of
 /// one opened general slot's logical path, after bind_states and before the
 /// run, for STATE_COUNT on that path. The inventory must agree with the

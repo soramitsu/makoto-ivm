@@ -3657,6 +3657,16 @@ fn namespace_roots_cover_their_own_separator() {
 /// and the predecessor record (zero length for absence). Paths must ascend.
 /// A failed bind leaves no slot usable.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool {
+    let opened = bind_group(&mut host, scope, &rows, size, false);
+    opened
+}
+
+pub fn bind_current_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool {
+    let opened = bind_group(&mut host, scope, &rows, size, true);
+    opened
+}
+
+fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, current: bool) -> bool {
     host.state_name = [0u8; 32];
     host.map = state_page::empty();
     host.map_ready = false;
@@ -3719,12 +3729,19 @@ pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) 
             }
             let parsed = state_record::decode(tag, &rows, data, data + record_size, &mut record);
             if parsed != Check::Valid {
-                // A canonical record of another type is a World value that
-                // CoreHost fails to decode only when it is read.
+                // The current World commits the bytes, even if the contract
+                // cannot decode them. HAS and LEN observe the opening and
+                // GET pays before reporting the type or framing failure.
                 record = state_record::empty();
-                let found = other_record(tag, &rows, data, data + record_size, &mut record);
-                if !found {
-                    return false;
+                if current && parsed == Check::DecodeError {
+                    pointer_transport::copy_literal(&mut record.bytes, &rows, data, 0, record_size);
+                    record.size = record_size;
+                    record.cell = Cell::Record;
+                } else {
+                    let found = other_record(tag, &rows, data, data + record_size, &mut record);
+                    if !found {
+                        return false;
+                    }
                 }
                 foreign = true;
             }
@@ -4194,8 +4211,8 @@ fn general_call(
         return effect(cost + count.work, true, count.total);
     }
     if number == STATE_HAS || number == STATE_LEN {
-        // A present slot holds a record (or a foreign World value) of at
-        // least 87 bytes, so size zero is absence.
+        // The group opening uses zero length only for absence. A present
+        // value may be shorter than a valid record.
         let size = slot.current.size;
         host.general_present = size != 0;
         if number == STATE_HAS {
