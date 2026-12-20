@@ -1,0 +1,83 @@
+pub fn layout(construction_gas: u64, heap_bytes: usize) -> Layout {
+    baseline_memory::layout(construction_gas, heap_bytes, false)
+}
+
+pub fn stack_top(space: &Layout) -> u64 {
+    0x300000 + space.stack_bytes as u64
+}
+
+pub fn apply(
+    word: u32,
+    registers: &mut [u64; 32],
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+) -> bool {
+    let op = (word >> 24) as u8;
+    if op != 0x30 && op != 0x31 {
+        space.fault = Fault::InvalidLayout;
+        space.fault_address = 0;
+        return false;
+    }
+    let base = ((word >> 14) & 31) as usize;
+    let slot = ((word >> 19) & 31) as usize;
+    let displacement = (((word & 0x3fff) as u64 <<% 50) as% i64 >> 50) as% u64;
+    let address = (if base == 0 { 0u64 } else { registers[base] }) +% displacement;
+    let value = if op == 0x31 && slot != 0 { registers[slot] } else { 0u64 };
+    let word_pair = baseline_memory::transfer_image(
+        &mut space,
+        &mut backing,
+        &code,
+        used,
+        header,
+        op,
+        address,
+        value,
+        0,
+    );
+    if space.fault != Fault::Clear {
+        return false;
+    }
+    if op == 0x30 && slot != 0 {
+        registers[slot] = word_pair.low;
+    }
+    registers[0] = 0;
+    true
+}
+
+#[test]
+fn current_stack_top_and_backing_follow_construction_gas() {
+    let small = layout(0, 0);
+    let middle = layout(20003, 8);
+    let large = layout(u64::MAX, 1048576);
+    let a = stack_top(&small);
+    let b = stack_top(&middle);
+    let c = stack_top(&large);
+    let total = baseline_memory::backing_size(&large);
+    assert a == 0x310000 && b == 0x313880 && c == 0x700000;
+    assert total == Some(5341184);
+}
+
+#[test]
+fn current_word_uses_original_base_and_rejects_unmapped_guest_and_local_accesses() {
+    let mut space = baseline_memory::windowed_layout(7, 32, false);
+    let mapped = baseline_memory::add_window(&mut space, 0x100000, 16);
+    let mut backing = [0u8; 16];
+    let image = [0u8; 8];
+    let mut regs = [0u64; 32];
+    regs[1] = 0x100008;
+    regs[2] = 0x0123456789abcdef;
+    let stored = apply(0x31107ff8, &mut regs, &mut space, &mut backing, &image, 8, 0);
+    let loaded = apply(0x30087ff8, &mut regs, &mut space, &mut backing, &image, 8, 0);
+    assert mapped && stored && loaded && regs[1] == regs[2] && backing[0] == 0xef;
+    regs[1] = 0x100010;
+    let missing = apply(0x30104000, &mut regs, &mut space, &mut backing, &image, 8, 0);
+    assert !missing && space.fault == Fault::BackingUnavailable;
+    regs[1] = 0x100020;
+    let refused = apply(0x30104000, &mut regs, &mut space, &mut backing, &image, 8, 0);
+    assert !refused && space.fault == Fault::ReadViolation && space.fault_address == 0x100020;
+    let other = apply(0x32104000, &mut regs, &mut space, &mut backing, &image, 8, 0);
+    assert !other && space.fault == Fault::InvalidLayout && regs[2] == 0x0123456789abcdef;
+}

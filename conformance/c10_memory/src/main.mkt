@@ -1,0 +1,212 @@
+use baseline_memory::Fault;
+use program_header::Profile;
+
+fn number() -> u64
+    uses io
+{
+    let mut value = 0u64;
+    let mut i = 0u32;
+    while i < 8
+        decreases 8 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return u64::MAX;
+            }
+        };
+        value |= (byte as u64) <<% (8 * i);
+        i += 1;
+    }
+    value
+}
+
+fn fault_code(fault: Fault) -> u64 {
+    match fault {
+        Fault::Clear => 0,
+        Fault::Misaligned => 12,
+        Fault::ReadViolation => 13,
+        Fault::WriteViolation => 14,
+        Fault::PrivacyViolation => 15,
+        Fault::InvalidLayout => 16,
+        Fault::BackingUnavailable => 17,
+        Fault::VectorDisabled => 18,
+    }
+}
+
+fn run_case(bytes: &mut [u8]) -> bool
+    uses io
+{
+    let length = number();
+    let base = number();
+    let heap = number();
+    let construction = number();
+    let mut gas = number();
+    let mut image = [0u8; 64];
+    if length < 56 || length > 64 || length % 4 != 0 || heap > 1048576 {
+        return false;
+    }
+    let used = length as usize - 48;
+    let mut i = 0usize;
+    while i < length as usize
+        decreases length as usize - i
+    {
+        image[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    let mut space = c10_memory::layout(construction, heap as usize);
+    let mut regs = [0u64; 32];
+    regs[1] = base;
+    regs[2] = 0x89abcdef01234567u64;
+    regs[31] = c10_memory::stack_top(&space);
+    i = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        bytes[heap as usize + i] = 0xa5;
+        bytes[heap as usize + 65528 + i] = 0x3c;
+        i += 1;
+    }
+    let mut pc = 0u64;
+    let mut cycles = 0u64;
+    let mut status = 0u64;
+    let mut remaining = used / 4;
+    while remaining > 0 && status == 0
+        decreases remaining
+    {
+        remaining -= 1;
+        let fetched = instruction_fetch::read_image(&image, used, 48, pc);
+        if !fetched.valid {
+            return false;
+        }
+        let word = fetched.word;
+        let cost = match instruction_gas::cost(Profile::C10AbiV1, word, 0) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if gas < cost {
+            status = 4;
+        } else {
+            gas -= cost;
+            if word != 0x49000000 {
+                let ok = c10_memory::apply(
+                    word,
+                    &mut regs,
+                    &mut space,
+                    &mut bytes,
+                    &image,
+                    used,
+                    48,
+                );
+                if !ok {
+                    status = fault_code(space.fault);
+                }
+            }
+            if status == 0 {
+                pc += 4;
+                cycles += 1;
+            }
+        }
+    }
+    let stack_top = c10_memory::stack_top(&space);
+    let actual = [
+        status,
+        space.fault_address as u64,
+        pc,
+        gas,
+        cycles,
+        space.output_used as u64,
+        stack_top,
+    ];
+    i = 0;
+    while i < actual.len() + regs.len()
+        decreases actual.len() + regs.len() - i
+    {
+        let expected = number();
+        let value = if i < actual.len() { actual[i] } else { regs[i - actual.len()] };
+        if value != expected {
+            print_str("state field ");
+            print_uint(i as u64);
+            print_str(" expected ");
+            print_uint(expected);
+            print_str(" got ");
+            print_uint(value);
+            return false;
+        }
+        i += 1;
+    }
+    let probes = [
+        0x100000u64,
+        0x100008,
+        0x200000,
+        0x210000,
+        0x210008,
+        0x210010,
+        0x217ff8,
+        0x300000,
+        stack_top - 8,
+        base & !7u64,
+    ];
+    i = 0;
+    while i < probes.len()
+        decreases probes.len() - i
+    {
+        let readable = number();
+        let expected = number();
+        let pair = baseline_memory::transfer_image(
+            &mut space,
+            &mut bytes,
+            &image,
+            used,
+            48,
+            0x30,
+            probes[i],
+            0,
+            0,
+        );
+        if (space.fault == Fault::Clear) != (readable == 1) || pair.low != expected {
+            print_str("memory at ");
+            print_uint(probes[i]);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let count = number();
+    if count > 10000 {
+        return 1;
+    }
+    let mut i = 0u64;
+    while i < count
+        decreases count - i
+    {
+        let ok = run_case(&mut scratch_bytes(5341184));
+        if !ok {
+            print_str(" in case ");
+            print_uint(i);
+            println();
+            return 1;
+        }
+        i += 1;
+    }
+    match read_byte() {
+        Some(_) => 2,
+        None => {
+            print_uint(i);
+            println();
+            0
+        }
+    }
+}

@@ -1,0 +1,40 @@
+use baseline_memory::Fault;
+use baseline_memory::Layout;
+
+/// Public C10 ABI V1 memory at Rust a1fce15b31. The caller provides zero-filled
+/// bytes of baseline_memory::backing_size and installs input before execution.
+/// The map packs the active heap (0..1048576 bytes, default 1048576), 65536
+/// input bytes, 32768 output bytes and stack in that order. A heap limit permits
+/// access to its full span regardless of the host allocator's current cursor.
+/// Stack size is four bytes per unit of construction gas, clamped to 64 KiB
+/// through 4 MiB and rounded down to 16. Resetting gas leaves this map intact.
+pub fn layout(construction_gas: u64, heap_bytes: usize) -> Layout;
+
+/// The exclusive stack end at which the loader initializes r31.
+pub fn stack_top(space: &Layout) -> u64;
+
+/// Apply an admitted public LOAD64 (0x30) or STORE64 (0x31). Bits 23..19
+/// select the destination or stored value. Bits 18..14 select the base.
+/// Add the signed 14-bit byte displacement modulo 2^64 before accessing one
+/// aligned little-endian word. r0 reads zero and discards writes. Code reads
+/// start at code[header] and include all used bytes after the fixed header,
+/// even prefix bytes before the entry PC. Input and code are read-only.
+/// Stores to output may leave gaps and must start at or beyond output_used.
+///
+/// False preserves registers, guest bytes and the output cursor. space.fault
+/// distinguishes access traps from InvalidLayout (including other opcodes)
+/// and BackingUnavailable. Store range overflow traps for privacy before
+/// alignment. Otherwise alignment precedes permissions. Address traps expose
+/// the low 32 bits. The caller checks gas before attempting a word, charges
+/// three gas even on guest traps, and advances PC and cycle only on success.
+/// Local layout and residency failures consume no gas. Private memory tags,
+/// call-frame restrictions and opcode admission belong to the caller.
+pub fn apply(
+    word: u32,
+    registers: &mut [u64; 32],
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+) -> bool;
