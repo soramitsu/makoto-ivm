@@ -2,7 +2,7 @@
 
 The baseline AESENC and AESDEC opcodes call the independent [Makoto AES library](https://github.com/soramitsu/makoto-aes). AESDEC undoes the forward round with its original key.
 
-This Kamotsu library implements instruction fetch, opcode gas prices, standalone C10 and baseline ABI v1 execution, and signed C10 Unit and Boolean calls of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
+This Kamotsu library implements instruction fetch, opcode gas prices, standalone C10 and baseline ABI v1 execution, and signed C10 Unit, Boolean and Int calls of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
 
 | Module | Behavior |
 | --- | --- |
@@ -76,9 +76,11 @@ The public baseline also executes the `ED25519VERIFY`, `ECDSAVERIFY` and `DILITH
 
 `c10_run::load` accepts the current ABI V1 or GenericCarrier profile from trusted context. `start` binds the gas, stack and trace limit. Use the original immutable image and the same zero-initialized backing and publication buffers across all slices of `run`. A terminal trap remains terminal. A local workspace refusal leaves the instruction unretired. A public trace bound covers the padded cycle count and does not provide private-input handling or proof generation.
 
-`unit` and `boolean` authenticate the canonical manifest against an external signer and registered code hash. For a single Boolean argument, `prepare` verifies the complete schema-bound record before allocating a read-only table. A one-word result table is write-only. The root frame may read a stack word only after initializing it. A return must restore the original stack pointer, link target, result pointer and count. Read `returned_unit` or `returned_bool` only after termination. A branch to HALT cannot manufacture a result.
+`public_call` authenticates the manifest against a trusted signer and registered code hash. The typed entry points are `unit`, `boolean` and `integer`. Unit takes no arguments. A Boolean entry takes zero to sixteen Boolean arguments. An Int entry takes a single Int pointer. Each parameterized call needs the complete signed argument record. `prepare` checks schema, arity, atom types, canonical bytes and the preparation gas bound before execution.
 
-Protected C10 calls are restricted to a single public entry without host effects or nested calls. The following services apply to standalone programs.
+The VM allocates a read-only table of little-endian argument words followed by a write-only result word. An Int word points to the complete authenticated TLV. The root frame may read a stack word only after initializing it. A return must restore the original stack pointer, link target, result pointer and count. Read `returned_unit`, `returned_bool` or `returned_int` after termination. The last returns the guest pointer and all eight sign-extended limbs. A branch to HALT cannot manufacture a result.
+
+Protected C10 calls admit one public entry without nested calls or ledger effects. Only signed Int programs can publish an input TLV and invoke checked Int negation, addition, subtraction, multiplication, division and remainder. Use `numeric_at` for the faulting executable offset and `machine.host.staged.fault_tag` for the original numeric discriminant. A recovered status continues execution. The following services apply to standalone programs.
 
 ### C10 default host
 
@@ -86,7 +88,9 @@ The loader checks the selected profile before dispatch. ABI V1 shares allocation
 
 A funded `SCALL` costs five gas before the host quote. A failed quote adds no charge. Calls that reserve the available balance can consume that reservation on a guest fault. An unbound service can trap with `Failure::NotImplemented` after its quote. Inspect `machine.host.fault` on `Stop::HostFault`.
 
-A local `Stop::Unavailable` leaves PC, gas and cycles at the call. For example, `JSON_GET_NFT_ID` defers DNS labels requiring IDNA, and `VALUE_ENCODE` defers unsupported account controllers. The standalone host also defers compressed SM2 points, potentially valid proof archives, AXT descriptor installation and general typed State schemas.
+A local `Stop::Unavailable` leaves PC, gas and cycles at the call. For example, `JSON_GET_NFT_ID` defers DNS labels requiring IDNA. The standalone host also defers compressed SM2 points, potentially valid proof archives, AXT descriptor installation and general typed State schemas.
+
+C10 `VALUE_ENCODE` reads an AccountId as a 98-byte fixed Norito frame. Its 50-byte commitment can identify a single key, a multisignature policy or a protocol account. The canonical return record retains the complete pointer envelope. A retired embedded controller fails decoding after the leaf charge. `VALUE_TO_STRING` rejects the AccountId schema before table traversal.
 
 ### In-memory generic carrier
 
@@ -460,7 +464,7 @@ with matching Iroha core and IVM builds for the signed query comparison.
 
 ### Typed utility calls
 
-VALUE_TO_STRING renders all six public scalar kinds from a single aligned
+In the historical profile, VALUE_TO_STRING renders all six public scalar kinds from a single aligned
 word in owned HEAP. VALUE_ENCODE binds that same domain, canonical Json,
 Blob and Single Ed25519 AccountId leaves to the exact schema and retains
 the canonical atom in a return record. Another account controller stops
