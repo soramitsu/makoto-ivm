@@ -148,6 +148,11 @@ pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> boo
 /// of the balance query and never authorizes a mint or a transfer.
 pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
+/// Bind one additional transparent Global business definition for scoped
+/// transfers only. Bind after the primary and any secondary fee definition
+/// and before the first slice. All bound definitions must be distinct.
+pub fn bind_current_additional(machine: &mut Machine, definition: [u8; 16]) -> bool;
+
 /// A valid Unit return publishes up to 32 positive ledger movements.
 /// As in Rust CoreHost::enqueue_priced_instruction, preserve the syscall
 /// order of mints, burns and transfers. The peer verifies the contract's
@@ -162,12 +167,18 @@ pub fn movement_kind(machine: &Machine, index: usize) -> u32;
 /// True for a published burn on the second definition. False on the
 /// primary definition, on a hidden queue and beyond the last entry.
 pub fn movement_secondary(machine: &Machine, index: usize) -> bool;
+/// True only for a published transfer on the additional definition.
+pub fn movement_additional(machine: &Machine, index: usize) -> bool;
 /// The full original amount and scale. A hidden or absent position returns None.
 pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
-/// Common destination when any published movement is a transfer.
+/// The original destination of a published transfer. None for a mint,
+/// burn, hidden queue or index beyond the last entry.
+pub fn movement_recipient_at(machine: &Machine, index: usize) -> Option<[u8; 50]>;
+/// Common destination if there are transfers and all of them use the
+/// primary definition and name that account. Otherwise None.
 pub fn movement_recipient(machine: &Machine) -> Option<[u8; 50]>;
 
-/// Only a homogeneous transfer queue exposes transfers via these views.
+/// Only primary transfers to a single recipient are exposed via these views.
 /// The peer resolves the recipient's original commitment before settlement.
 pub fn transfer_count(machine: &Machine) -> usize
     ensures result <= 32;

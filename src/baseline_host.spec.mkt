@@ -28,11 +28,11 @@ pub struct State {
     balance: balance_read::Opening,
     transfer_definition: [u8; 16],
     secondary_definition: [u8; 16],
-    transfer_recipient: [u8; 50],
-    has_transfer_recipient: bool,
+    additional_definition: [u8; 16],
+    transfer_recipients: [u8; 1600],
     transfer_used: usize,
     movement_kinds: [u8; 32],
-    secondary_burns: [bool; 32],
+    non_primary: [bool; 32],
     transfer_magnitudes: [u8; 2048],
     transfer_scales: [u8; 32],
     registration_owner: bool,
@@ -888,6 +888,9 @@ pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
 /// Bind a second, distinct Global definition for explicit BURN_ASSET
 /// instructions only, after the primary movement binding.
 pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool;
+/// Bind a distinct Global definition for scoped transfers only, after
+/// the primary and any fee-burn binding.
+pub fn bind_current_additional(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
 /// Rust CoreHost::enqueue_priced_instruction retains every priced effect
 /// in syscall order, independent of its kind. Only finish_scalar on a
@@ -900,11 +903,16 @@ pub fn movement_count(host: &State) -> usize
 pub fn movement_kind(host: &State, index: usize) -> u32;
 /// True only for a published burn on the second definition.
 pub fn movement_secondary(host: &State, index: usize) -> bool;
+/// True only for a published transfer on the additional business definition.
+pub fn movement_additional(host: &State, index: usize) -> bool;
 /// The original quantity and scale at a zero-based position.
 pub fn movement_at(host: &State, index: usize) -> Option<quantity::Quantity>;
-/// Common recipient if any published instruction is a transfer.
+/// Original destination of this transfer, None on hidden or non-transfer entries.
+pub fn movement_recipient_at(host: &State, index: usize) -> Option<[u8; 50]>;
+/// Common destination only when every transfer uses the primary asset
+/// and names the same account. None if the queue has no transfers.
 pub fn movement_recipient(host: &State) -> Option<[u8; 50]>;
-/// Homogeneous transfer views. A mixed queue exposes no partial sequence.
+/// Primary transfers to a single recipient. A mixed queue exposes no partial sequence.
 pub fn transfer_count(host: &State) -> usize
     ensures result <= 32;
 pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
@@ -945,8 +953,9 @@ pub fn supply(
 /// one output item and the compact transfer length plus 64 retained bytes.
 /// As in CoreHost::enqueue_priced_instruction, check the serialized byte
 /// bound before the item bound for each instruction. The local workspace
-/// supports 32 positive amounts to one recipient. Exceeding that support
-/// defers without retiring the call or extending the retained queue.
+/// supports 32 positive amounts. Retain each destination and its primary
+/// or additional Global asset in order. A 33rd instruction defers without
+/// retiring the call or extending the retained queue.
 pub fn transfer_scoped(
     args: [u64; 5],
     budget: u64,

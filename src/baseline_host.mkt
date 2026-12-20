@@ -40,11 +40,11 @@ pub fn start(heap_ceiling: usize) -> State {
         balance: balance_read::empty(),
         transfer_definition: [0u8; 16],
         secondary_definition: [0u8; 16],
-        transfer_recipient: [0u8; 50],
-        has_transfer_recipient: false,
+        additional_definition: [0u8; 16],
+        transfer_recipients: [0u8; 1600],
         transfer_used: 0,
         movement_kinds: [0u8; 32],
-        secondary_burns: [false; 32],
+        non_primary: [false; 32],
         transfer_magnitudes: [0u8; 2048],
         transfer_scales: [0u8; 32],
         registration_owner: false,
@@ -167,8 +167,7 @@ fn invalidate_current_identity(host: &mut State) {
     host.current_identity = false;
     host.transfer_definition = [0u8; 16];
     host.secondary_definition = [0u8; 16];
-    host.transfer_recipient = [0u8; 50];
-    host.has_transfer_recipient = false;
+    host.additional_definition = [0u8; 16];
     host.transfer_used = 0;
     if host.balance.current {
         host.balance = balance_read::empty();
@@ -3590,9 +3589,8 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     ledger_effects::seal(&mut host.queue);
     host.transfer_definition = [0u8; 16];
     host.secondary_definition = [0u8; 16];
+    host.additional_definition = [0u8; 16];
     if !returned {
-        host.transfer_recipient = [0u8; 50];
-        host.has_transfer_recipient = false;
         host.transfer_used = 0;
         host.queue = ledger_effects::start(false);
         host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
@@ -5930,6 +5928,7 @@ pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
     }
     host.transfer_definition = [0u8; 16];
     host.secondary_definition = [0u8; 16];
+    host.additional_definition = [0u8; 16];
     if !host.current_identity || !transfer_input::valid_definition(definition) {
         return false;
     }
@@ -5941,11 +5940,25 @@ pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool {
     if !current_transfer_bound(&host)
         || host.transfer_used != 0
         || host.secondary_definition != [0u8; 16]
+        || host.additional_definition != [0u8; 16]
         || definition == host.transfer_definition
         || !transfer_input::valid_definition(definition) {
         return false;
     }
     host.secondary_definition = definition;
+    true
+}
+
+pub fn bind_current_additional(host: &mut State, definition: [u8; 16]) -> bool {
+    if !current_transfer_bound(&host)
+        || host.transfer_used != 0
+        || host.additional_definition != [0u8; 16]
+        || definition == host.transfer_definition
+        || definition == host.secondary_definition
+        || !transfer_input::valid_definition(definition) {
+        return false;
+    }
+    host.additional_definition = definition;
     true
 }
 
@@ -5966,22 +5979,46 @@ pub fn movement_kind(host: &State, index: usize) -> u32 {
 }
 
 pub fn movement_secondary(host: &State, index: usize) -> bool {
-    index < movement_count(&host) && host.secondary_burns[index]
+    movement_kind(&host, index) == BURN_ASSET && host.non_primary[index]
+}
+
+pub fn movement_additional(host: &State, index: usize) -> bool {
+    movement_kind(&host, index) == TRANSFER_ASSET_SCOPED && host.non_primary[index]
+}
+
+pub fn movement_recipient_at(host: &State, index: usize) -> Option<[u8; 50]> {
+    if movement_kind(&host, index) != TRANSFER_ASSET_SCOPED {
+        return None;
+    }
+    let mut target = [0u8; 50];
+    pointer_transport::copy_literal(&mut target, &host.transfer_recipients, index * 50, 0, 50);
+    Some(target)
 }
 
 pub fn movement_recipient(host: &State) -> Option<[u8; 50]> {
-    if movement_count(&host) > 0 && host.has_transfer_recipient {
-        Some(host.transfer_recipient)
-    } else {
-        None
+    let count = movement_count(&host);
+    let mut common: Option<[u8; 50]> = None;
+    let mut i = 0usize;
+    while i < count
+        decreases count - i
+    {
+        if host.movement_kinds[i] as u32 == TRANSFER_ASSET_SCOPED {
+            let target = movement_recipient_at(&host, i);
+            if host.non_primary[i] || (common != None && common != target) {
+                return None;
+            }
+            common = target;
+        }
+        i += 1;
     }
+    common
 }
 
 // Older callers can only interpret a queue of one kind. Never expose a
 // filtered subset that could settle without its preceding credit or debit.
 fn homogeneous_kind(host: &State) -> u32 {
     let count = movement_count(&host);
-    if count == 0 || host.secondary_burns[0] {
+    if count == 0 || host.non_primary[0] {
         return 0;
     }
     let first = host.movement_kinds[0];
@@ -5989,7 +6026,7 @@ fn homogeneous_kind(host: &State) -> u32 {
     while i < count
         decreases count - i
     {
-        if host.movement_kinds[i] != first || host.secondary_burns[i] {
+        if host.movement_kinds[i] != first || host.non_primary[i] {
             return 0;
         }
         i += 1;
@@ -5998,7 +6035,11 @@ fn homogeneous_kind(host: &State) -> u32 {
 }
 
 pub fn transfer_count(host: &State) -> usize {
-    if homogeneous_kind(&host) == TRANSFER_ASSET_SCOPED { host.transfer_used } else { 0 }
+    if homogeneous_kind(&host) == TRANSFER_ASSET_SCOPED && movement_recipient(&host) != None {
+        host.transfer_used
+    } else {
+        0
+    }
 }
 
 pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity> {
@@ -6049,7 +6090,7 @@ pub fn current_transfer(host: &State) -> Option<quantity::Quantity> {
 }
 
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]> {
-    if transfer_count(&host) > 0 { Some(host.transfer_recipient) } else { None }
+    if transfer_count(&host) > 0 { movement_recipient_at(&host, 0) } else { None }
 }
 
 pub fn transfer_scoped(
@@ -6211,12 +6252,18 @@ fn ledger_instruction(
         i += 1;
     }
     let signer = account_commitment::single_id(0, &host.authority, 0, 32);
-    let secondary = definition != host.transfer_definition;
+    let non_primary = definition != host.transfer_definition;
+    // The instruction kind determines which optional binding is eligible.
+    // The balance query never grants either capability.
+    let alternate = if number == BURN_ASSET {
+        host.secondary_definition
+    } else if number == TRANSFER_ASSET_SCOPED {
+        host.additional_definition
+    } else {
+        [0u8; 16]
+    };
     if signer != Some(source)
-        || (secondary
-            && (number != BURN_ASSET
-                || host.secondary_definition == [0u8; 16]
-                || definition != host.secondary_definition)) {
+        || (non_primary && (alternate == [0u8; 16] || definition != alternate)) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let retained = if number == TRANSFER_ASSET_SCOPED {
@@ -6230,7 +6277,7 @@ fn ledger_instruction(
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
-    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number, secondary)
+    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number, non_primary)
 }
 
 fn queue_ledger_effect(
@@ -6240,7 +6287,7 @@ fn queue_ledger_effect(
     bytes: u64,
     quote: u64,
     number: u32,
-    secondary: bool,
+    non_primary: bool,
 ) -> Effect {
     let at = host.transfer_used;
     if bytes > host.retained.max_bytes - host.retained.bytes {
@@ -6250,9 +6297,7 @@ fn queue_ledger_effect(
         return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, quote);
     }
     let transfer = number == TRANSFER_ASSET_SCOPED;
-    if at >= 32
-        || amount == quantity::zero()
-        || (transfer && host.has_transfer_recipient && host.transfer_recipient != recipient) {
+    if at >= 32 || amount == quantity::zero() {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let reserved = reserve_output(&mut host.retained, 1, 0, bytes);
@@ -6261,11 +6306,10 @@ fn queue_ledger_effect(
     }
     // Copy each validated value now. Later guest writes can reuse its pointer.
     if transfer {
-        host.transfer_recipient = recipient;
-        host.has_transfer_recipient = true;
+        pointer_transport::copy_literal(&mut host.transfer_recipients, &recipient, 0, at * 50, 50);
     }
     host.movement_kinds[at] = number as u8;
-    host.secondary_burns[at] = secondary;
+    host.non_primary[at] = non_primary;
     pointer_transport::copy_literal(
         &mut host.transfer_magnitudes,
         &amount.magnitude,
@@ -7315,6 +7359,52 @@ fn supply_capacity_preserves_scale_and_discards_stale_bindings() {
 }
 
 #[test]
+fn different_primary_recipients_hide_the_single_target_view() {
+    let mut host = start(0);
+    host.current_identity = true;
+    let asset = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let mut other = asset;
+    other[15] ^= 1;
+    let early = bind_current_additional(&mut host, other);
+    let opened = bind_current_transfer(&mut host, asset);
+    assert !early && opened;
+    let mut id = [0u8; 50];
+    id[0] = 4;
+    id[1] = 1;
+    let q = quantity::from_u64(17);
+    let mut i = 0usize;
+    while i < 32
+        decreases 32 - i
+    {
+        id[49] = i as u8;
+        let paid = queue_ledger_effect(&mut host, id, q, 305, 180, TRANSFER_ASSET_SCOPED, false);
+        assert paid.charge == 180;
+        i += 1;
+    }
+    let late = bind_current_additional(&mut host, other);
+    let hidden = movement_recipient_at(&host, 31);
+    assert !late && hidden == None;
+    finish_scalar(&mut host, true);
+    let count = movement_count(&host);
+    let to = movement_recipient(&host);
+    let legacy = transfer_count(&host);
+    let end = movement_recipient_at(&host, 32);
+    assert count == 32 && to == None && legacy == 0 && end == None;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        id[49] = i as u8;
+        let target = movement_recipient_at(&host, i);
+        assert target == Some(id);
+        i += 1;
+    }
+    set_ed25519_authority(&mut host, [1u8; 32]);
+    let cleared = movement_recipient_at(&host, 31);
+    assert cleared == None;
+}
+
+#[test]
 fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
     let mut host = start(0);
     host.transfer_definition = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
@@ -7337,20 +7427,6 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
             false,
         );
         assert paid.charge == 180 && paid.write_register && paid.value == 0;
-        if i == 0 {
-            let changed = queue_ledger_effect(
-                &mut host,
-                [2u8; 50],
-                amount,
-                305,
-                180,
-                TRANSFER_ASSET_SCOPED,
-                false,
-            );
-            assert changed.charge == 0
-                && host.fault == Failure::Workspace
-                && host.retained.items == 1;
-        }
         i += 1;
     }
     let pending = transfer_count(&host);

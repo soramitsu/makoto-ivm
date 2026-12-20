@@ -495,24 +495,30 @@ with matching Iroha core and IVM builds for the signed query comparison.
 A protected writer with ledger write access can request up to 32 positive
 quantities in one invocation. The same queue accepts mints, burns and
 scoped transfers in any order, with each operation retaining its original
-quantity and scale. The authenticated signer owns the selected Global
-holding. All transfers in the queue must name one common recipient.
+quantity and scale. The authenticated signer owns the source holdings.
+Each transfer keeps its own Global definition and recipient, even if
+later instructions reuse or overwrite the same guest pointers.
 
 After `bind_current_context`, use `c10_run::bind_current_transfer` to bind
 the selected Global definition when `needs_transfer` is true. If the fee
 currency is distinct, `bind_current_secondary` can then bind its definition
-for explicit guest burns. Both bindings must precede the first slice.
-Secondary mints and transfers defer locally. The holding for
+for explicit guest burns. Finally, `bind_current_additional` can bind
+another business definition for transfers. All definitions must be
+distinct and bound before the first slice. A mint or burn on the
+additional business asset defers locally, as does a transfer or mint
+on the separate fee currency. The holding for
 `GET_ACCOUNT_BALANCE` is bound independently by `bind_current_balance`.
 Reads observe the authenticated opening throughout the call. A balance
-query binding alone never enables a secondary burn.
+query binding alone never enables a burn or transfer.
 
 After a valid Unit return, enumerate positions from zero up to
 `movement_count` in order. At each index `movement_kind` returns the raw
 syscall number (0x22 mint, 0x23 burn, 0x2c scoped transfer), and
 `movement_at` returns the quantity. `movement_secondary` is true only for
-a published burn of the second definition. `movement_recipient` returns
-the 50-byte account commitment only if at least one transfer was queued.
+a published burn of the separate fee currency. `movement_additional` is
+true only for a transfer of the additional business asset. For each
+transfer, `movement_recipient_at` returns the 50-byte account commitment
+at that index. Mints and burns have no recipient.
 Hidden and absent entries report kind zero and no quantity. A failed call
 discards all instructions and provisional State changes. The peer checks
 the deployed subject's authority for each operation and definition, applies
@@ -526,14 +532,17 @@ with the 227-byte State write the guest needs 1,014 bytes. A cap of
 second definition while the signer pays in the original fee currency.
 
 The transfer and supply accessors below expose a queue only when all
-instructions have the same kind and use the primary definition. Use the
-movement accessors for a guest that may combine instructions or assets.
+instructions have the same kind and use the primary definition, with a
+single recipient for transfers. `movement_recipient` can also return a
+common primary transfer destination in a queue with mints or burns. It
+returns no destination if recipients differ or a transfer uses the
+additional definition.
 
 ### Current deployed asset transfers
 
 A C10 State writer with a wildcard write hint can queue up to 32
 positive `TRANSFER_ASSET_SCOPED` (0x2c) calls from its authenticated
-signer to the same recipient. When `c10_run::needs_transfer` is true,
+signer to one or more recipients. When `c10_run::needs_transfer` is true,
 bind the invocation context and call `bind_current_transfer` with the
 authenticated transparent Global definition before the first slice.
 A nonzero r14 must name a valid DataSpaceId even though Global transfers
@@ -543,10 +552,11 @@ Each call checks argument types before reserving 180 gas. It retains one
 item and the compact InstructionBox size plus 64 bytes. Success returns
 zero in r10, so the guest reloads its source pointer before a second call.
 A fault preserves the input pointer. The host checks the byte and item
-limits before deferring a change of recipient, a zero amount or a 33rd
-transfer. A deferred call retains no additional output or charge.
+limits before deferring a zero amount or a 33rd instruction. A deferred
+call retains no additional output or charge.
 
-After a valid Unit return, read `transfer_count`, the recipient's original
+For a returned queue of primary transfers to one account, read
+`transfer_count`, the recipient's original
 50-byte account commitment from `transfer_recipient` and each exact
 quantity by zero-based `transfer_at`. The singleton accessor
 `current_transfer` returns an amount only when the queue has one entry.

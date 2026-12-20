@@ -246,6 +246,14 @@ pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bo
     bound
 }
 
+pub fn bind_current_additional(machine: &mut Machine, definition: [u8; 16]) -> bool {
+    if !may_bind_movement(&machine) {
+        return false;
+    }
+    let bound = baseline_host::bind_current_additional(&mut machine.host, definition);
+    bound
+}
+
 pub fn movement_count(machine: &Machine) -> usize {
     if returned_unit(&machine) { baseline_host::movement_count(&machine.host) } else { 0 }
 }
@@ -256,6 +264,18 @@ pub fn movement_kind(machine: &Machine, index: usize) -> u32 {
 
 pub fn movement_secondary(machine: &Machine, index: usize) -> bool {
     returned_unit(&machine) && baseline_host::movement_secondary(&machine.host, index)
+}
+
+pub fn movement_additional(machine: &Machine, index: usize) -> bool {
+    returned_unit(&machine) && baseline_host::movement_additional(&machine.host, index)
+}
+
+pub fn movement_recipient_at(machine: &Machine, index: usize) -> Option<[u8; 50]> {
+    if returned_unit(&machine) {
+        baseline_host::movement_recipient_at(&machine.host, index)
+    } else {
+        None
+    }
 }
 
 pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity> {
@@ -2254,6 +2274,11 @@ fn probe_mixed_ledger(
     let target = movement_recipient(&machine);
     assert count == 3 && mint == 0x22 && transfer == 0x2c && burn == 0x23 && past == 0;
     assert target == Some(recipient);
+    let issuer = movement_recipient_at(&machine, 0);
+    let destination = movement_recipient_at(&machine, 1);
+    let holder = movement_recipient_at(&machine, 2);
+    let additional = movement_additional(&machine, 2);
+    assert issuer == None && destination == target && holder == None && !additional;
     let primary = movement_secondary(&machine, 0);
     let transferred = movement_secondary(&machine, 1);
     let other = movement_secondary(&machine, 2);
@@ -2269,6 +2294,87 @@ fn probe_mixed_ledger(
     let supply = supply_count(&machine);
     let split = transfer_recipient(&machine);
     assert transfers == 0 && supply == 0 && split == None;
+}
+
+#[test]
+fn current_transfers_keep_distinct_assets_and_targets_in_guest_order() {
+    probe_ledger(0x2c, 3, false);
+}
+
+fn probe_routes(
+    image: &[u8],
+    machine: &mut Machine,
+    literals: &[u8],
+    asset: [u8; 16],
+    recipient: [u8; 50],
+) {
+    let mut backing = [0u8; 672];
+    let mut published = [0u8; 0];
+    pointer_transport::copy_literal(&mut backing, &literals, 0, 0, 558);
+    let mut signer = [0u8; 50];
+    pointer_transport::copy_literal(&mut signer, &literals, 55, 0, 50);
+    let mut fee = asset;
+    let mut other = asset;
+    fee[15] ^= 1;
+    other[15] ^= 2;
+    let mut frame = [0u8; 72];
+    let mut literal = [0u8; 111];
+    let made = asset_frame::encode(other, &mut frame);
+    let wrapped = pointer_abi::encode(Kind::AssetDefinitionId, &frame, 72, &mut literal);
+    pointer_transport::copy_literal(&mut backing, &literal, 0, 560, 111);
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, backing.len());
+    let reserved = baseline_host::reserve_input(&mut machine.host, 671);
+    assert made == Some(72) && wrapped == Some(111) && mapped && reserved;
+    let secondary = bind_current_secondary(&mut machine, fee);
+    let same = bind_current_additional(&mut machine, asset);
+    let collision = bind_current_additional(&mut machine, fee);
+    let invalid = bind_current_additional(&mut machine, [0u8; 16]);
+    let registered = bind_current_additional(&mut machine, other);
+    assert secondary && !same && !collision && !invalid && registered;
+    baseline_host::set_output_limits(&mut machine.host, 3, 915);
+    machine.gas = 555;
+    machine.registers[11] = 0x200230;
+    machine.registers[12] = 0x200181;
+    let mint = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
+    let burn = service(&image, &mut machine, 0x23, 5, &mut backing, &mut published);
+    assert mint == Some(Stop::Unavailable) && burn == Some(Stop::Unavailable) && machine.gas == 555;
+    machine.registers[11] = 0x200089;
+    machine.registers[12] = 0x200112;
+    machine.registers[13] = 0x200181;
+    machine.registers[14] = 0;
+    let first = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200000;
+    machine.registers[12] = 0x200230;
+    let second = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200089;
+    machine.registers[12] = 0x200112;
+    let last = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    let retained = baseline_host::retained_output_bytes(&machine.host);
+    assert first == None && second == None && last == None && machine.gas == 0 && retained == 915;
+    baseline_host::finish_scalar(&mut machine.host, true);
+    let hidden = movement_recipient_at(&machine, 1);
+    let unready = movement_additional(&machine, 1);
+    assert hidden == None && !unready;
+    machine.ready = true;
+    machine.terminal = Stop::Halted;
+    let count = movement_count(&machine);
+    let a = movement_recipient_at(&machine, 0);
+    let b = movement_recipient_at(&machine, 1);
+    let c = movement_recipient_at(&machine, 2);
+    assert count == 3 && a == Some(recipient) && b == Some(signer) && c == a;
+    let x = movement_additional(&machine, 0);
+    let y = movement_additional(&machine, 1);
+    let z = movement_additional(&machine, 2);
+    let past = movement_additional(&machine, 3);
+    let charged = movement_secondary(&machine, 1);
+    assert !x && y && !z && !past && !charged;
+    let single = movement_recipient(&machine);
+    let legacy = transfer_count(&machine);
+    let target = transfer_recipient(&machine);
+    assert single == None && legacy == 0 && target == None;
 }
 
 fn probe_ledger(number: u32, count: usize, overdraw: bool) {
@@ -2336,6 +2442,10 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
+    if count == 3 && number == 0x2c {
+        probe_routes(&image, &mut machine, &backing, asset, recipient);
+        return;
+    }
     if count == 3 {
         probe_mixed_ledger(&image, &mut machine, &backing, asset, recipient, secondary);
         return;
@@ -2384,10 +2494,6 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
         assert encoded_first && one == None && machine.registers[10] == 0;
         machine.registers[10] = 0x200000;
         if !overdraw {
-            machine.registers[11] = 0x200000;
-            let switched = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
-            assert switched == Some(Stop::Unavailable) && machine.gas == 185;
-            machine.registers[11] = 0x200089;
             let zero = quantity::zero();
             let encoded_zero = transfer_amount(&mut backing, zero);
             let empty = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
