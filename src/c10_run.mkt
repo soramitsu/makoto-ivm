@@ -234,6 +234,22 @@ pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> boo
     bound
 }
 
+pub fn movement_count(machine: &Machine) -> usize {
+    if returned_unit(&machine) { baseline_host::movement_count(&machine.host) } else { 0 }
+}
+
+pub fn movement_kind(machine: &Machine, index: usize) -> u32 {
+    if returned_unit(&machine) { baseline_host::movement_kind(&machine.host, index) } else { 0 }
+}
+
+pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity> {
+    if returned_unit(&machine) { baseline_host::movement_at(&machine.host, index) } else { None }
+}
+
+pub fn movement_recipient(machine: &Machine) -> Option<[u8; 50]> {
+    if returned_unit(&machine) { baseline_host::movement_recipient(&machine.host) } else { None }
+}
+
 pub fn transfer_count(machine: &Machine) -> usize {
     if returned_unit(&machine) { baseline_host::transfer_count(&machine.host) } else { 0 }
 }
@@ -1878,37 +1894,37 @@ fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
 
 #[test]
 fn current_transfer_reserves_one_native_instruction_until_unit_return() {
-    probe_ledger(0x2c, false, false);
+    probe_ledger(0x2c, 1, false);
 }
 
 #[test]
 fn current_transfers_publish_in_order_and_a_second_output_fault_discards_both() {
-    probe_ledger(0x2c, true, false);
+    probe_ledger(0x2c, 2, false);
 }
 
 #[test]
 fn current_transfers_leave_insufficient_funds_to_ordered_peer_settlement() {
-    probe_ledger(0x2c, true, true);
+    probe_ledger(0x2c, 2, true);
 }
 
 #[test]
 fn current_mint_checks_quote_limits_and_unit_publication() {
-    probe_ledger(0x22, false, false);
+    probe_ledger(0x22, 1, false);
 }
 
 #[test]
 fn current_burn_checks_quote_limits_and_unit_publication() {
-    probe_ledger(0x23, false, false);
+    probe_ledger(0x23, 1, false);
 }
 
 #[test]
 fn current_mints_publish_in_order_and_a_second_output_fault_discards_both() {
-    probe_ledger(0x22, true, false);
+    probe_ledger(0x22, 2, false);
 }
 
 #[test]
 fn current_burns_publish_in_order_and_a_second_output_fault_discards_both() {
-    probe_ledger(0x23, true, false);
+    probe_ledger(0x23, 2, false);
 }
 
 // Both ledger calls can reuse the same guest pointer. The queue must own
@@ -1992,28 +2008,29 @@ fn probe_supply(
         && machine.host.fault == Failure::HostOutputItemsExceeded
         && machine.gas == 0
         && machine.registers[10] == 0x200000;
-    machine.gas = 340;
-    baseline_host::set_output_limits(&mut machine.host, 2, 546);
+    machine.gas = 310;
+    // The second instruction is the opposite supply operation. One byte
+    // less than their combined output still traps at this boundary.
+    baseline_host::set_output_limits(&mut machine.host, 2, 481);
     let paid = service(&image, &mut machine, number, 5, &mut backing, &mut published);
     let pending = baseline_host::current_supply(&machine.host);
     let hidden = baseline_host::supply_mint(&machine.host);
-    assert paid == None && machine.gas == 185 && machine.registers[10] == 0;
+    assert paid == None && machine.gas == 155 && machine.registers[10] == 0;
     assert pending == None && !hidden;
     machine.registers[10] = 0x200000;
     let other = if number == 0x22 { 0x23u32 } else { 0x22u32 };
     let opposite = service(&image, &mut machine, other, 5, &mut backing, &mut published);
-    machine.registers[11] = 0x200089;
-    machine.registers[12] = 0x200112;
-    machine.registers[13] = 0x200181;
-    machine.registers[14] = 0;
-    let mixed = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
     let retained = baseline_host::retained_output_bytes(&machine.host);
-    assert opposite == Some(Stop::Unavailable) && mixed == Some(Stop::Unavailable);
-    assert machine.gas == 185 && machine.registers[10] == 0x200000 && retained == 241;
+    assert opposite == Some(Stop::HostFault)
+        && machine.host.fault == Failure::HostOutputBytesExceeded
+        && machine.gas == 0
+        && machine.registers[10] == 0x200000
+        && retained == 241;
     baseline_host::finish_scalar(&mut machine.host, false);
     let discarded = baseline_host::current_supply(&machine.host);
     let reverted = baseline_host::retained_output_items(&machine.host);
-    assert discarded == None && reverted == 0;
+    let visible = baseline_host::movement_count(&machine.host);
+    assert discarded == None && reverted == 0 && visible == 0;
     let rebound = baseline_host::bind_current_transfer(&mut machine.host, asset);
     machine.registers[11] = 0x200112;
     machine.registers[12] = 0x200181;
@@ -2119,7 +2136,98 @@ fn probe_supply_pair(
     assert x == Some(first) && y == Some(second) && end == None && transfers == 0;
 }
 
-fn probe_ledger(number: u32, pair: bool, overdraw: bool) {
+#[test]
+fn current_mixed_queue_uses_an_independent_balance_definition() {
+    probe_ledger(0x22, 3, false);
+}
+
+fn probe_mixed_ledger(
+    image: &[u8],
+    machine: &mut Machine,
+    literals: &[u8],
+    asset: [u8; 16],
+    recipient: [u8; 50],
+) {
+    // The fee asset has its own literal at 560 and its own read binding.
+    // Reserve through byte 670 so the query response starts at 672.
+    let mut backing = [0u8; 768];
+    let mut published = [0u8; 0];
+    pointer_transport::copy_literal(&mut backing, &literals, 0, 0, 558);
+    let mut fee = asset;
+    fee[15] ^= 1;
+    let mut frame = [0u8; 72];
+    let mut literal = [0u8; 111];
+    let made = asset_frame::encode(fee, &mut frame);
+    let wrapped = pointer_abi::encode(Kind::AssetDefinitionId, &frame, 72, &mut literal);
+    pointer_transport::copy_literal(&mut backing, &literal, 0, 560, 111);
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, backing.len());
+    let reserved = baseline_host::reserve_input(&mut machine.host, 671);
+    let opening = quantity::from_u64(999276);
+    let read_bound = bind_current_balance(&mut machine, fee, Some(opening));
+    assert made == Some(72) && wrapped == Some(111) && mapped && reserved && read_bound;
+    baseline_host::set_output_limits(&mut machine.host, 3, 241 + 305 + 241);
+    machine.gas = 155 + 185 + 155 + 1675;
+    machine.registers[11] = 0x200230;
+    machine.registers[12] = 0x200181;
+    // A read binding cannot stand in for the movement definition.
+    let wrong = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
+    assert wrong == Some(Stop::Unavailable) && machine.gas == 2170;
+    machine.registers[11] = 0x200112;
+    let issued = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
+    let amount = quantity::from_u64(17);
+    let stored = transfer_amount(&mut backing, amount);
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200089;
+    machine.registers[12] = 0x200112;
+    machine.registers[13] = 0x200181;
+    machine.registers[14] = 0;
+    let sent = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    assert issued == None && stored && sent == None && machine.registers[10] == 0;
+    let last = quantity::from_u64(9);
+    let changed = transfer_amount(&mut backing, last);
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200112;
+    machine.registers[12] = 0x200181;
+    let burned = service(&image, &mut machine, 0x23, 5, &mut backing, &mut published);
+    let retained = baseline_host::retained_output_bytes(&machine.host);
+    let pending = baseline_host::movement_kind(&machine.host, 1);
+    let to = baseline_host::movement_recipient(&machine.host);
+    assert changed && burned == None && retained == 787 && pending == 0 && to == None;
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200230;
+    let read = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+    let observed = quantity::from_le_bytes(&backing, 723, 726, backing[726] as u32);
+    assert read == None && machine.gas == 0 && machine.registers[10] == 0x2002a0;
+    assert observed == Some(opening);
+    baseline_host::finish_scalar(&mut machine.host, true);
+    let early = movement_count(&machine);
+    let hidden = movement_at(&machine, 1);
+    assert early == 0 && hidden == None;
+    machine.ready = true;
+    machine.terminal = Stop::Halted;
+    let count = movement_count(&machine);
+    let mint = movement_kind(&machine, 0);
+    let transfer = movement_kind(&machine, 1);
+    let burn = movement_kind(&machine, 2);
+    let past = movement_kind(&machine, 3);
+    let target = movement_recipient(&machine);
+    assert count == 3 && mint == 0x22 && transfer == 0x2c && burn == 0x23 && past == 0;
+    assert target == Some(recipient);
+    let expected = quantity::from_u64(30);
+    let a = movement_at(&machine, 0);
+    let b = movement_at(&machine, 1);
+    let c = movement_at(&machine, 2);
+    let end = movement_at(&machine, 3);
+    assert a == Some(expected) && b == Some(amount) && c == Some(last) && end == None;
+    let transfers = transfer_count(&machine);
+    let supply = supply_count(&machine);
+    let split = transfer_recipient(&machine);
+    assert transfers == 0 && supply == 0 && split == None;
+}
+
+fn probe_ledger(number: u32, count: usize, overdraw: bool) {
+    let pair = count == 2;
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
     let header = program_header::Metadata {
@@ -2146,7 +2254,7 @@ fn probe_ledger(number: u32, pair: bool, overdraw: bool) {
     executable.access = BoolAccess::Write;
     executable.program.needs_context = true;
     executable.program.needs_transfer = true;
-    executable.program.needs_balance = number != 0x2c && pair;
+    executable.program.needs_balance = number != 0x2c && count > 1;
     let needed = needs_transfer(&executable);
     assert needed;
     let regs = [0u64; 32];
@@ -2179,6 +2287,10 @@ fn probe_ledger(number: u32, pair: bool, overdraw: bool) {
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
+    if count == 3 {
+        probe_mixed_ledger(&image, &mut machine, &backing, asset, recipient);
+        return;
+    }
     if number != 0x2c && pair {
         probe_supply_pair(number, &image, &mut machine, &backing, asset);
         return;

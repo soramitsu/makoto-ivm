@@ -490,6 +490,40 @@ opening. The signed entry needs a wildcard read or write hint. The binding
 expires on return or rollback. Run `compare_contracts.py --balances --core-rlib PATH`
 with matching Iroha core and IVM builds for the signed query comparison.
 
+### Ordered ledger operations
+
+A protected writer with ledger write access can request up to 32 positive
+quantities in one invocation. The same queue accepts mints, burns and
+scoped transfers in any order, with each operation retaining its original
+quantity and scale. The authenticated signer owns the selected Global
+holding. All transfers in the queue must name one common recipient.
+
+After `bind_current_context`, use `c10_run::bind_current_transfer` to bind
+the selected Global definition when `needs_transfer` is true. The holding
+for `GET_ACCOUNT_BALANCE` is bound independently by `bind_current_balance`.
+It may use another definition, such as the fee currency. Reads observe
+the authenticated opening throughout the call.
+
+After a valid Unit return, enumerate positions from zero up to
+`movement_count` in order. At each index `movement_kind` returns the raw
+syscall number (0x22 mint, 0x23 burn, 0x2c scoped transfer), and
+`movement_at` returns the quantity. `movement_recipient` returns the
+50-byte account commitment only if at least one transfer was queued.
+Hidden and absent entries report kind zero and no quantity. A failed call
+discards all instructions and provisional State changes. The peer checks
+the deployed subject's authority and applies each instruction to the
+preceding result before charging the signer the final fee.
+
+The Rust `ledger-mixed` guest requests a mint of 30, a transfer of 17 and
+a burn of 9. Their retained sizes are 241, 305 and 241 bytes. Together
+with the 227-byte State write the guest needs 1,014 bytes. A cap of
+1,013 bytes traps on the final burn. The `ledger-other` guest uses a
+second definition while the signer pays in the original fee currency.
+
+The transfer and supply accessors below expose a queue only when all
+instructions have the same kind. Use the movement accessors for a guest
+that may combine instructions.
+
 ### Current deployed asset transfers
 
 A C10 State writer with a wildcard write hint can queue up to 32
@@ -528,11 +562,8 @@ and the ledger rejects the second debit during settlement.
 
 ### Current deployed mint and burn
 
-When `c10_run::needs_transfer` is true, call `bind_current_transfer` after
-`bind_current_context` with the authenticated Global fee definition. This
-binding covers a transfer queue, up to 32 mints or up to 32 burns on the
-signer's holding. A different account for a supply change, a different
-definition, a zero quantity or a mixed queue defers locally.
+A different account for a supply change, a different movement definition,
+a zero quantity or a 33rd instruction defers locally.
 
 `MINT_ASSET` and `BURN_ASSET` check the account, definition and quantity
 headers before reserving 150 gas each. A successful call clears r10 and

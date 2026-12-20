@@ -28,8 +28,9 @@ pub struct State {
     balance: balance_read::Opening,
     transfer_definition: [u8; 16],
     transfer_recipient: [u8; 50],
+    has_transfer_recipient: bool,
     transfer_used: usize,
-    supply_kind: u32,
+    movement_kinds: [u8; 32],
     transfer_magnitudes: [u8; 2048],
     transfer_scales: [u8; 32],
     registration_owner: bool,
@@ -883,18 +884,28 @@ pub const BURN_ASSET: u32 = 0x23;
 pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
-/// Only finish_scalar on a valid return publishes this queue. Every
-/// 0x2c occupies a distinct position, even for equal amounts. Preserve
-/// the full quantity and scale of each call. A fault discards them all.
+/// Rust CoreHost::enqueue_priced_instruction retains every priced effect
+/// in syscall order, independent of its kind. Only finish_scalar on a
+/// successful return publishes this queue. A fault discards it in full.
+/// Bind one authenticated Global definition for all movements. A balance
+/// query uses its own separately bound definition and opening amount.
+pub fn movement_count(host: &State) -> usize
+    ensures result <= 32;
+/// The raw 0x22, 0x23 or 0x2c syscall number. Zero for hidden or absent entries.
+pub fn movement_kind(host: &State, index: usize) -> u32;
+/// The original quantity and scale at a zero-based position.
+pub fn movement_at(host: &State, index: usize) -> Option<quantity::Quantity>;
+/// Common recipient if any published instruction is a transfer.
+pub fn movement_recipient(host: &State) -> Option<[u8; 50]>;
+/// Homogeneous transfer views. A mixed queue exposes no partial sequence.
 pub fn transfer_count(host: &State) -> usize
     ensures result <= 32;
 pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
 /// Convenience for a queue containing exactly one transfer.
 pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
-/// Each invocation can queue up to 32 mints or up to 32 burns. Each call
-/// owns its original amount and scale in syscall order. Only finish_scalar
-/// on a valid return reveals them. They are never visible as transfers.
+/// Homogeneous supply views. A queue that mixes mints and burns or
+/// contains any transfer exposes no supply subset.
 pub fn supply_count(host: &State) -> usize
     ensures result <= 32;
 pub fn supply_at(host: &State, index: usize) -> Option<quantity::Quantity>;
@@ -905,8 +916,8 @@ pub fn supply_mint(host: &State) -> bool;
 /// Check AccountId, AssetDefinitionId and Quantity headers in r10 through
 /// r12 before reserving BASE_MINT or BASE_BURN (150). A successful call
 /// consumes one item and 64 bytes plus its compact InstructionBox length,
-/// and writes zero to r10. A different account, definition or movement
-/// kind defers before reservation. Within the queue check bytes before
+/// and writes zero to r10. A different account or definition defers
+/// before reservation. Within the queue check bytes before
 /// items, then defer any zero quantity or a 33rd instruction.
 pub fn supply(
     number: u32,

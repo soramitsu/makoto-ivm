@@ -139,24 +139,34 @@ pub fn needs_transfer(executable: &Executable) -> bool;
 
 /// Bind after bind_current_context and before the first slice. Rust
 /// CoreHost::transfer_balance_policy resolves a transfer definition before
-/// queuing its native instruction. Bind the same Global fee definition
-/// for supply effects and keep it fixed for the invocation.
+/// queuing its native instruction. Keep one Global definition for all
+/// movements during the invocation. The fee definition may differ.
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
-/// A valid Unit return publishes up to 32 positive transfers from the
-/// signer to one recipient. Before return or after a trap the count is
-/// zero and no amount or recipient is visible. Zero-based positions
-/// preserve syscall order. Out-of-range positions return None.
-/// The peer resolves the original recipient and checks the contract's
-/// authority. Debit each amount from its predecessor's closing balance
-/// and commit all effects and State writes atomically. Each syscall
-/// already paid BASE_TRANSFER. Never charge it again.
+/// A valid Unit return publishes up to 32 positive ledger movements.
+/// As in Rust CoreHost::enqueue_priced_instruction, preserve the syscall
+/// order of mints, burns and transfers. The peer verifies the contract's
+/// authority for each kind, opens each movement at the preceding closing
+/// balance and supply, then commits the complete sequence and State writes
+/// atomically. The VM has charged each syscall exactly once.
+pub fn movement_count(machine: &Machine) -> usize
+    ensures result <= 32;
+/// At a zero-based position return 0x22, 0x23 or 0x2c. Before return,
+/// after any trap and beyond the last entry return zero.
+pub fn movement_kind(machine: &Machine, index: usize) -> u32;
+/// The full original amount and scale. A hidden or absent position returns None.
+pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
+/// Common destination when any published movement is a transfer.
+pub fn movement_recipient(machine: &Machine) -> Option<[u8; 50]>;
+
+/// Only a homogeneous transfer queue exposes transfers via these views.
+/// The peer resolves the recipient's original commitment before settlement.
 pub fn transfer_count(machine: &Machine) -> usize
     ensures result <= 32;
 pub fn transfer_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
 /// Return an amount only when exactly one instruction was queued.
 pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity>;
-/// The common destination of any nonempty queue.
+/// The common destination of a nonempty transfer-only queue.
 pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
 
 /// A valid Unit return may publish up to 32 positive mints or up to 32
@@ -166,7 +176,7 @@ pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
 /// reads the opening holding throughout the call. The peer checks the
 /// contract's authority and applies every holding and supply transition
 /// in order, committing them atomically with State. Each instruction already
-/// paid 150 gas. Queues with mixed movement kinds defer locally.
+/// paid 150 gas. Mixed queues expose no partial supply sequence.
 pub fn supply_count(machine: &Machine) -> usize
     ensures result <= 32;
 /// A hidden or out-of-range position returns None.
