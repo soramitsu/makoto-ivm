@@ -25,7 +25,26 @@ fn empty_slot() -> Slot {
 
 pub fn empty() -> Slots {
     let s = empty_slot();
-    Slots { s0: s, s1: s, s2: s, s3: s, s4: s, s5: s, s6: s, s7: s, count: 0, bound: false }
+    Slots {
+        s0: s,
+        s1: s,
+        s2: s,
+        s3: s,
+        s4: s,
+        s5: s,
+        s6: s,
+        s7: s,
+        s8: s,
+        s9: s,
+        s10: s,
+        s11: s,
+        s12: s,
+        s13: s,
+        s14: s,
+        s15: s,
+        count: 0,
+        bound: false,
+    }
 }
 
 pub fn get(slots: &Slots, index: usize) -> Slot {
@@ -38,6 +57,14 @@ pub fn get(slots: &Slots, index: usize) -> Slot {
         5 => slots.s5,
         6 => slots.s6,
         7 => slots.s7,
+        8 => slots.s8,
+        9 => slots.s9,
+        10 => slots.s10,
+        11 => slots.s11,
+        12 => slots.s12,
+        13 => slots.s13,
+        14 => slots.s14,
+        15 => slots.s15,
         _ => empty_slot(),
     }
 }
@@ -68,6 +95,30 @@ pub fn put(slots: &mut Slots, index: usize, slot: Slot) {
         7 => {
             slots.s7 = slot;
         },
+        8 => {
+            slots.s8 = slot;
+        },
+        9 => {
+            slots.s9 = slot;
+        },
+        10 => {
+            slots.s10 = slot;
+        },
+        11 => {
+            slots.s11 = slot;
+        },
+        12 => {
+            slots.s12 = slot;
+        },
+        13 => {
+            slots.s13 = slot;
+        },
+        14 => {
+            slots.s14 = slot;
+        },
+        15 => {
+            slots.s15 = slot;
+        },
         _ => {},
     }
 }
@@ -90,7 +141,7 @@ pub fn before(a: &[u8], a0: usize, a1: usize, b: &[u8], b0: usize, b1: usize) ->
 }
 
 pub fn find(slots: &Slots, name: [u8; 32]) -> Option<usize> {
-    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let n = if slots.count < SLOTS { slots.count } else { SLOTS };
     let mut i = 0usize;
     while i < n
         decreases n - i
@@ -105,7 +156,7 @@ pub fn find(slots: &Slots, name: [u8; 32]) -> Option<usize> {
 }
 
 pub fn begin(slots: &mut Slots) {
-    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let n = if slots.count < SLOTS { slots.count } else { SLOTS };
     let mut i = 0usize;
     while i < n
         decreases n - i
@@ -119,7 +170,7 @@ pub fn begin(slots: &mut Slots) {
 }
 
 pub fn finish(slots: &mut Slots, returned: bool) {
-    let n = if slots.count < 8 { slots.count } else { 8usize };
+    let n = if slots.count < SLOTS { slots.count } else { SLOTS };
     let mut i = 0usize;
     while i < n
         decreases n - i
@@ -149,7 +200,7 @@ fn byte_order_matches_the_overlay_and_prefixes_sort_first() {
 #[test]
 fn a_failed_invocation_restores_every_slot() {
     let mut slots = empty();
-    slots.count = 2;
+    slots.count = SLOTS;
     let mut a = get(&slots, 0);
     a.journal = scalar_overlay::start(Cell::On);
     put(&mut slots, 0, a);
@@ -157,13 +208,13 @@ fn a_failed_invocation_restores_every_slot() {
     let mut x = get(&slots, 0);
     x.journal = scalar_overlay::stage(x.journal, true, Cell::Missing);
     put(&mut slots, 0, x);
-    let mut y = get(&slots, 1);
+    let mut y = get(&slots, SLOTS - 1);
     y.journal = scalar_overlay::stage(y.journal, true, Cell::Off);
     y.current.size = 88;
-    put(&mut slots, 1, y);
+    put(&mut slots, SLOTS - 1, y);
     finish(&mut slots, false);
     let p = get(&slots, 0);
-    let q = get(&slots, 1);
+    let q = get(&slots, SLOTS - 1);
     assert p.journal.current == Cell::On
         && !p.journal.touched
         && q.journal.current == Cell::Missing

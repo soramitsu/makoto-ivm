@@ -302,13 +302,20 @@ production journal's staging and rollback obligations in isolation.
 
 ### General contract State
 
+Current C10 accepts up to sixteen declared scalars, or one Boolean-key
+map with scalar values. Build both logical map paths with
+`state_page::append_key`, then authenticate the corresponding originals
+in physical order. Every occurrence in an atomic batch has a fresh host
+and output meter. The execution owner retains the original transaction
+opening for rollback until the final invocation completes.
+
 The current C10 owner calls `baseline_host::bind_current_states` after
 authenticating every original against its World. Preserve nonempty
 malformed records until a guest GET charges for the read and reports
 DecodeError. A failed invocation preserves every byte of the opening.
 The historical reader still requires a decodable original.
 
-An entry whose CNTR declares two to eight scalar record states runs with
+A historical entry whose CNTR declares two to eight scalar record states runs with
 up to eight owner-opened slots. Call `baseline_host::bind_states` after
 `set_contract_address` with one row per opened state, in strictly
 increasing byte order of the logical path (see `src/baseline_host.spec.mkt`

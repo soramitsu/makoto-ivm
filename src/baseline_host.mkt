@@ -3652,7 +3652,7 @@ fn namespace_roots_cover_their_own_separator() {
     assert ra == 2 && rb == 0 && rc == 2 && rd == 2 && re == 0 && rf == 1 && rg == 1 && rh == 0;
 }
 
-/// Open two to eight scalar slots. Each row is a big-endian u16 logical path
+/// Open a group of scalar slots. Each row is a big-endian u16 logical path
 /// length, the path, the embedded record tag, a big-endian u32 record length
 /// and the predecessor record (zero length for absence). Paths must ascend.
 /// A failed bind leaves no slot usable.
@@ -3690,12 +3690,13 @@ fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, curre
     let mut previous = 0usize;
     let mut previous_end = 0usize;
     let mut n = 0usize;
-    let mut starts = [0usize; 8];
-    let mut ends = [0usize; 8];
+    let limit = if current { state_slots::SLOTS } else { 8usize };
+    let mut starts = [0usize; 16];
+    let mut ends = [0usize; 16];
     while at < size
         decreases size - at
     {
-        if n == 8 || size - at < 2 {
+        if n >= limit || size - at < 2 {
             return false;
         }
         let length = (rows[at] as usize) * 256 + rows[at + 1] as usize;
@@ -3816,9 +3817,9 @@ fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, curre
                     k += 1;
                 }
                 if k == a {
-                    slot.under = slot.under | (1u8 << (j as u32));
+                    slot.under = slot.under | (1u16 << (j as u32));
                     if rows[starts[j] + a] == 47 {
-                        slot.nested = slot.nested | (1u8 << (j as u32));
+                        slot.nested = slot.nested | (1u16 << (j as u32));
                     }
                 }
             }
@@ -3832,6 +3833,45 @@ fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, curre
     host.general = slots;
     host.general_phase = GeneralPhase::Bound;
     true
+}
+
+#[test]
+fn current_opening_uses_all_prefix_bits_and_rejects_bad_rebinds() {
+    let address = b"irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut";
+    let scope = iroha_hash::hash_bytes(&address);
+    let mut host = start(16);
+    let named = set_contract_address(&mut host, &address);
+    // The first key is "a", followed by "aa" through "ap".
+    let mut rows = [0u8; 152];
+    rows[1] = 1;
+    rows[2] = 97;
+    rows[3] = 3;
+    let mut i = 0usize;
+    while i < 16
+        decreases 16 - i
+    {
+        let at = 8 + i * 9;
+        rows[at + 1] = 2;
+        rows[at + 2] = 97;
+        rows[at + 3] = 97 + i as u8;
+        rows[at + 4] = 3;
+        i += 1;
+    }
+    let baseline = bind_states(&mut host, scope, &rows, 71);
+    let ninth = bind_states(&mut host, scope, &rows, 80);
+    let full = bind_current_states(&mut host, scope, &rows, 143);
+    let head = state_slots::get(&host.general, 0);
+    let key = b"ao";
+    let tail = iroha_hash::hash_bytes(&key);
+    let index = state_slots::find(&host.general, tail);
+    assert named && baseline && !ninth && full && head.under == 65534 && index == Some(15);
+    let overflow = bind_current_states(&mut host, scope, &rows, 152);
+    let stale = general_count(&host);
+    assert !overflow && stale == 0;
+    rows[137] = 110;
+    let duplicate = bind_current_states(&mut host, scope, &rows, 143);
+    let retained = general_count(&host);
+    assert !duplicate && retained == 0;
 }
 
 // Lowercase hexadecimal text of even, non-zero length.
@@ -3998,7 +4038,7 @@ fn begin_general(host: &mut State, image: &[u8], after_interface: usize) -> Fail
     let mut best = BoolAccess::Unavailable;
     let n = host.general.count;
     let mut i = 0usize;
-    while i < n && i < 8
+    while i < n && i < state_slots::SLOTS
         decreases n - i
     {
         let mut found = false;
@@ -4328,8 +4368,8 @@ pub fn bind_state_prefix(
     if !state_candidates::available(range) {
         return false;
     }
-    let mut seen = 0u8;
-    let mut seen_live = 0u8;
+    let mut seen = 0u16;
+    let mut seen_live = 0u16;
     let mut at = 0usize;
     while at < size
         decreases size - at
@@ -4358,9 +4398,9 @@ pub fn bind_state_prefix(
                     if row_slot.read_denied || item.live != (row_slot.original.size != 0) {
                         return false;
                     }
-                    seen = seen | (1u8 << (j as u32));
+                    seen = seen | (1u16 << (j as u32));
                     if item.live {
-                        seen_live = seen_live | (1u8 << (j as u32));
+                        seen_live = seen_live | (1u16 << (j as u32));
                     }
                 }
             }
@@ -4370,10 +4410,10 @@ pub fn bind_state_prefix(
     }
     // Every live opened slot under this path must appear in the inventory.
     let mut j = 0usize;
-    while j < host.general.count && j < 8
+    while j < host.general.count && j < state_slots::SLOTS
         decreases host.general.count - j
     {
-        let bit = 1u8 << (j as u32);
+        let bit = 1u16 << (j as u32);
         let other_slot = state_slots::get(&host.general, j);
         if (slot.under & bit) != 0
             && other_slot.original.size != 0
@@ -4408,10 +4448,10 @@ fn general_count_of(host: &State, index: usize) -> Option<state_candidates::Coun
     let mut work = base.work;
     let mut total = base.total;
     let mut j = 0usize;
-    while j < host.general.count && j < 8
+    while j < host.general.count && j < state_slots::SLOTS
         decreases host.general.count - j
     {
-        let bit = 1u8 << (j as u32);
+        let bit = 1u16 << (j as u32);
         let other = state_slots::get(&host.general, j);
         if (slot.under & bit) != 0 && other.journal.touched {
             if (slot.seen & bit) == 0 {

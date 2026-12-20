@@ -703,6 +703,8 @@ pub fn scan(
 ///    Rust derives from the cycle bound.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
 /// As bind_states for current C10 openings authenticated by the ledger.
+/// Accept two to sixteen sorted scalar rows. Include every row in
+/// prefix counts and state reservations, even beyond the eighth slot.
 /// The caller must verify presence and every value hash first. Rust
 /// CoreHost (iroha_core smartcontracts/ivm/host.rs, STATE_GET) charges
 /// before checking the declared schema. Preserve a nonempty malformed

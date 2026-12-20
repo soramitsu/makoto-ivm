@@ -23,6 +23,13 @@ pub fn installed(map: &Map) -> bool;
 pub fn select(map: &mut Map, image: &[u8], after_interface: usize) -> bool;
 pub fn name_hash(map: &Map) -> [u8; 32];
 
+/// Append one Boolean-key suffix as slash and lowercase hex of the whole
+/// 88-byte canonical key record. Indices 0 and 1 select ascending physical
+/// order, as in page. The Norito checksum participates in this ordering.
+/// Rust f97cf37652 uses canonical_state_map_path in contract_typed::map_key.
+/// Return the new end, or leave the buffer unchanged on bad index or space.
+pub fn append_key(out: &mut [u8], at: usize, index: usize) -> Option<usize>;
+
 /// Compare the entire supplied cursor with either possible canonical position.
 /// This authenticates framing, instance, map, key schema, value schema and key.
 /// A cursor remains valid after its key disappears. Zero denotes the first page.

@@ -208,6 +208,18 @@ fn record(value: Cell) -> [u8; 88] {
     bytes
 }
 
+pub fn append_key(out: &mut [u8], at: usize, index: usize) -> Option<usize> {
+    if index >= 2 || at > out.len() || out.len() - at < 177 {
+        return None;
+    }
+    let off = record(Cell::Off);
+    let on = record(Cell::On);
+    let current = if (index == 0) == ordered(&off, &on) { off } else { on };
+    out[at] = 47;
+    hex(&mut out, at + 1, &current);
+    Some(at + 177)
+}
+
 pub fn resume(map: &Map, bytes: &[u8], used: usize) -> Option<usize> {
     if map.size == 0 || used > bytes.len() || used > 1024 {
         return None;
@@ -377,4 +389,22 @@ pub fn encode_path(
     hex(&mut text, map.size + 1, &record);
     let used = state_path::encode(&text, 0, map.size + 177, &mut out);
     used
+}
+
+#[test]
+fn boolean_suffix_order_follows_record_bytes_and_checks_space() {
+    let mut buf = [0u8; 355];
+    buf[0] = 98;
+    let first = append_key(&mut buf, 1, 0);
+    let last = append_key(&mut buf, 178, 1);
+    assert first == Some(178) && last == Some(355) && buf[0] == 98;
+    assert buf[1] == 47 && buf[178] == 47;
+    let ascending = state_slots::before(&buf, 2, 178, &buf, 179, 355);
+    let one = key_bit(&buf, 2, 178);
+    let two = key_bit(&buf, 179, 355);
+    assert ascending && one != None && two != None && one != two;
+    let prior = buf;
+    let short = append_key(&mut buf, 179, 0);
+    let invalid = append_key(&mut buf, 0, 2);
+    assert short == None && invalid == None && buf == prior;
 }

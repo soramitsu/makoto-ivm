@@ -2,7 +2,7 @@ use scalar_overlay::Journal;
 use state_record::Record;
 use contract_binding::BoolAccess;
 
-/// General contract State: up to eight owner-opened scalar slots of one
+/// General contract State: up to sixteen owner-opened scalar slots of one
 /// deployed contract. Each slot is identified by the Iroha hash of its
 /// logical path and carries the physical path length (68 + logical bytes),
 /// its declared record tag, the namespace policy and consensus fee key rule
@@ -18,20 +18,21 @@ use contract_binding::BoolAccess;
 /// return commits every touched slot. Any other terminal path restores every
 /// slot to its opening, whatever the position of the failing instruction.
 ///
-/// Bounds, each a local refusal that Rust does not have: at most eight
-/// opened slots and eight declared states (a ninth refuses the opening or
-/// the entry), and at most 1,024 record bytes per slot (state_record): a
-/// larger opening is refused and a larger SET stops with Workspace before
-/// any charge. Rust stores records up to 524,288 bytes.
+/// Rust accepts a ninth scalar, including declarations in reverse order.
+/// Current C10 can bind up to sixteen slots in physical path order. The
+/// historical profile still binds at most eight. Both store up to 1,024
+/// record bytes per slot (state_record). A larger opening is refused and
+/// a larger SET stops with Workspace before any charge. Rust stores
+/// records up to 524,288 bytes.
 ///
 /// Lifting the record bound (design, not implemented). A peer that meets a
 /// stored record above 1,024 bytes for a state it must open cannot run the
 /// invocation and must refuse to certify the block; this is the one local
 /// refusal on input Rust accepts that rerunning cannot cure.
 /// Cost today: each slot holds its opening and its current record inline,
-/// 2 x 1,024 bytes, so 16 KiB for eight slots, plus a 1,063-byte GET
+/// 2 x 1,024 bytes, so 32 KiB for sixteen slots, plus a 1,063-byte GET
 /// envelope, the 1,024-byte key scratch and the 16,439-byte path frame.
-/// Inline 524,288-byte records would need 2 x 8 x 512 KiB = 8 MiB per State
+/// Inline 524,288-byte records would need 2 x 16 x 512 KiB = 16 MiB per State
 /// value and a 524,327-byte GET envelope on the stack, which the checked
 /// build cannot hold. The change: Record keeps (offset, size) into a
 /// caller-owned arena instead of an inline array. The opening is a
@@ -48,7 +49,7 @@ use contract_binding::BoolAccess;
 /// (up to 4,096) are decoded from the path text in place. Gas, check order
 /// and every comparison suite are unchanged; the edge suites at 1,023 to
 /// 1,025 bytes and Rust's 524,288-byte bound need new cases.
-pub const SLOTS: usize = 8;
+pub const SLOTS: usize = 16;
 
 #[derive(Copy)]
 pub struct Slot {
@@ -61,20 +62,20 @@ pub struct Slot {
     pub original: Record,
     pub current: Record,
     pub journal: Journal,
-    /// The World value is a canonical record of another record type. It
-    /// counts as present for writes; GET traps DecodeError while the slot is
+    /// The World value has a different type or malformed framing.
+    /// It counts as present for writes. GET traps DecodeError while the slot is
     /// untouched, as CoreHost does when it decodes the stored value.
     pub foreign: bool,
     /// Opened slots (bit j) whose logical path has this slot's path as a
     /// text prefix, and the subset that continues with a slash.
-    pub under: u8,
-    pub nested: u8,
+    pub under: u16,
+    pub nested: u16,
     /// The complete visible text-prefix inventory of this path for
     /// STATE_COUNT (bind_state_prefix), and which slots of under appear in
     /// it, live or as tombstones, and live.
     pub prefix: state_candidates::Prefix,
-    pub seen: u8,
-    pub seen_live: u8,
+    pub seen: u16,
+    pub seen_live: u16,
     /// A map entry base/<hex key>: base is the hash of the base name and
     /// key_tags the scalar record tags whose canonical record the key is.
     /// For a scalar, base is the hash of the whole path.
@@ -83,7 +84,7 @@ pub struct Slot {
     pub key_tags: u32,
 }
 
-/// Arrays hold scalars only, so the eight slots are separate fields.
+/// Arrays hold scalars only, so the sixteen slots are separate fields.
 #[derive(Copy)]
 pub struct Slots {
     s0: Slot,
@@ -94,14 +95,22 @@ pub struct Slots {
     s5: Slot,
     s6: Slot,
     s7: Slot,
+    s8: Slot,
+    s9: Slot,
+    s10: Slot,
+    s11: Slot,
+    s12: Slot,
+    s13: Slot,
+    s14: Slot,
+    s15: Slot,
     pub count: usize,
     pub bound: bool,
 }
 
 pub fn empty() -> Slots;
-/// Slot index, or an empty slot past the eighth.
+/// Slot index, or an empty slot past the sixteenth.
 pub fn get(slots: &Slots, index: usize) -> Slot;
-/// Replace slot index; an index past the eighth changes nothing.
+/// Replace slot index; an index past the sixteenth changes nothing.
 pub fn put(slots: &mut Slots, index: usize, slot: Slot);
 /// Strict byte-lexicographic order of two ranges, a before b.
 pub fn before(a: &[u8], a0: usize, a1: usize, b: &[u8], b0: usize, b1: usize) -> bool;
