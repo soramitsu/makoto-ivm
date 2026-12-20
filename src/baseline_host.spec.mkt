@@ -68,6 +68,7 @@ pub enum Failure {
     OutOfMemory,
     NoritoInvalid,
     DecodeError,
+    NotImplemented,
     PermissionDenied,
     HostOutputItemsExceeded,
     HostOutputBytesExceeded,
@@ -740,6 +741,23 @@ pub fn retained_output_bytes(host: &State) -> u64;
 /// a member and return a fresh Json pointer. Type and extent checks
 /// precede reservation. Decode, allocation and output errors consume it.
 pub fn json_field(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;
+
+/// Standalone C10 DefaultHost at Rust a1fce15b31. Getters share the typed
+/// option handle, reservations and refunds with json_field. Bind the chain
+/// discriminator before JSON_GET_ACCOUNT_ID. Only the current commitment
+/// form is accepted. The two setters check typed inputs and available gas
+/// before reporting NotImplemented with a 16-gas host charge. Neither
+/// setter decodes the payload, allocates output nor changes any register.
+pub fn json_field_current(
     number: u32,
     args: [u64; 3],
     budget: u64,

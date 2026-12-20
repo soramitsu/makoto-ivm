@@ -47,3 +47,20 @@ pub fn select(
     address: &Address,
     out: &mut [u8],
 ) -> Field;
+
+/// Select a field with the caller's explicit account encoding policy.
+/// Current JSON_GET_ACCOUNT_ID returns a framed 50-byte commitment.
+/// Historical select materializes only the embedded Ed25519 controller.
+pub fn select_for_account_profile(
+    n: u32,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    key: &[u8],
+    name: Span,
+    word: u64,
+    network: u16,
+    address: &Address,
+    out: &mut [u8],
+    current: bool,
+) -> Field;

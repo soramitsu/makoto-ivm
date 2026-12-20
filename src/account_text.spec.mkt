@@ -1,6 +1,6 @@
 /// I105 uses the process chain discriminator in Rust, independently of the
 /// VM's binary chain identifier. The owner must bind that same u16 before
-/// account JSON conversions. Only Single Ed25519 is currently materialized.
+/// account JSON conversions. Historical frame_id handles single Ed25519.
 /// An unclassified address in the right namespace requires the complete
 /// controller decoder. A foreign sentinel cannot be canonical.
 pub enum AddressStatus {
@@ -18,3 +18,13 @@ pub struct Address {
 pub fn empty() -> Address;
 pub fn display(network: u16, key: [u8; 32]) -> Address;
 pub fn frame_id(network: u16, text: &mut [u8], used: usize) -> AddressStatus;
+
+/// Current AccountId commitment at Rust a1fce15b31, specs/account_id_commitment.md
+/// §§2.3–2.4. Require the canonical chain sentinel and minimal I105 digits for
+/// a 50-byte ID, followed by six Bech32m checksum digits for HRP snx. Accept
+/// single, multisig and protocol IDs only through account_commitment::parse.
+/// Replace a valid spelling in place with the 98-byte fixed Norito frame used
+/// by JSON_GET_ACCOUNT_ID. This particular getter returns canonical Norito
+/// per ivm/src/json.rs and the Rust V1, V5 and V7 observations. The 50 ID
+/// bytes follow an eight-byte count in the frame. Invalid input preserves text.
+pub fn frame_commitment(network: u16, text: &mut [u8], used: usize) -> AddressStatus;

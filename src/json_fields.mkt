@@ -167,6 +167,34 @@ pub fn select(
     address: &Address,
     out: &mut [u8],
 ) -> Field {
+    select_for_account_profile(
+        n,
+        &data,
+        first,
+        end,
+        &key,
+        name,
+        word,
+        network,
+        &address,
+        &mut out,
+        false,
+    )
+}
+
+pub fn select_for_account_profile(
+    n: u32,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    key: &[u8],
+    name: Span,
+    word: u64,
+    network: u16,
+    address: &Address,
+    out: &mut [u8],
+    current: bool,
+) -> Field {
     if !handles(n)
         || first > end
         || end - first > if n == GET_JSON { 1048537usize } else { 32768usize }
@@ -251,6 +279,14 @@ pub fn select(
     if n == GET_HEX {
         let v = decode_hex(&mut out, size);
         return v;
+    }
+    if current && n == GET_ACCOUNT {
+        let status = account_text::frame_commitment(network, &mut out, size);
+        return match status {
+            AddressStatus::Ready => pointer(Kind::AccountId, 98),
+            AddressStatus::Deferred => plain(Form::Deferred, 0),
+            _ => plain(Form::Invalid, 0),
+        };
     }
     if n == GET_ACCOUNT {
         let status = account_text::frame_id(network, &mut out, size);

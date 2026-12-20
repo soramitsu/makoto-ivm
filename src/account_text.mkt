@@ -1,4 +1,5 @@
 use bech32_checksum::Variant;
+use payload::Layout;
 pub fn empty() -> Address {
     Address { bytes: [0u8; 156], size: 0, status: AddressStatus::Deferred }
 }
@@ -39,16 +40,17 @@ fn prefix(network: u16, out: &mut [u8]) -> usize {
     }
     n
 }
-// I105 digits 0..57 use the Bitcoin alphabet. Each remaining digit
-// occupies exactly three UTF-8 bytes. Keep the decoder in the model.
+// I105 uses the Bitcoin alphabet for digits 0..57 and three-byte kana for the rest.
+const LATIN: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const KANA: [u8; 141] = b"\xef\xbd\xb2\xef\xbe\x9b\xef\xbe\x8a\xef\xbe\x86\xef\xbe\x8e\xef\xbe\x8d\xef\xbe\x84\xef\xbe\x81\xef\xbe\x98\xef\xbe\x87\xef\xbe\x99\xef\xbd\xa6\xef\xbe\x9c\xef\xbd\xb6\xef\xbe\x96\xef\xbe\x80\xef\xbe\x9a\xef\xbd\xbf\xef\xbe\x82\xef\xbe\x88\xef\xbe\x85\xef\xbe\x97\xef\xbe\x91\xef\xbd\xb3\xe3\x83\xb0\xef\xbe\x89\xef\xbd\xb5\xef\xbd\xb8\xef\xbe\x94\xef\xbe\x8f\xef\xbd\xb9\xef\xbe\x8c\xef\xbd\xba\xef\xbd\xb4\xef\xbe\x83\xef\xbd\xb1\xef\xbd\xbb\xef\xbd\xb7\xef\xbe\x95\xef\xbe\x92\xef\xbe\x90\xef\xbd\xbc\xe3\x83\xb1\xef\xbe\x8b\xef\xbe\x93\xef\xbd\xbe\xef\xbd\xbd";
+
 fn append(out: &mut Address, digit: u8) {
-    let latin = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let kana = b"\xef\xbd\xb2\xef\xbe\x9b\xef\xbe\x8a\xef\xbe\x86\xef\xbe\x8e\xef\xbe\x8d\xef\xbe\x84\xef\xbe\x81\xef\xbe\x98\xef\xbe\x87\xef\xbe\x99\xef\xbd\xa6\xef\xbe\x9c\xef\xbd\xb6\xef\xbe\x96\xef\xbe\x80\xef\xbe\x9a\xef\xbd\xbf\xef\xbe\x82\xef\xbe\x88\xef\xbe\x85\xef\xbe\x97\xef\xbe\x91\xef\xbd\xb3\xe3\x83\xb0\xef\xbe\x89\xef\xbd\xb5\xef\xbd\xb8\xef\xbe\x94\xef\xbe\x8f\xef\xbd\xb9\xef\xbe\x8c\xef\xbd\xba\xef\xbd\xb4\xef\xbe\x83\xef\xbd\xb1\xef\xbd\xbb\xef\xbd\xb7\xef\xbe\x95\xef\xbe\x92\xef\xbe\x90\xef\xbd\xbc\xe3\x83\xb1\xef\xbe\x8b\xef\xbe\x93\xef\xbd\xbe\xef\xbd\xbd";
     if digit < 58 {
-        out.bytes[out.size] = latin[digit as usize];
+        out.bytes[out.size] = LATIN[digit as usize];
         out.size += 1;
     } else {
         let at = out.size;
+        let kana = KANA;
         pointer_transport::copy_literal(&mut out.bytes, &kana, (digit as usize - 58) * 3, at, 3);
         out.size += 3;
     }
@@ -130,4 +132,151 @@ pub fn frame_id(network: u16, text: &mut [u8], used: usize) -> AddressStatus {
     }
     let wrote = authority_account::encode(key, &mut text);
     if wrote == Some(119) { AddressStatus::Ready } else { AddressStatus::Deferred }
+}
+
+fn symbol(text: &[u8], at: usize, used: usize) -> Option<u8> {
+    if at >= used || used > text.len() {
+        return None;
+    }
+    if text[at] < 128 {
+        let mut i = 0usize;
+        while i < LATIN.len()
+            decreases LATIN.len() - i
+        {
+            if LATIN[i] == text[at] {
+                return Some(i as u8);
+            }
+            i += 1;
+        }
+    } else if used - at >= 3 {
+        let mut i = 0usize;
+        while i < 47
+            decreases 47 - i
+        {
+            let k = i * 3;
+            if KANA[k] == text[at] && KANA[k + 1] == text[at + 1] && KANA[k + 2] == text[at + 2] {
+                return Some(58 + i as u8);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn commitment(network: u16, text: &[u8], used: usize) -> Option<[u8; 50]> {
+    let mut sentinel = [0u8; 6];
+    let n = prefix(network, &mut sentinel);
+    if used > text.len() || used < n + 65 || used > n + 198 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        if text[i] != sentinel[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let mut digits = [0u8; 66];
+    let mut count = 0usize;
+    while i < used
+        decreases used - i
+    {
+        if count == digits.len() {
+            return None;
+        }
+        let digit = match symbol(&text, i, used) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        digits[count] = digit;
+        count += 1;
+        i += if digit < 58 { 1usize } else { 3usize };
+    }
+    // Class headers are nonzero. Single and multisig use 59 digits, protocol uses 60.
+    if count < 65 || digits[0] == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 50];
+    i = 0;
+    while i < count - 6
+        decreases count - 6 - i
+    {
+        let mut carry = digits[i] as u32;
+        let mut j = raw.len();
+        while j > 0
+            decreases j
+        {
+            j -= 1;
+            let total = raw[j] as u32 * 105 + carry;
+            raw[j] = total as% u8;
+            carry = total >> 8;
+        }
+        if carry != 0 {
+            return None;
+        }
+        i += 1;
+    }
+    let hrp = b"snx";
+    let checksum = match bech32_checksum::digits(Variant::Bech32m, &hrp, 3, &raw, 50) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    i = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        if digits[count - 6 + i] != checksum[i] {
+            return None;
+        }
+        i += 1;
+    }
+    account_commitment::parse(&raw, 0, 50)
+}
+
+pub fn frame_commitment(network: u16, text: &mut [u8], used: usize) -> AddressStatus {
+    let id = match commitment(network, &text, used) {
+        Some(v) => v,
+        None => {
+            return AddressStatus::Invalid;
+        }
+    };
+    if text.len() < 98 {
+        return AddressStatus::Deferred;
+    }
+    let schema = [96u8, 232, 20, 115, 174, 208, 161, 39, 111, 28, 87, 118, 208, 246, 156, 56];
+    let written = account_commitment::write(&mut text, 40, Layout::Fixed, &id);
+    let sealed = frame::seal_frame(&mut text, &schema, Layout::Fixed, 8, 98);
+    if written == Some(98) && sealed == Some(98) {
+        AddressStatus::Ready
+    } else {
+        AddressStatus::Deferred
+    }
+}
+
+#[test]
+fn rust_v1_current_json_account_requires_sentinel_checksum_and_exact_id_frame() {
+    let mut text = b"soraQ\xef\xbd\xbaK1\xef\xbd\xbdev\xe3\x83\xb0h\xef\xbe\x84\xe3\x83\xb0K\xef\xbd\xb1C\xef\xbe\x80pF\xef\xbe\x8as\xef\xbd\xbeW3m\xe3\x83\xb1SPJ\xef\xbe\x9aq\xef\xbd\xa6\xef\xbe\x96\xef\xbd\xbeB2\xef\xbe\x89\xef\xbd\xbfWe\xef\xbe\x94\xef\xbe\x8ahp\xef\xbe\x92fQq\xef\xbe\x93\xef\xbd\xb7Sc\xef\xbd\xba\xef\xbd\xbd\xef\xbd\xb6d\xef\xbe\x9c\xef\xbe\x96\xef\xbd\xbd\xef\xbe\x87\xef\xbe\x82YQFBX1";
+    let length = text.len();
+    let foreign = frame_commitment(369, &mut text, length);
+    assert foreign == AddressStatus::Invalid;
+    text[length - 1] = 50;
+    let wrong = frame_commitment(753, &mut text, length);
+    assert wrong == AddressStatus::Invalid;
+    text[length - 1] = 49;
+    let ready = frame_commitment(753, &mut text, length);
+    let expected = b"NRT0\x00\x00`\xe8\x14s\xae\xd0\xa1'o\x1cWv\xd0\xf6\x9c8\x00:\x00\x00\x00\x00\x00\x00\x00\xc1\xa9\xf4\x0e\xcfB\xa4\x99\x002\x00\x00\x00\x00\x00\x00\x00\x04\x01\xe8\xe8\x85y<\xf8\xf8\xc9\xb4\x8b,\x06AL\xca\xdc\x8c\xa9I\x0a\xbe/\xady|yn\x01\x04\xe1wSaV\xd6\xa6-\x920\x13\x88,#\x07\xbcHn\x10";
+    assert ready == AddressStatus::Ready;
+    let mut i = 0usize;
+    while i < expected.len()
+        decreases expected.len() - i
+    {
+        assert text[i] == expected[i];
+        i += 1;
+    }
 }

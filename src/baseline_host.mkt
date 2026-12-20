@@ -5078,6 +5078,33 @@ pub fn json_field(
     image: &[u8],
     view: &View,
 ) -> Effect {
+    select_json_field(number, args, budget, &mut host, &space, &mut backing, &image, &view, false)
+}
+
+pub fn json_field_current(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    select_json_field(number, args, budget, &mut host, &space, &mut backing, &image, &view, true)
+}
+
+fn select_json_field(
+    number: u32,
+    args: [u64; 3],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    current: bool,
+) -> Effect {
     if !json_fields::handles(number) {
         return pointer_failure(&mut host, Failure::Unavailable, 0);
     }
@@ -5104,7 +5131,8 @@ pub fn json_field(
         return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
     }
     let account = number == json_fields::SET_ACCOUNT;
-    if (account || number == json_fields::GET_ACCOUNT) && host.account_network > 65535 {
+    if ((!current && account) || number == json_fields::GET_ACCOUNT)
+        && host.account_network > 65535 {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let setter = account || number == json_fields::SET_I64;
@@ -5128,6 +5156,9 @@ pub fn json_field(
     let quote = base + if subtree { 1048537u64 } else { 65536u64 };
     if budget < quote {
         return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    if current && setter {
+        return pointer_failure(&mut host, Failure::NotImplemented, 16);
     }
     let first = authenticate_value(&mut object, args[0], &space, &backing);
     if first != Failure::Clear {
@@ -5168,7 +5199,7 @@ pub fn json_field(
     let start = object.first + 7;
     let mut payload_bytes = [0u8; 33792];
     let selected = if object.literal {
-        let value = json_fields::select(
+        let value = json_fields::select_for_account_profile(
             number,
             &image,
             start,
@@ -5179,10 +5210,11 @@ pub fn json_field(
             network,
             &address,
             &mut payload_bytes,
+            current,
         );
         value
     } else {
-        let value = json_fields::select(
+        let value = json_fields::select_for_account_profile(
             number,
             &backing,
             start,
@@ -5193,6 +5225,7 @@ pub fn json_field(
             network,
             &address,
             &mut payload_bytes,
+            current,
         );
         value
     };
