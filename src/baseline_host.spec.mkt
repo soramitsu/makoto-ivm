@@ -88,7 +88,7 @@ pub enum Failure {
     PointerAbiFault,
     // Local refusals preserve the instruction and never become guest traps;
     // a peer must not commit them. Workspace is a bound of this crate (the
-    // 1,024-byte record bound among them, 903 in the comparisons) and
+    // per-profile record bounds among them, 903 in the comparisons) and
     // Unavailable a call the binding does not admit.
     Workspace,
     Unavailable,
@@ -703,7 +703,10 @@ pub fn scan(
 ///    Rust derives from the cycle bound.
 pub fn bind_states(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize) -> bool;
 /// As bind_states for current C10 openings authenticated by the ledger.
-/// Accept two to sixteen sorted scalar rows. Include every row in
+/// Accept two to sixteen sorted rows with complete KRV1 frames up to
+/// 2,048 bytes. GET charges for the stored frame and publishes it with
+/// the 39-byte TLV envelope. Apply the same frame limit to SET and to
+/// intermediate openings in an atomic batch. Include every row in
 /// prefix counts and state reservations, even beyond the eighth slot.
 /// The caller must verify presence and every value hash first. Rust
 /// CoreHost (iroha_core smartcontracts/ivm/host.rs, STATE_GET) charges

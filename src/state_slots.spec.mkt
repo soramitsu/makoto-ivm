@@ -19,36 +19,18 @@ use contract_binding::BoolAccess;
 /// slot to its opening, whatever the position of the failing instruction.
 ///
 /// Rust accepts a ninth scalar, including declarations in reverse order.
-/// Current C10 can bind up to sixteen slots in physical path order. The
-/// historical profile still binds at most eight. Both store up to 1,024
-/// record bytes per slot (state_record). A larger opening is refused and
-/// a larger SET stops with Workspace before any charge. Rust stores
-/// records up to 524,288 bytes.
+/// Current C10 can bind sixteen slots of up to 2,048 record bytes each.
+/// This includes the KRV1 frame. The Rust multi-large-set guest stores
+/// the same 1,024-byte blob in both slots, each as a 1,154-byte record.
+/// Historical openings retain the eight-slot, 1,024-byte limit. A larger
+/// opening is refused and a larger SET stops with Workspace before mutation.
+/// The 1,024-byte key workspace is independent of the record value.
 ///
-/// Lifting the record bound (design, not implemented). A peer that meets a
-/// stored record above 1,024 bytes for a state it must open cannot run the
-/// invocation and must refuse to certify the block; this is the one local
-/// refusal on input Rust accepts that rerunning cannot cure.
-/// Cost today: each slot holds its opening and its current record inline,
-/// 2 x 1,024 bytes, so 32 KiB for sixteen slots, plus a 1,063-byte GET
-/// envelope, the 1,024-byte key scratch and the 16,439-byte path frame.
-/// Inline 524,288-byte records would need 2 x 16 x 512 KiB = 16 MiB per State
-/// value and a 524,327-byte GET envelope on the stack, which the checked
-/// build cannot hold. The change: Record keeps (offset, size) into a
-/// caller-owned arena instead of an inline array. The opening is a
-/// read-only span of the peer's row buffer (no copy); SET appends the new
-/// record to the arena and never overwrites, so restoring an invocation is
-/// truncating the arena to its mark and committing is publishing the last
-/// span per slot. The arena needs the bytes the invocation writes, which
-/// the retained-output reservation already bounds by the transaction's byte
-/// budget (1,048,576 by default), so about 1 MiB per invocation plus the
-/// opened rows the peer already holds. state_record::decode validates a
-/// span in place (it reads only its input range today), GET publishes from
-/// the arena straight into the guest heap, so the guest heap window rather
-/// than this crate becomes the limit, and map keys above 1,024 bytes
-/// (up to 4,096) are decoded from the path text in place. Gas, check order
-/// and every comparison suite are unchanged; the edge suites at 1,023 to
-/// 1,025 bytes and Rust's 524,288-byte bound need new cases.
+/// Each current slot stores the original and staged frames inline, for
+/// 64 KiB across sixteen slots plus one 2,087-byte GET envelope. Rust
+/// permits 524,288 bytes per record. Wider support needs opening and
+/// staged spans into caller-owned storage, so rollback can discard staged
+/// writes without copying sixteen pairs of half-MiB records on the stack.
 pub const SLOTS: usize = 16;
 
 #[derive(Copy)]
@@ -103,6 +85,7 @@ pub struct Slots {
     s13: Slot,
     s14: Slot,
     s15: Slot,
+    pub record_limit: usize,
     pub count: usize,
     pub bound: bool,
 }

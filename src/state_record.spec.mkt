@@ -1,11 +1,17 @@
 use scalar_overlay::Cell;
 
+/// Size of the complete stored KRV1 frame, including the inner pointer
+/// envelope. Current grouped values can use the full workspace. Scalar
+/// openings and historical groups retain the previous local bound.
+pub const GROUP_BYTES: usize = 2048;
+pub const SCALAR_BYTES: usize = 1024;
+
 /// Original canonical KRV1 bytes for one scalar. Zero length denotes absence.
 /// This workspace covers the complete numeric and Unit domains. String and
 /// byte records above the local bound defer before exposing a result.
 #[derive(Copy)]
 pub struct Record {
-    pub bytes: [u8; 1024],
+    pub bytes: [u8; 2048],
     pub size: usize,
     pub cell: Cell,
 }

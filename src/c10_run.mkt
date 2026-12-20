@@ -154,7 +154,8 @@ pub fn deployed_call(
             v
         }
         None => {
-            if access != BoolAccess::Write
+            if (access == BoolAccess::Read
+                && contract_binding::bool_map(&image, program.directory) == None)
                 || contract_binding::declared_count(&image, program.directory) == 0 {
                 return None;
             }
@@ -211,6 +212,16 @@ pub fn state_failure(machine: &Machine) -> Option<StateFailure> {
 pub fn state_fault_at(machine: &Machine) -> Option<u64> {
     match state_failure(&machine) {
         Some(v) => if v.kind == StateTrap::Host { Some(v.pc) } else { None },
+        None => None,
+    }
+}
+
+pub fn map_reader(image: &[u8], executable: &Executable) -> Option<Span> {
+    if executable.access != BoolAccess::Read || executable.slot.start != executable.slot.end {
+        return None;
+    }
+    match contract_binding::bool_map(&image, executable.program.directory) {
+        Some(v) => Some(v.name),
         None => None,
     }
 }
@@ -686,10 +697,13 @@ fn service(
         && (number == baseline_host::STATE_GET
             || number == baseline_host::STATE_SET
             || number == baseline_host::STATE_DEL);
-    let state_read = (m.access != BoolAccess::Unavailable
-        && (number == baseline_host::STATE_HAS || number == baseline_host::STATE_LEN))
-        || (m.access == BoolAccess::Write && number == baseline_host::STATE_COUNT);
+    let scan = m.access == BoolAccess::Read && number == baseline_host::STATE_SCAN;
+    let state_read = m.access != BoolAccess::Unavailable
+        && (number == baseline_host::STATE_HAS
+            || number == baseline_host::STATE_LEN
+            || number == baseline_host::STATE_COUNT);
     if !state_read
+        && !scan
         && !record_op
         && number != 0xf4
         && !baseline_host::handles(number)
@@ -713,7 +727,21 @@ fn service(
     let d = m.registers[13];
     let e = m.registers[14];
     let f = m.registers[15];
-    let change = if record_op || (state_read && baseline_host::general_bound(&m.host)) {
+    let mut page = [0u64; 3];
+    let change = if scan {
+        let args = [arg, b, c, d, e, f];
+        let read = baseline_host::scan(
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+            &mut page,
+        );
+        read
+    } else if record_op || (state_read && baseline_host::general_bound(&m.host)) {
         let changed = baseline_host::record_call(
             number,
             arg,
@@ -911,7 +939,11 @@ fn service(
     }
     if change.write_register {
         m.registers[10] = change.value;
-        if state_read && number == baseline_host::STATE_LEN {
+        if scan {
+            m.registers[11] = page[0];
+            m.registers[12] = page[1];
+            m.registers[13] = page[2];
+        } else if state_read && number == baseline_host::STATE_LEN {
             m.registers[11] = if baseline_host::scalar_present(&m.host) { 1u64 } else { 0u64 };
         } else if baseline_host::int_constructor(number)
             || baseline_host::int_narrowing(number)
@@ -1080,7 +1112,13 @@ pub fn run(
         return machine.terminal;
     }
     if machine.access != BoolAccess::Unavailable {
-        if baseline_host::general_bound(&machine.host) {
+        let after = machine.program.directory;
+        if machine.access == BoolAccess::Read && contract_binding::bool_map(&image, after) != None {
+            let prepared = baseline_host::prepare_map(&mut machine.host, &image, after);
+            if !prepared {
+                return Stop::Unavailable;
+            }
+        } else if baseline_host::general_bound(&machine.host) {
             if machine.access != BoolAccess::Write
                 || contract_binding::declared_count(&image, machine.program.directory) == 0 {
                 return Stop::Unavailable;

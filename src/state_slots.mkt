@@ -42,6 +42,7 @@ pub fn empty() -> Slots {
         s13: s,
         s14: s,
         s15: s,
+        record_limit: state_record::SCALAR_BYTES,
         count: 0,
         bound: false,
     }

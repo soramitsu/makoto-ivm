@@ -24,7 +24,7 @@ const SCHEMA_TYPE: [u8; 16] = [
 ];
 
 pub fn empty() -> Record {
-    Record { bytes: [0u8; 1024], size: 0, cell: Cell::Missing }
+    Record { bytes: [0u8; 2048], size: 0, cell: Cell::Missing }
 }
 
 pub fn schema_hash(tag: u8) -> [u8; 32] {
@@ -96,7 +96,7 @@ pub fn decode(tag: u8, input: &[u8], start: usize, end: usize, out: &mut Record)
         || start > end
         || end > input.len()
         || end - start < 87
-        || end - start > 1024 {
+        || end - start > GROUP_BYTES {
         return Check::DecodeError;
     }
     let mut record = empty();
@@ -157,4 +157,57 @@ pub fn decode(tag: u8, input: &[u8], start: usize, end: usize, out: &mut Record)
     out.size = record.size;
     out.cell = cell;
     Check::Valid
+}
+
+#[test]
+fn grouped_bytes_limit_includes_the_frame_and_the_pointer() {
+    // A KRV1 Bytes value has 91 frame bytes and a 39-byte TLV overhead.
+    let data = [42u8; 1919];
+    let mut atom = [0u8; 1958];
+    let mut bytes = [0u8; 2049];
+    let magic = b"KRV1";
+    let hash = schema_hash(5);
+    copy_literal(&mut bytes, &magic, 0, 48, 4);
+    copy_literal(&mut bytes, &hash, 0, 52, 32);
+    bytes[84] = 1;
+    bytes[86] = 2;
+    let id = RECORD_TYPE;
+    let mut record = empty();
+    let mut n = 2048usize;
+    while n < 2050
+        decreases 2050 - n
+    {
+        let payload = n - 130;
+        let encoded = pointer_abi::encode(Kind::Blob, &data, payload, &mut atom);
+        let length = n - 91;
+        assert encoded == Some(length);
+        let vector_size = byteorder::write_uint(
+            &mut bytes,
+            40,
+            n,
+            8,
+            Endian::Little,
+            (n - 48) as u64,
+        );
+        let pointer_size = byteorder::write_uint(
+            &mut bytes,
+            87,
+            n,
+            4,
+            Endian::Little,
+            (n - 91) as u64,
+        );
+        assert vector_size && pointer_size;
+        copy_literal(&mut bytes, &atom, 0, 91, n - 91);
+        let sealed = frame::seal_frame(&mut bytes, &id, Layout::Fixed, 8, n);
+        assert sealed == Some(n);
+        let parsed = decode(5, &bytes, 0, n, &mut record);
+        if n == 2048 {
+            assert parsed == Check::Valid;
+        } else {
+            assert parsed == Check::DecodeError;
+        }
+        assert record.size == 2048 && record.bytes[98] == 42;
+        n += 1;
+    }
 }

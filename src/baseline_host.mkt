@@ -3402,7 +3402,9 @@ pub fn bind_record(host: &mut State, tag: u8, data: &[u8], start: usize, end: us
     }
     let mut record = state_record::empty();
     let value = if host.state_present {
-        if !host.state_length_known || host.state_length != end - start {
+        if !host.state_length_known
+            || host.state_length != end - start
+            || end - start > state_record::SCALAR_BYTES {
             return false;
         }
         let parsed = state_record::decode(tag, &data, start, end, &mut record);
@@ -3686,6 +3688,9 @@ fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, curre
         return false;
     }
     let mut slots = state_slots::empty();
+    if current {
+        slots.record_limit = state_record::GROUP_BYTES;
+    }
     let mut at = 0usize;
     let mut previous = 0usize;
     let mut previous_end = 0usize;
@@ -3725,7 +3730,7 @@ fn bind_group(host: &mut State, scope: [u8; 32], rows: &[u8], size: usize, curre
         let cell = if record_size == 0 {
             Cell::Missing
         } else {
-            if record_size > record.bytes.len() {
+            if record_size > slots.record_limit {
                 return false;
             }
             let parsed = state_record::decode(tag, &rows, data, data + record_size, &mut record);
@@ -4104,7 +4109,7 @@ fn load_slot(
     if opened.foreign && !opened.journal.touched {
         return pointer_failure(&mut host, Failure::DecodeError, budget);
     }
-    let mut output = [0u8; 1063];
+    let mut output = [0u8; 2087];
     let n = pointer_abi::encode(Kind::NoritoBytes, &record.bytes, record.size, &mut output);
     let length = match n {
         Some(v) => v,
@@ -4278,7 +4283,7 @@ fn general_call(
         if (slot.tag == 3 && data.length != 88) || (slot.tag == 20 && data.length != 87) {
             return pointer_failure(&mut host, Failure::DecodeError, cost);
         }
-        if data.length > record.bytes.len() {
+        if data.length > host.general.record_limit {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
         let start = data.first + 7;
@@ -4645,7 +4650,7 @@ pub fn record_call(
             || (host.record_tag == 20 && data.length != 87) {
             return pointer_failure(&mut host, Failure::DecodeError, cost);
         }
-        if data.length > record.bytes.len() {
+        if data.length > state_record::SCALAR_BYTES {
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
         let start = data.first + 7;

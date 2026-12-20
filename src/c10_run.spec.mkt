@@ -118,6 +118,14 @@ pub fn deployed_call(
 /// present key needs its authenticated payload length.
 pub fn state_slot(executable: &Executable) -> Option<Span>;
 
+/// Name of the read-only Boolean-key map. Bind its complete authenticated
+/// prefix with baseline_host::bind_bool_map, including lexical neighbours.
+/// STATE_COUNT pays for each examined position. STATE_SCAN returns the
+/// page pointer, continuation pointer or zero, live count and work count
+/// in r10 through r13. Resume against the same scope and schema until
+/// the continuation is zero (Iroha f97cf37652 contract_typed scan).
+pub fn map_reader(image: &[u8], executable: &Executable) -> Option<Span>;
+
 /// A writer with multiple scalars or a Boolean-key map returns the end
 /// of the signed interface. Use bind_current_states to open every physical
 /// row, including both map keys in ascending path order, before running.
