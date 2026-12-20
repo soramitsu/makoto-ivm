@@ -1,6 +1,7 @@
 use byteorder::Endian;
 use contract_binding::Arguments;
 use argument_record::Plan;
+use payload::Span;
 use program_header::Profile;
 use baseline_memory::Fault;
 use baseline_host::Failure;
@@ -39,6 +40,7 @@ pub struct Machine {
     trace_override: u64,
     terminal: Stop,
     protected: bool,
+    state_reader: bool,
     result_pointer: u64,
     initialized: bool,
     entered: bool,
@@ -58,6 +60,7 @@ pub struct Executable {
     program: Program,
     profile: Profile,
     protected: bool,
+    slot: Span,
     prepared: bool,
     plan: Plan,
 }
@@ -83,6 +86,29 @@ pub fn public_call(
     selector: &[u8],
     selector_size: usize,
 ) -> Option<Executable>;
+
+/// In addition to public_call, accept a Kotoage returning Unit with a
+/// single declared Bool and only the STATE_HAS and STATE_LEN host calls.
+/// The ledger owner must authenticate the deployed contract and open
+/// the declared slot against the trusted parent World before execution.
+/// The standalone worker cannot supply this access.
+pub fn deployed_call(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable>;
+
+/// The signed logical name in the original image, if the entry needs
+/// a World binding. Bind the canonical address and exact scalar on the
+/// fresh machine before run, including for a proved missing key. A
+/// present key needs its authenticated payload length.
+pub fn state_slot(executable: &Executable) -> Option<Span>;
 
 /// Admit a signed single-entry, no-argument, no-effect Unit call as specified
 /// by c10_admission::unit. The caller supplies an independently trusted signer

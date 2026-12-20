@@ -7,6 +7,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
             program: v,
             profile: profile,
             protected: false,
+            slot: Span { start: 0, end: 0 },
             prepared: true,
             plan: argument_record::empty(),
         }),
@@ -78,9 +79,77 @@ pub fn public_call(
         program: program,
         profile: Profile::C10AbiV1,
         protected: true,
+        slot: Span { start: 0, end: 0 },
         prepared: program.argument_words == 0,
         plan: argument_record::empty(),
     })
+}
+
+pub fn deployed_call(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    let pure = public_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    );
+    if pure != None {
+        return pure;
+    }
+    let program = match c10_admission::state_reader(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let slot = match contract_binding::scalar_name(&image, program.directory) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if slot.start >= slot.end
+        || program.argument_words != 0
+        || program.int_result
+        || program.bool_result {
+        return None;
+    }
+    Some(Executable {
+        program: program,
+        profile: Profile::C10AbiV1,
+        protected: true,
+        slot: slot,
+        prepared: true,
+        plan: argument_record::empty(),
+    })
+}
+
+pub fn state_slot(executable: &Executable) -> Option<Span> {
+    if executable.slot.start < executable.slot.end { Some(executable.slot) } else { None }
 }
 
 pub fn unit(
@@ -292,6 +361,7 @@ pub fn start(
         trace_override: trace_override,
         terminal: Stop::SliceComplete,
         protected: executable.protected,
+        state_reader: executable.slot.start < executable.slot.end,
         result_pointer: 0,
         initialized: false,
         entered: false,
@@ -525,7 +595,10 @@ fn service(
         m.pc += 4;
         return None;
     }
-    if number != 0xf4
+    let state_read = m.state_reader
+        && (number == baseline_host::STATE_HAS || number == baseline_host::STATE_LEN);
+    if !state_read
+        && number != 0xf4
         && !baseline_host::handles(number)
         && !baseline_host::int_constructor(number)
         && !digest_syscall::handles(number)
@@ -547,7 +620,19 @@ fn service(
     let d = m.registers[13];
     let e = m.registers[14];
     let f = m.registers[15];
-    let change = if number == 0xf4 {
+    let change = if state_read {
+        let read = baseline_host::read_scalar(
+            number,
+            arg,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        read
+    } else if number == 0xf4 {
         if m.protected || m.program.mode != 0 {
             return Some(Stop::Unavailable);
         }
@@ -720,7 +805,9 @@ fn service(
     }
     if change.write_register {
         m.registers[10] = change.value;
-        if baseline_host::int_constructor(number)
+        if state_read && number == baseline_host::STATE_LEN {
+            m.registers[11] = if baseline_host::scalar_present(&m.host) { 1u64 } else { 0u64 };
+        } else if baseline_host::int_constructor(number)
             || baseline_host::int_narrowing(number)
             || baseline_host::int_arithmetic(number)
             || (scaled_call::handles(number) && !scaled_call::comparison(number)) {
@@ -885,6 +972,11 @@ pub fn run(
 ) -> Stop {
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
+    }
+    if machine.state_reader
+        && (!baseline_host::bound_scalar(&machine.host, &image, machine.program.directory)
+            || !baseline_host::has_scalar_length(&machine.host)) {
+        return Stop::Unavailable;
     }
     if machine.pending {
         let bytes = 8 * machine.program.argument_words;
@@ -1142,4 +1234,89 @@ fn the_second_argument_is_read_only_and_the_result_table_is_disjoint() {
     let ready = run(&image, &mut m, &mut backing, &mut output, 0);
     assert ready == Stop::SliceComplete && !m.pending;
     assert backing[0] == 0 && backing[8] == 1 && backing[15] == 0 && backing[16] == 7;
+}
+
+// Rust StateProbe at 431517d743. Admission has separate signed cases.
+// Exercise the complete guest path so both result registers are observable.
+fn probe_state(present: bool, length: Option<usize>, gas: u64, expected: Stop) {
+    let image = b"IVM\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01SpOS\xd8\xca^\xef!\x07\x7f?g\x8b\x89\xdc\xd3\xd2H\xa7\xad%\xeb^3QGC\xdc\xd7,\xa5CNTRr\x01\x00\x00NRT0\x00\x00Bx\xc4\x14\x19}h\xd9\xcb\xb2\xda\xde\xa7@#\x87\x00J\x01\x00\x00\x00\x00\x00\x00V'Z\xd1)\x1a|&\x02\x0b\x0aStateProbe\x10\x0fworld-read-test SpOS\xd8\xca^\xef!\x07\x7f?g\x8b\x89\xdc\xd3\xd2H\xa7\xad%\xeb^3QGC\xdc\xd7,\xa5\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00z\x01\x00\x00\x00\x00\x00\x00\x00q\x04\x03run\x04\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x01\x03\x02()\x10\x01\x0e\x0d\x01\x00\x00\x00\x00\x00\x00\x00\x04\x06\x00\x00\x00\x04\x00\x00\x00\x00\x17\x01\x00\x00\x00\x00\x00\x00\x00\x0e\x0dstate:balance\x08\x00\x00\x00\x00\x00\x00\x00\x00\x03\x01\x01\x01\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x002\x01\x00\x00\x00\x00\x00\x00\x00)\x08\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x0cCS1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0dCS1\x00\x01\x00\x00\x00\x00\x00\x00\x00\x06\x1c\x01\x00\x00\x00\x00\x00\x00\x00\x13\x08\x07balance\x09\x01\x00\x00\x00\x00\x00\x00\x00\x03\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00LTLB\x01\x00\x00\x00\x03\x00\x00\x00W\x00\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00\x00\x09\x01\x00\x00\x000NRT0\x00\x00\xfen\x03\xef\xc4I\x0c\x1f\xa4m\x81\x00\xce\xef\x89\x9d\x00\x08\x00\x00\x00\x00\x00\x00\x00g\xe8\xde@k'\xc4\xbc\x02\x07balancei\xef\x0a\x84\xf5\xc3\xbep\xe4\x8e\xc8\x0d\x8f\xe2s\xc0k\x15|\xb9b_d\xbc\xf5/u\xb5s\x02\x8c=\x00\x00\x00\x00\x00P41\x00\x01`\x00\x80* \x00\x00P42\x00\x01`\x00\x802 \x00\xc0: \x00\x00\x031\x00\x00S \x01\x00X \x00@\x00H";
+    let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
+    let slot = match contract_binding::scalar_name(&image, 426) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let program = Program {
+        header: 48,
+        first: 492,
+        entry_pc: 492,
+        frame_bytes: 0,
+        argument_words: 0,
+        schema_start: 0,
+        schema_end: 0,
+        bool_result: false,
+        int_result: false,
+        end: 536,
+        cycles: 0,
+        mode: 0,
+        count: 1,
+        directory: 426,
+        data_end: 537,
+    };
+    let executable = Executable {
+        program: program,
+        profile: Profile::C10AbiV1,
+        protected: true,
+        slot: slot,
+        prepared: true,
+        plan: argument_record::empty(),
+    };
+    let initial = [0u64; 32];
+    let mut machine = start(executable, gas, 0, &initial);
+    // Only the result word is memory-backed in this guest. Map its
+    // aligned window, keeping the normal heap and stack address ranges.
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x100000, 16);
+    assert mapped;
+    let mut backing = [0u8; 16];
+    let mut published = [0u8; 0];
+    let missing = run(&image, &mut machine, &mut backing, &mut published, 12);
+    assert missing == Stop::Unavailable && machine.cycles == 0;
+    let scope = iroha_hash::hash_bytes(&address);
+    let installed = baseline_host::set_contract_address(&mut machine.host, &address);
+    let bound = baseline_host::bind_scalar(
+        &mut machine.host,
+        scope,
+        &image,
+        slot.start,
+        slot.end,
+        present,
+        length,
+    );
+    assert installed && bound;
+    let stop = run(&image, &mut machine, &mut backing, &mut published, 12);
+    assert stop == expected;
+    if stop == Stop::Halted {
+        let bit = if present { 1u64 } else { 0u64 };
+        let bytes = match length {
+            Some(v) => v as u64,
+            None => 0u64,
+        };
+        assert machine.registers[5] == bit && machine.registers[6] == bytes;
+        assert machine.registers[7] == bit && machine.gas == gas - 168;
+    } else if stop == Stop::OutOfGas {
+        let at = exhausted_at(&machine);
+        assert at == Some(16) && machine.gas == gas - 86;
+    }
+}
+
+#[test]
+fn signed_state_queries_keep_presence_separate_from_length() {
+    probe_state(false, None, 1000, Stop::Halted);
+    probe_state(true, Some(0), 1000, Stop::Halted);
+    probe_state(true, Some(88), 1000, Stop::Halted);
+    probe_state(true, None, 1000, Stop::Unavailable);
+    probe_state(false, None, 100, Stop::OutOfGas);
 }
