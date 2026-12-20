@@ -74,7 +74,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
 
 /// Authenticate the single public callable using the image's signed type.
 /// Supports no-argument Unit, zero-argument Bool and one to sixteen
-/// public Bool or Int inputs with a Bool or Int result. A View is valid
+/// public Bool or Int inputs with a Unit, Bool or Int result. A View is valid
 /// here for standalone execution. The transaction caller must
 /// separately enforce the Kotoage entry kind and the World authorization.
 /// Bind a required record with prepare before starting the invocation.
@@ -152,6 +152,8 @@ pub struct StateFailure {
 /// A signed state call reports ABORT after retiring the syscall. A failed
 /// return keeps its own PC. The executor distinguishes an invalid Unit
 /// word from an unwritten result. An exhausted trace stops before fetch.
+/// A stateless parameterized Unit call also reports a nonzero result
+/// word as DecodeError at the return instruction (Iroha f97cf37652).
 /// A local deferral carries no paid execution fault.
 pub fn state_failure(machine: &Machine) -> Option<StateFailure>;
 
@@ -159,8 +161,8 @@ pub fn state_failure(machine: &Machine) -> Option<StateFailure>;
 /// state access. Local resource and opening failures remain unavailable.
 pub fn state_fault_at(machine: &Machine) -> Option<u64>;
 
-/// Admit a signed single-entry, no-argument, no-effect Unit call as specified
-/// by c10_admission::unit. The caller supplies an independently trusted signer
+/// Admit a signed stateless Unit call, optionally with up to sixteen
+/// typed arguments as in c10_admission::public_call. The caller supplies an independently trusted signer
 /// and code hash. The selector chooses the root PC, never the HALT sentinel.
 pub fn unit(
     image: &[u8],
@@ -226,6 +228,8 @@ pub fn returned_int(machine: &Machine) -> Option<Integer>;
 /// be canonical, must match that schema, and must fit the preparation bound.
 /// Rust checks an extra record-sized allowance and debits only the exact fee.
 pub fn needs_record(executable: Executable) -> bool;
+/// Original compact schema coordinates for signed review verification.
+pub fn argument_schema(executable: &Executable) -> Arguments;
 pub fn prepare(
     executable: &mut Executable,
     image: &[u8],

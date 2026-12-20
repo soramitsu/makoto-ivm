@@ -73,8 +73,7 @@ pub fn public_call(
         }
     };
     if program.argument_words > 16
-        || (program.int_result && (program.bool_result || program.argument_words == 0))
-        || (!program.int_result && !program.bool_result && program.argument_words != 0) {
+        || (program.int_result && (program.bool_result || program.argument_words == 0)) {
         return None;
     }
     Some(Executable {
@@ -181,7 +180,12 @@ pub fn writes_state(executable: &Executable) -> bool {
 }
 
 pub fn state_failure(machine: &Machine) -> Option<StateFailure> {
-    if machine.access == BoolAccess::Unavailable {
+    if machine.access == BoolAccess::Unavailable
+        && !(machine.protected
+            && machine.program.argument_words != 0
+            && !machine.program.bool_result
+            && !machine.program.int_result
+            && machine.terminal == Stop::InvalidResult) {
         return None;
     }
     let kind = match machine.terminal {
@@ -288,6 +292,14 @@ pub fn needs_record(executable: Executable) -> bool {
     executable.protected && executable.program.argument_words != 0
 }
 
+pub fn argument_schema(executable: &Executable) -> Arguments {
+    Arguments {
+        start: executable.program.schema_start,
+        end: executable.program.schema_end,
+        words: executable.program.argument_words,
+    }
+}
+
 pub fn prepare(
     executable: &mut Executable,
     image: &[u8],
@@ -298,11 +310,7 @@ pub fn prepare(
     if !executable.protected || executable.program.argument_words == 0 || executable.prepared {
         return false;
     }
-    let args = Arguments {
-        start: executable.program.schema_start,
-        end: executable.program.schema_end,
-        words: executable.program.argument_words,
-    };
+    let args = argument_schema(&executable);
     let plan = match argument_record::prepare(&image, &args, &record, used, gas) {
         Some(v) => v,
         None => {
