@@ -1097,9 +1097,26 @@ fn padding_shortfall_records_the_trace_bound_without_consuming_leftover_gas() {
 }
 
 pub fn exhausted_at(machine: &Machine) -> Option<u64> {
+    if machine.terminal != Stop::OutOfGas {
+        return None;
+    }
+    execution_position(&machine)
+}
+
+pub fn numeric_at(machine: &Machine) -> Option<u64> {
+    if machine.terminal != Stop::HostFault
+        || machine.host.fault != Failure::NumericFault
+        || machine.host.staged.recovered
+        || machine.host.staged.fault_tag < 1
+        || machine.host.staged.fault_tag > 13 {
+        return None;
+    }
+    execution_position(&machine)
+}
+
+fn execution_position(machine: &Machine) -> Option<u64> {
     if !machine.protected
         || !machine.entered
-        || machine.terminal != Stop::OutOfGas
         || machine.pc < machine.program.first as u64
         || machine.pc >= machine.program.end as u64 {
         return None;

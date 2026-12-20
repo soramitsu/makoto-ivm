@@ -203,3 +203,8 @@ pub fn run(
 /// ivm.rs, begin_root_call and the following fault_position assignment.
 /// Never label a frame setup refusal or a local resource limit as Execute.
 pub fn exhausted_at(machine: &Machine) -> Option<u64>;
+
+/// A nonrecoverable NumericFaultV1 retains the faulting SCALL's offset
+/// relative to the code section. Retain its typed tag separately from the
+/// worker status. A successful Status-mode call cannot produce this trap.
+pub fn numeric_at(machine: &Machine) -> Option<u64>;
