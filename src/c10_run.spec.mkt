@@ -72,7 +72,8 @@ pub struct Executable {
 pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
 
 /// Authenticate the single public callable using the image's signed type.
-/// Supports no-argument Unit and zero- or one-argument Bool results. A View
+/// Supports no-argument Unit, zero- or one-argument Bool, or one Int
+/// argument and an Int result. A View
 /// is valid here for standalone execution. The transaction caller must
 /// separately enforce the Kotoage entry kind and the World authorization.
 /// Bind a required record with prepare before starting the invocation.

@@ -18,34 +18,6 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
     }
 }
 
-pub fn public_call(
-    image: &[u8],
-    used: usize,
-    manifest: &[u8],
-    signed_bytes: usize,
-    signer: &[u8; 32],
-    signature: &[u8; 64],
-    registered: &[u8; 32],
-    selector: &[u8],
-    selector_size: usize,
-) -> Option<Executable> {
-    let accepted = admit_call(
-        &image,
-        used,
-        &manifest,
-        signed_bytes,
-        &signer,
-        &signature,
-        &registered,
-        &selector,
-        selector_size,
-    );
-    match accepted {
-        Some(v) => if v.program.int_result { None } else { Some(v) },
-        None => None,
-    }
-}
-
 pub fn integer(
     image: &[u8],
     used: usize,
@@ -57,7 +29,7 @@ pub fn integer(
     selector: &[u8],
     selector_size: usize,
 ) -> Option<Executable> {
-    let accepted = admit_call(
+    let accepted = public_call(
         &image,
         used,
         &manifest,
@@ -74,7 +46,7 @@ pub fn integer(
     }
 }
 
-fn admit_call(
+pub fn public_call(
     image: &[u8],
     used: usize,
     manifest: &[u8],
@@ -141,7 +113,7 @@ pub fn unit(
         &selector,
         selector_size,
     ) {
-        Some(v) => if !v.program.bool_result { Some(v) } else { None },
+        Some(v) => if !v.program.bool_result && !v.program.int_result { Some(v) } else { None },
         None => None,
     }
 }
