@@ -205,6 +205,13 @@ pub fn state_fault_at(machine: &Machine) -> Option<u64> {
     }
 }
 
+pub fn state_tag(image: &[u8], executable: &Executable) -> Option<u8> {
+    if executable.access == BoolAccess::Unavailable {
+        return None;
+    }
+    contract_binding::scalar_tag(&image, executable.program.directory)
+}
+
 pub fn state_slot(executable: &Executable) -> Option<Span> {
     if executable.slot.start < executable.slot.end { Some(executable.slot) } else { None }
 }
