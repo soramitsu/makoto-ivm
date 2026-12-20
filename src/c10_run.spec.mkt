@@ -92,7 +92,10 @@ pub fn public_call(
 
 /// In addition to public_call, accept a Kotoage returning Unit with a
 /// single declared Bool. Reads use STATE_HAS and STATE_LEN. A signed
-/// writer may also call STATE_GET, STATE_SET and STATE_DEL.
+/// writer may also call STATE_GET, STATE_SET, STATE_DEL and STATE_COUNT.
+/// COUNT requires bind_scalar_prefix with a complete authenticated range.
+/// It observes staged changes and charges for each examined key, including
+/// a deletion. An incomplete range leaves the call unretired.
 /// The ledger owner must authenticate the deployed contract and open
 /// the declared slot against the trusted parent World before execution.
 /// The standalone worker cannot supply this access.

@@ -633,8 +633,9 @@ fn service(
         && (number == baseline_host::STATE_GET
             || number == baseline_host::STATE_SET
             || number == baseline_host::STATE_DEL);
-    let state_read = m.access != BoolAccess::Unavailable
-        && (number == baseline_host::STATE_HAS || number == baseline_host::STATE_LEN);
+    let state_read = (m.access != BoolAccess::Unavailable
+        && (number == baseline_host::STATE_HAS || number == baseline_host::STATE_LEN))
+        || (m.access == BoolAccess::Write && number == baseline_host::STATE_COUNT);
     if !state_read
         && !record_op
         && number != 0xf4
