@@ -40,7 +40,9 @@ pub fn start(heap_ceiling: usize) -> State {
         balance: balance_read::empty(),
         transfer_definition: [0u8; 16],
         transfer_recipient: [0u8; 50],
-        transfer_amount: quantity::zero(),
+        transfer_used: 0,
+        transfer_magnitudes: [0u8; 2048],
+        transfer_scales: [0u8; 32],
         registration_owner: false,
         queue: ledger_effects::start(false),
         retained: host_output::start(4096, 8388608),
@@ -161,7 +163,7 @@ fn invalidate_current_identity(host: &mut State) {
     host.current_identity = false;
     host.transfer_definition = [0u8; 16];
     host.transfer_recipient = [0u8; 50];
-    host.transfer_amount = quantity::zero();
+    host.transfer_used = 0;
     if host.balance.current {
         host.balance = balance_read::empty();
     }
@@ -3583,7 +3585,7 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     host.transfer_definition = [0u8; 16];
     if !returned {
         host.transfer_recipient = [0u8; 50];
-        host.transfer_amount = quantity::zero();
+        host.transfer_used = 0;
         host.queue = ledger_effects::start(false);
         host.retained = host_output::start(host.retained.max_items, host.retained.max_bytes);
     }
@@ -5915,7 +5917,7 @@ pub fn register_account(
 }
 
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
-    if host.transfer_recipient != [0u8; 50] {
+    if host.transfer_used != 0 {
         return false;
     }
     host.transfer_definition = [0u8; 16];
@@ -5930,15 +5932,36 @@ pub fn current_transfer_bound(host: &State) -> bool {
     host.current_identity && host.transfer_definition != [0u8; 16]
 }
 
-pub fn current_transfer(host: &State) -> Option<quantity::Quantity> {
-    if host.transfer_definition == [0u8; 16] && host.transfer_recipient != [0u8; 50] {
-        return Some(host.transfer_amount);
+pub fn transfer_count(host: &State) -> usize {
+    if host.transfer_definition == [0u8; 16] && host.transfer_used <= 32 {
+        host.transfer_used
+    } else {
+        0
     }
-    None
+}
+
+pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity> {
+    if index >= transfer_count(&host) {
+        return None;
+    }
+    let mut amount = quantity::zero();
+    pointer_transport::copy_literal(
+        &mut amount.magnitude,
+        &host.transfer_magnitudes,
+        index * 64,
+        0,
+        64,
+    );
+    amount.scale = host.transfer_scales[index] as u32;
+    Some(amount)
+}
+
+pub fn current_transfer(host: &State) -> Option<quantity::Quantity> {
+    if transfer_count(&host) == 1 { transfer_at(&host, 0) } else { None }
 }
 
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]> {
-    if current_transfer(&host) != None { Some(host.transfer_recipient) } else { None }
+    if transfer_count(&host) > 0 { Some(host.transfer_recipient) } else { None }
 }
 
 pub fn transfer_scoped(
@@ -6062,21 +6085,41 @@ pub fn transfer_scoped(
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
+    queue_transfer(&mut host, recipient, amount, bytes, quote)
+}
+
+fn queue_transfer(
+    host: &mut State,
+    recipient: [u8; 50],
+    amount: quantity::Quantity,
+    bytes: u64,
+    quote: u64,
+) -> Effect {
     if bytes > host.retained.max_bytes - host.retained.bytes {
         return pointer_failure(&mut host, Failure::HostOutputBytesExceeded, quote);
     }
     if host.retained.items >= host.retained.max_items {
         return pointer_failure(&mut host, Failure::HostOutputItemsExceeded, quote);
     }
-    if host.transfer_recipient != [0u8; 50] {
+    let at = host.transfer_used;
+    if at >= 32 || (at != 0 && host.transfer_recipient != recipient) || amount == quantity::zero() {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let reserved = reserve_output(&mut host.retained, 1, 0, bytes);
     if reserved != Decision::Accepted {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
+    // Copy each validated value now. Later guest writes can reuse its pointer.
     host.transfer_recipient = recipient;
-    host.transfer_amount = amount;
+    pointer_transport::copy_literal(
+        &mut host.transfer_magnitudes,
+        &amount.magnitude,
+        0,
+        at * 64,
+        64,
+    );
+    host.transfer_scales[at] = amount.scale as u8;
+    host.transfer_used = at + 1;
     effect(quote, true, 0)
 }
 
@@ -7036,4 +7079,56 @@ fn current_contract_identity_prices_the_actual_payload_and_invalidates_on_rebind
     let reset = set_contract_address(&mut host, &address);
     let valid = has_current_identity(&host);
     assert reset && !valid;
+}
+
+#[test]
+fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
+    let mut host = start(0);
+    host.transfer_definition = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let mut recipient = [0u8; 50];
+    recipient[0] = 4;
+    recipient[1] = 1;
+    let mut amount = quantity::from_u64(17);
+    let mut i = 0usize;
+    while i < 32
+        decreases 32 - i
+    {
+        amount.scale = (i % 29) as u32;
+        let paid = queue_transfer(&mut host, recipient, amount, 305, 180);
+        assert paid.charge == 180 && paid.write_register && paid.value == 0;
+        i += 1;
+    }
+    let pending = transfer_count(&host);
+    let hidden = transfer_at(&host, 31);
+    assert pending == 0 && hidden == None && host.retained.items == 32;
+    host.retained.max_items = 32;
+    host.retained.max_bytes = 32 * 305 + 304;
+    let bytes = queue_transfer(&mut host, recipient, amount, 305, 180);
+    assert bytes.charge == 180 && host.fault == Failure::HostOutputBytesExceeded;
+    host.retained.max_bytes += 1;
+    let items = queue_transfer(&mut host, recipient, amount, 305, 180);
+    assert items.charge == 180 && host.fault == Failure::HostOutputItemsExceeded;
+    host.retained.max_items = 33;
+    let extra = queue_transfer(&mut host, recipient, amount, 305, 180);
+    assert extra.charge == 0 && host.fault == Failure::Workspace && host.retained.items == 32;
+    assert host.retained.bytes == 32 * 305 && host.transfer_used == 32;
+    // Model a successful return at the capacity boundary on the same
+    // unchanged queue. No refused reservation can create an extra entry.
+    finish_scalar(&mut host, true);
+    let count = transfer_count(&host);
+    let end = transfer_at(&host, 32);
+    assert count == 32 && end == None;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        amount.scale = (i % 29) as u32;
+        let original = transfer_at(&host, i);
+        assert original == Some(amount);
+        i += 1;
+    }
+    set_ed25519_authority(&mut host, [1u8; 32]);
+    let stale = transfer_at(&host, 0);
+    let cleared = transfer_count(&host);
+    assert stale == None && cleared == 0;
 }

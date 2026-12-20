@@ -28,7 +28,9 @@ pub struct State {
     balance: balance_read::Opening,
     transfer_definition: [u8; 16],
     transfer_recipient: [u8; 50],
-    transfer_amount: quantity::Quantity,
+    transfer_used: usize,
+    transfer_magnitudes: [u8; 2048],
+    transfer_scales: [u8; 32],
     registration_owner: bool,
     queue: ledger_effects::Queue,
     retained: host_output::Budget,
@@ -871,13 +873,19 @@ pub fn register_account(
 ) -> Effect;
 
 /// CoreHost TRANSFER_ASSET_SCOPED, specs/ivm_syscalls.md §0x2c. A
-/// protected writer with a ledger write hint queues one native transfer.
+/// protected writer with a ledger write hint queues native transfers in order.
 /// The authenticated definition must be Global. The peer owns permission,
-/// supply, account and holding checks and applies the transfer after return.
+/// supply, account and holding checks and applies each transfer after return.
 pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
-/// finish_scalar publishes the pair only on a valid protected return.
+/// Only finish_scalar on a valid return publishes this queue. Every
+/// 0x2c occupies a distinct position, even for equal amounts. Preserve
+/// the full quantity and scale of each call. A fault discards them all.
+pub fn transfer_count(host: &State) -> usize
+    ensures result <= 32;
+pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
+/// Convenience for a queue containing exactly one transfer.
 pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
 /// CoreHost::prepare_syscall checks all five TLV headers before reserving
@@ -887,6 +895,10 @@ pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
 /// the ABI writes zero to r10. On a fault the source pointer survives.
 /// Balances remain unchanged until settlement. The InstructionBox occupies
 /// one output item and the compact transfer length plus 64 retained bytes.
+/// As in CoreHost::enqueue_priced_instruction, check the serialized byte
+/// bound before the item bound for each instruction. The local workspace
+/// supports 32 positive amounts to one recipient. Exceeding that support
+/// defers without retiring the call or extending the retained queue.
 pub fn transfer_scoped(
     args: [u64; 5],
     budget: u64,

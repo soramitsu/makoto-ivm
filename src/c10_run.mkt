@@ -234,6 +234,14 @@ pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> boo
     bound
 }
 
+pub fn transfer_count(machine: &Machine) -> usize {
+    if returned_unit(&machine) { baseline_host::transfer_count(&machine.host) } else { 0 }
+}
+
+pub fn transfer_at(machine: &Machine, index: usize) -> Option<quantity::Quantity> {
+    if returned_unit(&machine) { baseline_host::transfer_at(&machine.host, index) } else { None }
+}
+
 pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity> {
     if returned_unit(&machine) { baseline_host::current_transfer(&machine.host) } else { None }
 }
@@ -1837,6 +1845,47 @@ fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
 
 #[test]
 fn current_transfer_reserves_one_native_instruction_until_unit_return() {
+    probe_transfers(false, false);
+}
+
+#[test]
+fn current_transfers_publish_in_order_and_a_second_output_fault_discards_both() {
+    probe_transfers(true, false);
+}
+
+#[test]
+fn current_transfers_leave_insufficient_funds_to_ordered_peer_settlement() {
+    probe_transfers(true, true);
+}
+
+// Both transfers can reuse the same guest pointer. The queue must own
+// the first amount before the second call changes the pointed-to bytes.
+fn transfer_amount(backing: &mut [u8], amount: quantity::Quantity) -> bool {
+    let m = match numeric_frame::from_magnitude(&amount.magnitude, false) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let value = decimal_frame::Decimal { value: m, scale: amount.scale as u8 };
+    let mut payload = [0u8; 109];
+    let written = decimal_frame::write_quantity(&value, &mut payload);
+    let size = match written {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut tlv = [0u8; 148];
+    let encoded = pointer_abi::encode(Kind::Quantity, &payload, size, &mut tlv);
+    if encoded != Some(size + 39) || backing.len() < 385 + size + 39 {
+        return false;
+    }
+    pointer_transport::copy_literal(&mut backing, &tlv, 0, 385, size + 39);
+    true
+}
+
+fn probe_transfers(pair: bool, overdraw: bool) {
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
     let header = program_header::Metadata {
@@ -1895,6 +1944,76 @@ fn current_transfer_reserves_one_native_instruction_until_unit_return() {
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
+    if pair {
+        // Rust ledger-pair-bytes leaves 609 bytes after its 227-byte SET.
+        // The second call must keep the first charge until rollback.
+        machine.registers[14] = 0;
+        let first = quantity::from_u64(if overdraw { 600000u64 } else { 30u64 });
+        let second = quantity::from_u64(if overdraw { 500000u64 } else { 17u64 });
+        if !overdraw {
+            baseline_host::set_output_limits(&mut machine.host, 2, 836 - 227);
+            machine.gas = 370;
+            let paid = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+            let pending = baseline_host::transfer_count(&machine.host);
+            assert paid == None && pending == 0 && machine.registers[10] == 0;
+            let changed = transfer_amount(&mut backing, second);
+            machine.registers[10] = 0x200000;
+            let overflow = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+            let retained = baseline_host::retained_output_bytes(&machine.host);
+            assert changed && overflow == Some(Stop::HostFault) && machine.gas == 0;
+            assert machine.host.fault == Failure::HostOutputBytesExceeded
+                && retained == 305
+                && machine.registers[10] == 0x200000;
+            baseline_host::finish_scalar(&mut machine.host, false);
+            let discarded = baseline_host::transfer_count(&machine.host);
+            let missing = baseline_host::transfer_at(&machine.host, 0);
+            let items = baseline_host::retained_output_items(&machine.host);
+            assert discarded == 0 && missing == None && items == 0;
+            let rebound = baseline_host::bind_current_transfer(&mut machine.host, asset);
+            assert rebound;
+        }
+        let budget = if overdraw { 614u64 } else { 610u64 };
+        baseline_host::set_output_limits(&mut machine.host, 2, budget);
+        machine.gas = 370;
+        let encoded_first = transfer_amount(&mut backing, first);
+        let one = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+        assert encoded_first && one == None && machine.registers[10] == 0;
+        machine.registers[10] = 0x200000;
+        if !overdraw {
+            machine.registers[11] = 0x200000;
+            let switched = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+            assert switched == Some(Stop::Unavailable) && machine.gas == 185;
+            machine.registers[11] = 0x200089;
+            let zero = quantity::zero();
+            let encoded_zero = transfer_amount(&mut backing, zero);
+            let empty = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+            let retained = baseline_host::retained_output_bytes(&machine.host);
+            assert encoded_zero
+                && empty == Some(Stop::Unavailable)
+                && machine.gas == 185
+                && retained == 305;
+        }
+        let encoded_second = transfer_amount(&mut backing, second);
+        let two = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+        let retained = baseline_host::retained_output_bytes(&machine.host);
+        let hidden = baseline_host::transfer_at(&machine.host, 1);
+        assert encoded_second && two == None && machine.gas == 0 && machine.registers[10] == 0;
+        assert retained == budget && hidden == None;
+        baseline_host::finish_scalar(&mut machine.host, true);
+        let premature = transfer_count(&machine);
+        assert premature == 0;
+        machine.ready = true;
+        machine.terminal = Stop::Halted;
+        let n = transfer_count(&machine);
+        let to = transfer_recipient(&machine);
+        let singleton = current_transfer(&machine);
+        let a = transfer_at(&machine, 0);
+        let b = transfer_at(&machine, 1);
+        let past = transfer_at(&machine, 2);
+        assert n == 2 && to == Some(recipient) && singleton == None;
+        assert a == Some(first) && b == Some(second) && past == None;
+        return;
+    }
     machine.registers[14] = 0x200181;
     // A wrong r14 tag fails during the quote, before the fixed charge.
     machine.gas = 185;
@@ -1969,7 +2088,9 @@ fn current_transfer_reserves_one_native_instruction_until_unit_return() {
     let sent = current_transfer(&machine);
     let to = transfer_recipient(&machine);
     let expected = quantity::from_u64(30);
-    assert sent == Some(expected) && to == Some(recipient);
+    let count = transfer_count(&machine);
+    let only = transfer_at(&machine, 0);
+    assert count == 1 && sent == Some(expected) && only == sent && to == Some(recipient);
 }
 
 #[test]

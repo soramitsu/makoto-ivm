@@ -142,12 +142,20 @@ pub fn needs_transfer(executable: &Executable) -> bool;
 /// queuing its native instruction. Keep that definition fixed here.
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
-/// The single queued transfer is visible only on a valid Unit return.
-/// The peer resolves the original recipient commitment against the
-/// authenticated World and checks the contract's authority before
-/// settlement. Commit the transfer and State writes atomically. The
-/// syscall already paid BASE_TRANSFER. Never charge it again.
+/// A valid Unit return publishes up to 32 positive transfers from the
+/// signer to one recipient. Before return or after a trap the count is
+/// zero and no amount or recipient is visible. Zero-based positions
+/// preserve syscall order. Out-of-range positions return None.
+/// The peer resolves the original recipient and checks the contract's
+/// authority. Debit each amount from its predecessor's closing balance
+/// and commit all effects and State writes atomically. Each syscall
+/// already paid BASE_TRANSFER. Never charge it again.
+pub fn transfer_count(machine: &Machine) -> usize
+    ensures result <= 32;
+pub fn transfer_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
+/// Return an amount only when exactly one instruction was queued.
 pub fn current_transfer(machine: &Machine) -> Option<quantity::Quantity>;
+/// The common destination of any nonempty queue.
 pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
 
 /// A balance lookup requires both the current invocation context and

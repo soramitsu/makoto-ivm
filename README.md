@@ -492,30 +492,39 @@ with matching Iroha core and IVM builds for the signed query comparison.
 
 ### Current deployed asset transfers
 
-A C10 State writer with a wildcard write hint can queue one
-`TRANSFER_ASSET_SCOPED` (0x2c) from its authenticated signer. When
-`c10_run::needs_transfer` is true, bind the invocation context and call
-`bind_current_transfer` with the authenticated transparent Global
-definition before the first slice. The destination remains its original
-50-byte account commitment. A nonzero r14 must name a valid DataSpaceId
-even though Global transfers use the same scope with or without it.
+A C10 State writer with a wildcard write hint can queue up to 32
+positive `TRANSFER_ASSET_SCOPED` (0x2c) calls from its authenticated
+signer to the same recipient. When `c10_run::needs_transfer` is true,
+bind the invocation context and call `bind_current_transfer` with the
+authenticated transparent Global definition before the first slice.
+A nonzero r14 must name a valid DataSpaceId even though Global transfers
+use the same scope with or without it.
 
-The host checks the argument types before reserving 180 gas. It charges
-one retained item and the compact InstructionBox size plus 64 bytes.
-A successful queue returns zero in r10. A fault preserves the input pointer.
-The Rust capture transferring 30 requires 305 bytes for the transfer and
-227 more for the Boolean State write. Only a valid Unit return exposes
-`current_transfer` and `transfer_recipient`. The peer still checks the
-contract subject's permission, recipient and holdings before committing
-the State change and the transfer together. A different source or
-definition, or a second transfer in one invocation, needs more ledger
-support and leaves execution unretired.
+Each call checks argument types before reserving 180 gas. It retains one
+item and the compact InstructionBox size plus 64 bytes. Success returns
+zero in r10, so the guest reloads its source pointer before a second call.
+A fault preserves the input pointer. The host checks the byte and item
+limits before deferring a change of recipient, a zero amount or a 33rd
+transfer. A deferred call retains no additional output or charge.
+
+After a valid Unit return, read `transfer_count`, the recipient's original
+50-byte account commitment from `transfer_recipient` and each exact
+quantity by zero-based `transfer_at`. The singleton accessor
+`current_transfer` returns an amount only when the queue has one entry.
+The peer checks the contract subject's permission, recipient and holdings.
+It applies the transfers in order, recording each balance transition and
+its events separately. A refused debit rolls back the entire queue and
+the State writes. The syscall gas remains charged.
 
 The Rust `ledger-transfer` and `ledger-transfer-ds` histories exercise
 omitted scope and dataspace 7. The `-return` case uses the syscall output
 as the protected Unit result. The `-fail`, `-denied`, `-items` and
 `-bytes` variants cover an invalid Unit return, missing authorization and
-the item and byte limits respectively.
+the item and byte limits respectively. In `ledger-pair`, transfers of 30
+and 17 each take 305 bytes after a 227-byte Boolean State write.
+`ledger-pair-bytes` limits the guest to 836 bytes, one short of the
+second transfer. In `ledger-overdraw`, the VM queues 600000 then 500000
+and the ledger rejects the second debit during settlement.
 
 ### Typed utility calls
 
