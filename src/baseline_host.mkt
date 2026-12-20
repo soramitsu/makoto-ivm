@@ -1483,6 +1483,48 @@ fn codec_call(
     commit_slot(place, quote, &mut host)
 }
 
+pub fn standalone_codec(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let encode = number == value_syscall::JSON_ENCODE;
+    let empty = number == value_syscall::JSON_OBJECT;
+    if !empty
+        && !encode
+        && number != value_syscall::NAME_DECODE
+        && number != value_syscall::JSON_DECODE {
+        return pointer_failure(&mut host, Failure::Unavailable, 0);
+    }
+    let mut quote = 65552u64;
+    if !empty && (pointer != 0 || encode) {
+        if pointer == 0 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        let inspected = quoted_value(pointer, &mut host, &space, &backing, &image, &view);
+        let value = match inspected {
+            Some(v) => v,
+            None => {
+                return effect(0, false, 0);
+            }
+        };
+        let kind = if encode { Kind::Json } else { Kind::NoritoBytes };
+        if value.type_id != pointer_abi::type_id(kind) || value.length > 32768 {
+            return pointer_failure(&mut host, Failure::NoritoInvalid, 0);
+        }
+        quote += value.length as u64;
+    }
+    if budget < quote {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    pointer_failure(&mut host, Failure::NotImplemented, 16)
+}
+
 pub fn value_call(
     number: u32,
     left: u64,

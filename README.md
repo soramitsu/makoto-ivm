@@ -2,13 +2,15 @@
 
 The baseline AESENC and AESDEC opcodes call the independent [Makoto AES library](https://github.com/soramitsu/makoto-aes). AESDEC undoes the forward round with its original key.
 
-This Kamotsu library implements instruction fetch, opcode gas prices, public scalar C10 instructions and standalone scalar and memory execution for baseline ABI v1 of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
+This Kamotsu library implements instruction fetch, opcode gas prices, standalone C10 and baseline ABI v1 execution, and signed C10 Unit and Boolean calls of the Iroha Virtual Machine. Its executable conformance suite compares the Makoto code with the Rust IVM in the Iroha checkout under test.
 
 | Module | Behavior |
 | --- | --- |
 | `instruction_fetch` | Read a four-byte little-endian instruction inside an initialized code extent. Invalid alignment and bounds retain the original low 32 bits of the fault address. |
 | `instruction_gas` | Return the opcode price for the selected baseline or C10 profile. Baseline vector prices scale with the supplied logical vector length. Unknown opcodes and zero-price opcodes have distinct results. |
 | `public_scalar` | Decode the ordered source registers and apply all 31 operations of the C10 public scalar packet. Handles register aliases, r0, signed 14-bit immediates, wrapping arithmetic and high-word multiplication. A rejected word preserves the caller's register file. |
+| `c10_run` | Admit complete public images, execute 32-register programs in resumable slices and enforce single-frame return integrity for signed public Unit and Boolean entries. |
+| `c10_memory` | Derive the stack top and apply the C10 register and displacement rules for aligned LOAD64 and STORE64. |
 | `baseline_run` | Execute admitted standalone baseline scalar code using all 256 registers, its own gas and completed-cycle counters, branches, jumps and HALT. A caller can resume execution at a bounded time-slice boundary. |
 | `baseline_image` | Validate the original standalone baseline header and indexed literal directory, then resolve exact pointer starts and integer bits. |
 | `baseline_host` | Run standalone default-host `ALLOC`, `GROW_HEAP`, `TLV_LEN`, `INPUT_PUBLISH_TLV` and `COMMIT_OUTPUT` as ordinary baseline host instructions. Verify public signatures using the three stock schemes. |
@@ -67,6 +69,14 @@ python3 conformance/compare_literals.py --kamotsu "$KAMOTSU" --ivm-rlib "$IVM_RL
 The signature differential executes original Rust programs using the stock `VERIFY_SIGNATURE` syscall (`0xfc`). It compares Ed25519, compressed secp256k1 and ML-DSA-65 on original, changed and malformed inputs from literal, INPUT and HEAP storage. Makoto reads the complete message in place. It validates all three Blob headers before reserving the stock fee of 64 plus the message, signature and public key lengths. A digest mismatch in writable guest memory consumes the reservation. Add `--signatures` to the literal comparison command above to run these 207 cases.
 
 The public baseline also executes the `ED25519VERIFY`, `ECDSAVERIFY` and `DILITHIUMVERIFY` instructions. They read the public key from the destination register, and the message and signature from the two source registers. Each instruction charges its fixed opcode price. Three structurally valid version-one operands add their payload lengths, including repeated addresses. A malformed operand or a failed signature yields zero in the destination register. Run the direct-instruction corpus with `--signature-opcodes`.
+
+## C10 execution
+
+`c10_run::load` accepts the current ABI V1 or GenericCarrier profile from trusted context. `start` binds the gas, stack and trace limit. Use the original immutable image and the same zero-initialized backing and publication buffers across all slices of `run`. A terminal trap remains terminal. A local workspace refusal leaves the instruction unretired. A public trace bound covers the padded cycle count and does not provide private-input handling or proof generation.
+
+`unit` and `boolean` authenticate the canonical manifest against an external signer and registered code hash. For a single Boolean argument, `prepare` verifies the complete schema-bound record before allocating a read-only table. A one-word result table is write-only. The root frame may read a stack word only after initializing it. A return must restore the original stack pointer, link target, result pointer and count. Read `returned_unit` or `returned_bool` only after termination. A branch to HALT cannot manufacture a result.
+
+The node's `tools/c10` checks the architectural state against Rust a1fce15b31. Protected calls are restricted to a single public entry without host effects or nested calls. Standalone syscall behavior follows the default host. Ledger-backed services require an authenticated State and a separate execution context.
 
 ## Signed public contract execution
 

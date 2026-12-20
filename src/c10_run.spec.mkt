@@ -1,0 +1,139 @@
+use byteorder::Endian;
+use contract_binding::Arguments;
+use program_header::Profile;
+use baseline_memory::Fault;
+use baseline_host::Failure;
+use c10_admission::Program;
+
+/// Public standalone C10 execution, Rust a1fce15b31, crates/ivm/docs/opcodes.md.
+/// A local deferral cannot certify a guest fault. SliceComplete is resumable.
+/// The two numeric traps have distinct C10 wire kinds.
+pub enum Stop {
+    Halted,
+    OutOfGas,
+    TraceBound,
+    MemoryFault,
+    ControlFlowViolation,
+    InvalidResult,
+    AssertionFailed,
+    MissingHalt,
+    DivisionByZero,
+    IntegerOverflow,
+    HostFault,
+    SliceComplete,
+    Unavailable,
+}
+
+pub struct Machine {
+    pub registers: [u64; 32],
+    pub pc: u64,
+    pub gas: u64,
+    pub cycles: u64,
+    pub host: baseline_host::State,
+    pub space: baseline_memory::Layout,
+    profile: Profile,
+    program: Program,
+    limit: u64,
+    terminal: Stop,
+    protected: bool,
+    result_pointer: u64,
+    initialized: bool,
+    ready: bool,
+    returned: u64,
+    arg_pointer: u64,
+    arg_value: u64,
+    pending: bool,
+    // One bit per aligned STORE64 in a frame of at most four MiB.
+    written: [u64; 8192],
+}
+
+/// A program and its selected profile are admitted together.
+#[derive(Copy)]
+pub struct Executable {
+    program: Program,
+    profile: Profile,
+    protected: bool,
+    prepared: bool,
+    argument: u64,
+    precharge: u64,
+    minimum: u64,
+}
+/// Admit the full immutable image before executing any word, including HALT.
+/// This standalone public-input entry accepts ordinary and generic-carrier
+/// programs.
+pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
+
+/// Admit a signed single-entry, no-argument, no-effect Unit call as specified
+/// by c10_admission::unit. The caller supplies an independently trusted signer
+/// and code hash. The selector chooses the root PC, never the HALT sentinel.
+pub fn unit(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable>;
+
+/// Authenticate a zero-argument Bool callable or one with a single Bool
+/// argument. Use needs_record and prepare before start for the latter.
+pub fn boolean(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable>;
+
+/// The argument schema is bound to the signed image. A required record must
+/// be canonical, must match that schema, and must fit the preparation bound.
+/// Rust checks an extra record-sized allowance and debits only the exact fee.
+pub fn needs_record(executable: Executable) -> bool;
+pub fn prepare(
+    executable: &mut Executable,
+    image: &[u8],
+    record: &[u8],
+    used: usize,
+    gas: u64,
+) -> bool;
+
+/// A result exists only after the root frame has returned an initialized
+/// canonical Boolean. An incomplete or refused invocation has no result.
+pub fn returned_bool(machine: &Machine) -> Option<bool>;
+
+/// Test for an authenticated completed result. A protected return requires
+/// the original aligned return target, SP, result base, count one, and an initialized zero.
+/// Debit the schema node and the returned word separately before validation.
+pub fn returned_unit(machine: &Machine) -> bool;
+
+/// A nonzero trace override replaces the header bound only in ZK
+/// mode. No private inputs, proof production are implied.
+/// Protected calls ignore initial registers. The root reserves one result word
+/// before installing r1 and r10..r13, then pays one gas per frame bitmap byte.
+/// Stack reads require prior writes in this frame. Its result is write-only.
+/// Initial r0 reads zero and r31 starts at the construction-gas stack top.
+pub fn start(executable: Executable, gas: u64, trace_override: u64, initial: &[u64; 32]) -> Machine;
+
+/// Run at most step_limit instructions against the original image and retain
+/// the same invocation and memory across slices. Supply zeroed backing for the
+/// fresh layout and 32768 output bytes. Only the host's committed prefix counts.
+/// Fetch precedes funding. A guest trap retains the base debit but does not
+/// retire the opcode. Direct word offsets use the current PC. An indirect
+/// transfer aligns relative to the first instruction after wrapping addition.
+/// A fallthrough to end without HALT takes precedence over the next trace check.
+/// On termination public ZK-mode runs charge one gas per trace padding cycle.
+/// The cycle counter reaches the bound even if that final charge fails.
+pub fn run(
+    image: &[u8],
+    machine: &mut Machine,
+    backing: &mut [u8],
+    published: &mut [u8],
+    step_limit: usize,
+) -> Stop;

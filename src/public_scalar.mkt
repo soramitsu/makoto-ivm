@@ -124,6 +124,111 @@ pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool {
     true
 }
 
+fn magnitude(v: u64) -> u64 {
+    if v as% i64 < 0 { 0u64 -% v } else { v }
+}
+
+fn gcd(x: u64, y: u64) -> u64 {
+    let mut a = magnitude(x);
+    let mut b = magnitude(y);
+    while b != 0
+        decreases b
+    {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a
+}
+
+fn sqrt(x: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut bits: u32 = 32;
+    while bits > 0
+        decreases bits
+    {
+        bits -= 1;
+        let candidate = value | (1u64 <<% bits);
+        if candidate <= x / candidate {
+            value = candidate;
+        }
+    }
+    value
+}
+
+pub fn evaluate(op: u8, x: u64, y: u64, current: u64, imm: u64) -> Option<u64> {
+    if op == 11 {
+        return Some(if y != 0 { x } else { current });
+    }
+    if op == 36 {
+        return Some(if x != 0 { imm } else { current });
+    }
+    if op == 29 {
+        return Some(sqrt(x));
+    }
+    if op == 39 {
+        if x == 0x8000000000000000 {
+            return None;
+        }
+        return Some(magnitude(x));
+    }
+    if op == 41 {
+        return Some(gcd(x, y));
+    }
+    if op == 42 {
+        // The bitwise average rounds down; Rust's signed wide division rounds toward zero.
+        let floor = (x & y) +% (((x ^ y) as% i64 >> 1) as% u64);
+        return Some(floor +% (if floor as% i64 < 0 { (x ^ y) & 1 } else { 0 }));
+    }
+    if op == 20 || op == 21 || op == 22 || op == 23 || op == 40 {
+        if y == 0 {
+            return None;
+        }
+        if op == 21 {
+            return Some(x / y);
+        }
+        if op == 23 {
+            return Some(x % y);
+        }
+        if x == 0x8000000000000000 && y == u64::MAX {
+            return None;
+        }
+        let a = x as% i64;
+        let b = y as% i64;
+        let r = a % b;
+        if op == 22 {
+            return Some(r as% u64);
+        }
+        let q = (a / b) as% u64;
+        if op == 40 && r != 0 && ((r > 0 && b > 0) || (r < 0 && b < 0)) {
+            return Some(q +% 1);
+        }
+        return Some(q);
+    }
+    calculate(op, x, y, imm)
+}
+
+pub fn branch(op: u8, a: u64, b: u64) -> bool {
+    match op {
+        64 => a == b,
+        65 => a != b,
+        66 => (a as% i64) < (b as% i64),
+        67 => (a as% i64) >= (b as% i64),
+        68 => a < b,
+        _ => a >= b,
+    }
+}
+
+pub fn cycles(op: u8) -> u64 {
+    match op {
+        29 => 6,
+        40 => 12,
+        41 => 12,
+        42 => 3,
+        _ => 1,
+    }
+}
+
 #[test]
 fn scalar_word_preserves_aliases_and_refuses_unsupported_operations() {
     let mut regs = [0u64; 32];

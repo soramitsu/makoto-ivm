@@ -206,3 +206,14 @@ fn truncated_image_preserves_uninstalled_coordinates() {
         Some(cell) => false,
     };
 }
+
+pub fn current_view(program: &c10_admission::Program) -> View {
+    View {
+        header: program.header,
+        directory: program.directory,
+        first: program.first,
+        end: program.data_end,
+        count: program.count,
+        cycles: program.cycles,
+    }
+}

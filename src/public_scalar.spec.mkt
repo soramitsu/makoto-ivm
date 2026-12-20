@@ -14,3 +14,13 @@ pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool;
 /// Evaluate a shared public scalar opcode with decoded operands and a sign-extended immediate.
 /// The caller decodes the profile-specific register and immediate fields.
 pub fn calculate(op: u8, x: u64, y: u64, immediate: u64) -> Option<u64>;
+
+/// The full decoded arithmetic set shared by standalone public profiles.
+/// The caller supplies the prior destination for conditional moves. Return
+/// None for unassigned operations, zero divisors and signed overflow.
+pub fn evaluate(op: u8, x: u64, y: u64, current: u64, imm: u64) -> Option<u64>;
+/// Evaluate one of the six conditional branches, opcodes 0x40 through 0x45.
+pub fn branch(op: u8, a: u64, b: u64) -> bool;
+/// Cycles contributed by one retired instruction, independently of gas.
+/// ISQRT contributes six, DIV_CEIL and GCD twelve, MEAN three, and all others one.
+pub fn cycles(op: u8) -> u64;

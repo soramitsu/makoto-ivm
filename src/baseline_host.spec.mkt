@@ -870,3 +870,18 @@ pub fn build_json(
     image: &[u8],
     view: &View,
 ) -> Effect;
+
+/// In the standalone C10 DefaultHost, JSON_ENCODE, JSON_DECODE, NAME_DECODE
+/// and JSON_OBJECT use the CoreHost structural quote but have no implementation.
+/// Check the nominal input and fund the quote, then charge the metered
+/// NotImplemented trap without decoding, allocating, or publishing a result.
+pub fn standalone_codec(
+    number: u32,
+    pointer: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect;

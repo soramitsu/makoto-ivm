@@ -1,0 +1,797 @@
+pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
+    match c10_admission::admit(profile, &image, used) {
+        Some(v) => Some(Executable {
+            program: v,
+            profile: profile,
+            protected: false,
+            prepared: true,
+            argument: 0,
+            precharge: 0,
+            minimum: 0,
+        }),
+        None => None,
+    }
+}
+
+pub fn unit(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    match c10_admission::unit(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    ) {
+        Some(v) => Some(Executable {
+            program: v,
+            profile: Profile::C10AbiV1,
+            protected: true,
+            prepared: true,
+            argument: 0,
+            precharge: 0,
+            minimum: 0,
+        }),
+        None => None,
+    }
+}
+
+pub fn boolean(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    let program = match c10_admission::public_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if !program.bool_result || program.argument_words > 1 {
+        return None;
+    }
+    Some(Executable {
+        program: program,
+        profile: Profile::C10AbiV1,
+        protected: true,
+        prepared: program.argument_words == 0,
+        argument: 0,
+        precharge: 0,
+        minimum: 0,
+    })
+}
+
+pub fn needs_record(executable: Executable) -> bool {
+    executable.protected && executable.program.argument_words != 0
+}
+
+pub fn prepare(
+    executable: &mut Executable,
+    image: &[u8],
+    record: &[u8],
+    used: usize,
+    gas: u64,
+) -> bool {
+    if !executable.protected || executable.program.argument_words != 1 || executable.prepared {
+        return false;
+    }
+    let args = Arguments {
+        start: executable.program.schema_start,
+        end: executable.program.schema_end,
+        words: 1,
+    };
+    let exact = match argument_record::charge(&args, used) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let minimum = exact + used as u64;
+    if minimum > gas {
+        return false;
+    }
+    let mut words = [0u64; 16];
+    let valid = argument_record::decode(&image, &args, &record, used, &mut words);
+    if !valid {
+        return false;
+    }
+    executable.argument = words[0];
+    executable.precharge = exact;
+    executable.minimum = minimum;
+    executable.prepared = true;
+    true
+}
+
+pub fn returned_bool(machine: &Machine) -> Option<bool> {
+    if machine.ready && machine.program.bool_result && machine.terminal == Stop::Halted {
+        return Some(machine.returned == 1);
+    }
+    None
+}
+
+fn enter(m: &mut Machine) -> Stop {
+    if m.gas < 8 {
+        return Stop::OutOfGas;
+    }
+    m.gas -= 8;
+    let area = m.space;
+    if m.program.argument_words != 0 {
+        let allocated_arg = baseline_host::reserve_result_word(&mut m.host, &area);
+        m.arg_pointer = match allocated_arg {
+            Some(v) => v,
+            None => {
+                return Stop::HostFault;
+            }
+        };
+        m.registers[10] = m.arg_pointer;
+        m.registers[11] = 1;
+        m.pending = true;
+    }
+    let allocated = baseline_host::reserve_result_word(&mut m.host, &area);
+    let reserved = match allocated {
+        Some(v) => v,
+        None => {
+            return Stop::HostFault;
+        }
+    };
+    m.result_pointer = reserved;
+    m.registers[12] = reserved;
+    m.registers[13] = 1;
+    if m.program.frame_bytes > area.stack_bytes {
+        return Stop::MemoryFault;
+    }
+    m.registers[1] = m.program.end as u64;
+    let bitmap = (m.program.frame_bytes / 8) as u64 + 1;
+    if m.gas < bitmap {
+        return Stop::OutOfGas;
+    }
+    m.gas -= bitmap;
+    if m.program.argument_words != 0 {
+        if m.gas == 0 {
+            return Stop::OutOfGas;
+        }
+        m.gas -= 1;
+        if m.gas < 8 {
+            return Stop::OutOfGas;
+        }
+        m.gas -= 8;
+    }
+    Stop::SliceComplete
+}
+
+pub fn returned_unit(machine: &Machine) -> bool {
+    machine.ready && !machine.program.bool_result && machine.terminal == Stop::Halted
+}
+
+pub fn start(
+    executable: Executable,
+    gas: u64,
+    trace_override: u64,
+    initial: &[u64; 32],
+) -> Machine {
+    let program = executable.program;
+    let space = c10_memory::layout(gas, 1048576);
+    let mut registers = if executable.protected { [0u64; 32] } else { initial };
+    registers[0] = 0;
+    registers[31] = c10_memory::stack_top(&space);
+    let limit = if program.mode == 0 {
+        0u64
+    } else if trace_override == 0 {
+        program.cycles
+    } else {
+        trace_override
+    };
+    let mut host = baseline_host::start(1048576);
+    baseline_host::set_account_network(&mut host, 753);
+    let mut m = Machine {
+        registers: registers,
+        pc: program.entry_pc as u64,
+        gas: gas,
+        cycles: 0,
+        host: host,
+        space: space,
+        profile: executable.profile,
+        program: program,
+        limit: limit,
+        terminal: Stop::SliceComplete,
+        protected: executable.protected,
+        result_pointer: 0,
+        initialized: false,
+        ready: false,
+        returned: 0,
+        arg_pointer: 0,
+        arg_value: executable.argument,
+        pending: false,
+        written: [0u64; 8192],
+    };
+    if !executable.prepared {
+        m.terminal = Stop::Unavailable;
+    } else if gas < executable.minimum {
+        m.terminal = Stop::OutOfGas;
+    } else if m.protected {
+        m.gas -= executable.precharge;
+        let outcome = enter(&mut m);
+        m.terminal = outcome;
+    }
+    m
+}
+
+fn allowed(m: &Machine, address: u64, store: bool) -> bool {
+    // Unaligned transfers fail in the memory implementation before any bytes move.
+    if address % 8 != 0 || address > u64::MAX - 8 {
+        return true;
+    }
+    if m.arg_pointer != 0 && address == m.arg_pointer {
+        return !store;
+    }
+    if address == m.result_pointer {
+        return store;
+    }
+    if address < 0x300000 {
+        return true;
+    }
+    let top = c10_memory::stack_top(&m.space);
+    if address >= top || top - address > m.program.frame_bytes as u64 {
+        return false;
+    }
+    let slot = ((top - address) / 8 - 1) as usize;
+    store || (m.written[slot / 64] & (1u64 <<% ((slot % 64) as u32))) != 0
+}
+
+fn record(m: &mut Machine, address: u64) {
+    if address == m.result_pointer {
+        m.initialized = true;
+    } else if address >= 0x300000 {
+        let top = c10_memory::stack_top(&m.space);
+        let slot = ((top - address) / 8 - 1) as usize;
+        m.written[slot / 64] = m.written[slot / 64] | (1u64 <<% ((slot % 64) as u32));
+    }
+}
+
+fn complete(m: &mut Machine, backing: &[u8], target: u64) -> Stop {
+    if target != m.program.end as u64 || m.registers[11] != 1 {
+        return Stop::ControlFlowViolation;
+    }
+    if m.gas == 0 {
+        return Stop::OutOfGas;
+    }
+    m.gas -= 1;
+    if m.gas < 8 {
+        return Stop::OutOfGas;
+    }
+    m.gas -= 8;
+    if !m.initialized || m.registers[10] != m.result_pointer {
+        return Stop::ControlFlowViolation;
+    }
+    let pos = match baseline_memory::offset(&m.space, m.result_pointer, 8) {
+        Some(v) => v,
+        None => {
+            return Stop::Unavailable;
+        }
+    };
+    let word = byteorder::read_uint(&backing, pos, backing.len(), 8, Endian::Little);
+    let bits = match word {
+        Some(v) => v,
+        None => {
+            return Stop::Unavailable;
+        }
+    };
+    if bits > 1 || (!m.program.bool_result && bits != 0) {
+        return Stop::InvalidResult;
+    }
+    if m.registers[31] != c10_memory::stack_top(&m.space) {
+        return Stop::ControlFlowViolation;
+    }
+    m.returned = bits;
+    m.ready = true;
+    m.pc = target;
+    m.cycles += 1;
+    Stop::Halted
+}
+
+fn finish(m: &mut Machine, abort: bool) -> Stop {
+    if m.cycles < m.limit {
+        let pad = m.limit - m.cycles;
+        m.cycles = m.limit;
+        if m.gas < pad {
+            return Stop::OutOfGas;
+        }
+        m.gas -= pad;
+    }
+    if abort { Stop::AssertionFailed } else { Stop::Halted }
+}
+
+fn service(
+    image: &[u8],
+    m: &mut Machine,
+    number: u32,
+    price: u64,
+    backing: &mut [u8],
+    published: &mut [u8],
+) -> Option<Stop> {
+    // DEBUG_PRINT has no consensus-visible output.
+    if number == 0 {
+        m.gas -= price;
+        if m.gas < 16 {
+            return Some(Stop::OutOfGas);
+        }
+        m.gas -= 16;
+        m.cycles += 1;
+        m.pc += 4;
+        return None;
+    }
+    if !baseline_host::handles(number)
+        && !baseline_host::int_constructor(number)
+        && !digest_syscall::handles(number)
+        && !json_fields::handles(number)
+        && !value_syscall::handles(number)
+        && number != signature_syscall::NUMBER
+        && !baseline_host::int_read_call(number)
+        && !baseline_host::int_arithmetic(number)
+        && !scaled_call::handles(number) {
+        return Some(Stop::Unavailable);
+    }
+    let view = baseline_image::current_view(&m.program);
+    let arg = m.registers[10];
+    let budget = m.gas - price;
+    let mut area = m.space;
+    let b = m.registers[11];
+    let c = m.registers[12];
+    let d = m.registers[13];
+    let e = m.registers[14];
+    let f = m.registers[15];
+    let change = if scaled_call::handles(number) {
+        let args = [arg, b, c, d, e, f];
+        let changed = baseline_host::calculate_decimals(
+            number,
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        changed
+    } else if baseline_host::int_arithmetic(number) {
+        let args = [arg, b, c, d, e];
+        let changed = baseline_host::calculate_ints(
+            number,
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        changed
+    } else if baseline_host::int_read_call(number) {
+        let args = [arg, b, c, d, e];
+        let read = baseline_host::read_ints(
+            number,
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        read
+    } else if number == signature_syscall::NUMBER {
+        let args = [arg, b, c, d];
+        let checked = baseline_host::signature(
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        checked
+    } else if number == value_syscall::JSON_ENCODE
+        || number == value_syscall::JSON_DECODE
+        || number == value_syscall::JSON_OBJECT
+        || number == value_syscall::NAME_DECODE {
+        let quoted = baseline_host::standalone_codec(
+            number,
+            arg,
+            budget,
+            &mut m.host,
+            &area,
+            &backing,
+            &image,
+            &view,
+        );
+        quoted
+    } else if json_fields::handles(number) {
+        let args = [arg, b, c];
+        let read = baseline_host::json_field_current(
+            number,
+            args,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        read
+    } else if value_syscall::handles(number) {
+        let converted = baseline_host::value_call(
+            number,
+            arg,
+            b,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+            &image,
+            &view,
+        );
+        converted
+    } else {
+        let invoked = baseline_host::invoke_image(
+            number,
+            arg,
+            budget,
+            &mut m.host,
+            &mut area,
+            &mut backing,
+            &mut published,
+            &image,
+            &view,
+        );
+        invoked
+    };
+    m.space = area;
+    if m.host.fault == Failure::Workspace || m.host.fault == Failure::Unavailable {
+        return Some(Stop::Unavailable);
+    }
+    m.gas -= price;
+    m.gas -= change.charge;
+    if m.host.fault == Failure::OutOfGas || m.host.fault == Failure::StagedOutOfGas {
+        return Some(Stop::OutOfGas);
+    }
+    if m.host.fault != Failure::Clear {
+        return Some(Stop::HostFault);
+    }
+    if change.write_register {
+        m.registers[10] = change.value;
+        if baseline_host::int_constructor(number)
+            || baseline_host::int_narrowing(number)
+            || baseline_host::int_arithmetic(number)
+            || (scaled_call::handles(number) && !scaled_call::comparison(number)) {
+            m.registers[11] = if m.host.staged.recovered {
+                m.host.staged.fault_tag as u64
+            } else {
+                0u64
+            };
+        }
+    }
+    m.pc += 4;
+    m.cycles += 1;
+    if baseline_host::terminates(number) {
+        let done = finish(&mut m, number == baseline_host::ABORT);
+        return Some(done);
+    }
+    None
+}
+
+fn step(image: &[u8], m: &mut Machine, backing: &mut [u8], published: &mut [u8]) -> Option<Stop> {
+    let program = m.program;
+    let pc = m.pc;
+    if pc == program.end as u64 {
+        return Some(Stop::MissingHalt);
+    }
+    if m.limit != 0 && m.cycles >= m.limit {
+        return Some(Stop::TraceBound);
+    }
+    let fetched = instruction_fetch::read_segment(
+        &image,
+        program.end,
+        program.header,
+        program.first,
+        pc,
+    );
+    if !fetched.valid {
+        m.space.fault_address = fetched.fault_address;
+        return Some(Stop::MemoryFault);
+    }
+    let word = fetched.word;
+    let price = match instruction_gas::cost(m.profile, word, 0) {
+        Some(v) => v,
+        None => {
+            return Some(Stop::Unavailable);
+        }
+    };
+    if m.gas < price {
+        return Some(Stop::OutOfGas);
+    }
+    let op = (word >> 24) as u8;
+    if op == 0x60 {
+        let action = service(&image, &mut m, word & 0xffffff, price, &mut backing, &mut published);
+        return action;
+    }
+    let rd = ((word >> 19) & 31) as usize;
+    let first = m.registers[((word >> 14) & 31) as usize];
+    let second = m.registers[((word >> 9) & 31) as usize];
+    let prior = m.registers[rd];
+    let imm = (((word & 0x3fff) as u64 <<% 50) as% i64 >> 50) as% u64;
+    let next = pc + 4;
+    let mut target = next;
+    let mut write = rd;
+    let mut value = next;
+    m.gas -= price;
+    if op >= 1 && op <= 42 {
+        value = match public_scalar::evaluate(op, first, second, prior, imm) {
+            Some(v) => v,
+            None => {
+                if op != 39 && second == 0 {
+                    return Some(Stop::DivisionByZero);
+                }
+                return Some(Stop::IntegerOverflow);
+            }
+        };
+    } else if op == 0x30 || op == 0x31 {
+        let address = first +% imm;
+        if m.protected && !allowed(&m, address, op == 0x31) {
+            m.space.fault = if op == 0x31 { Fault::WriteViolation } else { Fault::ReadViolation };
+            m.space.fault_address = address as% u32;
+            return Some(Stop::MemoryFault);
+        }
+        let mut regs = m.registers;
+        let accessed = c10_memory::apply(
+            word,
+            &mut regs,
+            &mut m.space,
+            &mut backing,
+            &image,
+            program.end,
+            program.header,
+        );
+        if !accessed {
+            if m.space.fault == Fault::InvalidLayout || m.space.fault == Fault::BackingUnavailable {
+                m.gas += price;
+                return Some(Stop::Unavailable);
+            }
+            return Some(Stop::MemoryFault);
+        }
+        if m.protected && op == 0x31 {
+            record(&mut m, address);
+        }
+        m.registers = regs;
+        write = 0;
+    } else if op == 0x34 || op == 0x35 {
+        let literal = match c10_admission::entry(&image, &program, (word & 65535) as usize) {
+            Some(v) => v,
+            None => {
+                m.gas += price;
+                return Some(Stop::Unavailable);
+            }
+        };
+        value = literal.bits;
+    } else if op >= 0x40 && op <= 0x45 {
+        if public_scalar::branch(op, prior, first) {
+            target = pc +% (imm *% 4);
+        }
+        write = 0;
+    } else if op == 0x46 {
+        let offset = (((word & 0x7ffff) as u64 <<% 45) as% i64 >> 45) as% u64;
+        target = pc +% (offset *% 4);
+    } else if op == 0x48 {
+        // Read the old base before linking, including when rd aliases it.
+        let align = (program.first as u64) & 3;
+        target = (((first +% imm) -% align) & !3u64) | align;
+        if m.protected {
+            let done = complete(&mut m, &backing, target);
+            if done == Stop::Unavailable {
+                m.gas += price + 9;
+            }
+            return Some(done);
+        }
+    } else if op == 0x49 {
+        if m.protected {
+            return Some(Stop::ControlFlowViolation);
+        }
+        m.pc = next;
+        m.cycles += 1;
+        let done = finish(&mut m, false);
+        return Some(done);
+    } else if op == 0x4a || op == 0x4b {
+        let offset = (((word & 0xffffff) as u64 <<% 40) as% i64 >> 40) as% u64;
+        target = pc +% (offset *% 4);
+        write = if op == 0x4b { 1usize } else { 0usize };
+    } else {
+        m.gas += price;
+        return Some(Stop::Unavailable);
+    }
+    if write != 0 {
+        m.registers[write] = value;
+    }
+    m.pc = target;
+    m.cycles += public_scalar::cycles(op);
+    None
+}
+
+pub fn run(
+    image: &[u8],
+    machine: &mut Machine,
+    backing: &mut [u8],
+    published: &mut [u8],
+    step_limit: usize,
+) -> Stop {
+    if machine.terminal != Stop::SliceComplete {
+        return machine.terminal;
+    }
+    if machine.pending {
+        let pos = match baseline_memory::offset(&machine.space, machine.arg_pointer, 8) {
+            Some(v) => v,
+            None => {
+                return Stop::Unavailable;
+            }
+        };
+        if pos > backing.len() || backing.len() - pos < 8 {
+            return Stop::Unavailable;
+        }
+        // Materialize the whole read-only argument table once, even across slices.
+        let mut i: usize = 0;
+        while i < 8
+            decreases 8 - i
+        {
+            backing[pos + i] = if i == 0 { machine.arg_value as u8 } else { 0u8 };
+            i += 1;
+        }
+        machine.pending = false;
+    }
+    let mut left = step_limit;
+    while left != 0
+        decreases left
+    {
+        left -= 1;
+        let action = step(&image, &mut machine, &mut backing, &mut published);
+        match action {
+            Some(v) => {
+                if v != Stop::Unavailable {
+                    machine.terminal = v;
+                }
+                return v;
+            }
+            None => {}
+        }
+    }
+    Stop::SliceComplete
+}
+
+#[test]
+fn ordinary_cycle_override_does_not_limit_slices_and_halt_retires_without_fuel() {
+    let mut image = [0u8; 60];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    // ADDI r1,r0,9; ISQRT r2,r1; HALT
+    image[48] = 9;
+    image[50] = 8;
+    image[51] = 0x20;
+    image[53] = 0x40;
+    image[54] = 0x10;
+    image[55] = 0x1d;
+    image[59] = 0x49;
+    let executable = match load(profile, &image, 60) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut initial = [0u64; 32];
+    initial[0] = 31;
+    let mut m = start(executable, 7, 1, &initial);
+    let mut bytes = [0u8; 0];
+    let mut output = [0u8; 0];
+    let a = run(&image, &mut m, &mut bytes, &mut output, 2);
+    assert a == Stop::SliceComplete && m.pc == 8 && m.gas == 0 && m.cycles == 7;
+    assert m.registers[0] == 0 && m.registers[1] == 9 && m.registers[2] == 3;
+    let b = run(&image, &mut m, &mut bytes, &mut output, 1);
+    let c = run(&image, &mut m, &mut bytes, &mut output, 0);
+    assert b == Stop::Halted && c == b && m.pc == 12 && m.cycles == 8;
+}
+
+#[test]
+fn division_trap_charges_once_and_preserves_the_destination() {
+    let mut image = [0u8; 52];
+    let profile = Profile::C10GenericCarrier;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[50] = 8;
+    image[51] = 0x14;
+    let executable = match load(profile, &image, 52) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut initial = [0u64; 32];
+    initial[1] = 31;
+    let mut m = start(executable, 27, 0, &initial);
+    let mut bytes = [0u8; 0];
+    let mut output = [0u8; 0];
+    let a = run(&image, &mut m, &mut bytes, &mut output, 1);
+    let b = run(&image, &mut m, &mut bytes, &mut output, 1);
+    assert a == Stop::DivisionByZero && b == a && m.registers[1] == 31;
+    assert m.gas == 17 && m.pc == 0 && m.cycles == 0;
+}
+
+#[test]
+fn padding_shortfall_records_the_trace_bound_without_consuming_leftover_gas() {
+    let mut image = [0u8; 52];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 1,
+        cycles: 4,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[51] = 0x49;
+    let executable = match load(profile, &image, 52) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let initial = [0u64; 32];
+    let mut m = start(executable, 2, 0, &initial);
+    let mut bytes = [0u8; 0];
+    let mut output = [0u8; 0];
+    let stop = run(&image, &mut m, &mut bytes, &mut output, 1);
+    assert stop == Stop::OutOfGas && m.cycles == 4 && m.gas == 2 && m.pc == 4;
+}

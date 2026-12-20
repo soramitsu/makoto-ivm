@@ -55,3 +55,8 @@ pub fn contract(
     cycles: u64,
     out: &mut View,
 ) -> LiteralStatus;
+
+/// The pointer readers and host share a literal directory grammar across
+/// profiles. Use only the coordinates returned by C10 admission with the
+/// original immutable image. This does not run the historical loader.
+pub fn current_view(program: &c10_admission::Program) -> View;
