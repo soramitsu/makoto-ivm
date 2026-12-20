@@ -164,7 +164,18 @@ pub fn deployed_call(
             Span { start: 0, end: 0 }
         }
     };
-    if program.argument_words != 0 || program.int_result || program.bool_result {
+    state_executable(program, slot, access)
+}
+
+fn state_executable(program: Program, slot: Span, access: BoolAccess) -> Option<Executable> {
+    // The writer binder admits a single Boolean on a scalar Boolean
+    // declaration. The caller must still supply this signature's record.
+    if program.int_result
+        || program.bool_result
+        || (program.argument_words != 0
+            && (access != BoolAccess::Write
+                || slot.start == slot.end
+                || program.argument_words != 1)) {
         return None;
     }
     Some(Executable {
@@ -173,7 +184,7 @@ pub fn deployed_call(
         protected: true,
         slot: slot,
         access: access,
-        prepared: true,
+        prepared: program.argument_words == 0,
         plan: argument_record::empty(),
     })
 }
@@ -1433,6 +1444,58 @@ fn protected_integer_result_preserves_sign_and_rejects_a_damaged_envelope() {
     let damaged = int_limbs(&data, 0, 84);
     let negative = [u64::MAX; 8];
     assert widened == Some(negative) && short == None && damaged == None;
+}
+
+#[test]
+fn state_writer_needs_a_fresh_signed_approval_before_entry() {
+    // The schema and the true record in Rust block-argument-write. The
+    // binder separately checks the signed slot and callable declaration.
+    let schema = b"'\x01\x00\x00\x00\x00\x00\x00\x00\x1e\x09\x08approved\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x03\x00\x00\x00";
+    let record = b"NRT0\x00\x00\x87\xea\xbd\x05\xa0\xda\xe4q\x9eB\x1c\xa8\x15\xf3DI\x001\x00\x00\x00\x00\x00\x00\x00<\x9b\xc1\x97]q\xc4\x0d\x02 \xaa\xb6OzJS\x12\xb6\x98\x9bv\xcbEE\xba\xac\x1d^\xd7{\x02\xad\xc1\xc8\xa3\xa3\xf5l\x13\x0e\xf3\x9f\x0f\x01\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x00\x01\x01";
+    let mut image = [0u8; 52];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[51] = 0x49;
+    let mut program = match c10_admission::admit(profile, &image, 52) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    program.argument_words = 1;
+    program.schema_end = schema.len();
+    let named = Span { start: 1, end: 8 };
+    let group = Span { start: 0, end: 0 };
+    let read = state_executable(program, named, BoolAccess::Read);
+    let many = state_executable(program, group, BoolAccess::Write);
+    assert read == None && many == None;
+    let mut call = match state_executable(program, named, BoolAccess::Write) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let initial = [0u64; 32];
+    let missing = start(call, 200000, 0, &initial);
+    assert missing.terminal == Stop::Unavailable && missing.gas == 200000;
+    let short = prepare(&mut call, &schema, &record, record.len() - 1, 200000);
+    let unfunded = prepare(&mut call, &schema, &record, record.len(), 1);
+    let signed = prepare(&mut call, &schema, &record, record.len(), 200000);
+    let reused = prepare(&mut call, &schema, &record, record.len(), 200000);
+    assert !short && !unfunded && signed && !reused;
+    let ready = start(call, 200000, 0, &initial);
+    assert ready.entered && ready.plan.words[0] == 1 && ready.gas < 200000;
+    assert ready.registers[11] == 1 && ready.registers[12] == ready.registers[10] + 8;
 }
 
 #[test]

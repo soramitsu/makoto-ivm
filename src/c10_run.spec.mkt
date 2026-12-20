@@ -94,6 +94,10 @@ pub fn public_call(
 /// group of up to sixteen declared scalars or one StateMap<bool, V> with
 /// a scalar value. Boolean reads use STATE_HAS and STATE_LEN. A signed
 /// writer may also call STATE_GET, STATE_SET, STATE_DEL and STATE_COUNT.
+/// A single Boolean slot writer may take one Boolean argument. As in
+/// Iroha block-argument-write, prepare the signed record before start
+/// and charge the argument table separately from the State operations.
+/// Withdrawing a proposed SET on a failed Unit return retains both costs.
 /// COUNT requires bind_scalar_prefix with a complete authenticated range.
 /// It observes staged changes and charges for each examined key, including
 /// a deletion. An incomplete range leaves the call unretired.
