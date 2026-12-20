@@ -124,6 +124,27 @@ pub fn state_slot(executable: &Executable) -> Option<Span>;
 /// call discards every staged change, including a preceding DEL.
 pub fn writes_state(executable: &Executable) -> bool;
 
+pub enum StateTrap {
+    Host,
+    CycleLimit,
+    Decode,
+    Assertion,
+    Divide,
+    ControlFlow,
+}
+
+#[derive(Copy)]
+pub struct StateFailure {
+    pub pc: u64,
+    pub kind: StateTrap,
+}
+
+/// A signed state call reports ABORT after retiring the syscall. A failed
+/// return keeps its own PC. The executor distinguishes an invalid Unit
+/// word from an unwritten result. An exhausted trace stops before fetch.
+/// A local deferral carries no paid execution fault.
+pub fn state_failure(machine: &Machine) -> Option<StateFailure>;
+
 /// Return the relative PC only for a guest host fault inside a deployed
 /// state access. Local resource and opening failures remain unavailable.
 pub fn state_fault_at(machine: &Machine) -> Option<u64>;

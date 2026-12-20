@@ -174,11 +174,35 @@ pub fn writes_state(executable: &Executable) -> bool {
     executable.access == BoolAccess::Write
 }
 
-pub fn state_fault_at(machine: &Machine) -> Option<u64> {
-    if machine.access == BoolAccess::Unavailable || machine.terminal != Stop::HostFault {
+pub fn state_failure(machine: &Machine) -> Option<StateFailure> {
+    if machine.access == BoolAccess::Unavailable {
         return None;
     }
-    execution_position(&machine)
+    let kind = match machine.terminal {
+        Stop::HostFault => StateTrap::Host,
+        Stop::TraceBound => StateTrap::CycleLimit,
+        Stop::InvalidResult => StateTrap::Decode,
+        Stop::AssertionFailed => StateTrap::Assertion,
+        Stop::DivisionByZero => StateTrap::Divide,
+        Stop::ControlFlowViolation => StateTrap::ControlFlow,
+        _ => {
+            return None;
+        }
+    };
+    let pc = match execution_position(&machine) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(StateFailure { pc: pc, kind: kind })
+}
+
+pub fn state_fault_at(machine: &Machine) -> Option<u64> {
+    match state_failure(&machine) {
+        Some(v) => if v.kind == StateTrap::Host { Some(v.pc) } else { None },
+        None => None,
+    }
 }
 
 pub fn state_slot(executable: &Executable) -> Option<Span> {
