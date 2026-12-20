@@ -10,6 +10,7 @@ use pointer_abi::Kind;
 pub struct State {
     authority: [u8; 32],
     authority_bound: bool,
+    current_identity: bool,
     /// Standalone C10 DefaultHost batch state and invocation-local generic carrier.
     /// Path slots refer exclusively to immutable, authenticated guest input and literals.
     pub batch_active: bool,
@@ -199,7 +200,7 @@ pub fn has_chain_id(host: &State) -> bool;
 /// Identity sysvars allowed in a deployed contract, under the original Rust v1 policy.
 pub const SYSVAR_CONTRACT_ADDRESS: u32 = 0x010024;
 pub const SYSVAR_ENTRYPOINT: u32 = 0x010025;
-/// The canonical single-key AccountId of the executing deployed contract. V1 selects
+/// The historical single-key AccountId of the executing deployed contract. V1 selects
 /// the first canonical nonidentity prime-order Ed25519 point from the marked Iroha
 /// Hash of its domain, the 60-byte canonical Bech32m address and a big-endian u32
 /// counter beginning at zero. The call reserves and charges 16 plus the 119-byte
@@ -213,6 +214,24 @@ pub fn has_contract_address(host: &State) -> bool;
 /// Record the exact selector authenticated by the contract entry dispatcher.
 pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool;
 pub fn identity_sysvar(number: u32) -> bool;
+
+/// Bind the current identity for one deployed execution. The owner has
+/// already authenticated the Ed25519 signer, canonical 60-byte address
+/// and the selected public entry. Require that exact address to be bound
+/// to this State opening. Replacing any individual binding invalidates it.
+/// Current CoreHost returns the committed signer for GET_AUTHORITY and
+/// SYSVAR_AUTHORITY, and the protocol ID of section 6.10 for the subject.
+/// Each returns a fresh AccountId TLV carrying 98 canonical Norito bytes
+/// and charges 114 gas. Address and entrypoint use Blob TLVs with the
+/// literal bytes and charge 16 plus their length.
+pub fn bind_current_identity(
+    host: &mut State,
+    authority: [u8; 32],
+    address: &[u8; 60],
+    selector: &[u8],
+    size: usize,
+) -> bool;
+pub fn has_current_identity(host: &State) -> bool;
 
 /// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
 pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);

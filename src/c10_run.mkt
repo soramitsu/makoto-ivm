@@ -176,6 +176,35 @@ pub fn deployed_call(
     })
 }
 
+pub fn bind_current_context(
+    machine: &mut Machine,
+    height: u64,
+    time_ms: u64,
+    authority: [u8; 32],
+    address: &[u8; 60],
+    selector: &[u8],
+    size: usize,
+) -> bool {
+    if height == 0
+        || !machine.protected
+        || machine.access != BoolAccess::Write
+        || machine.opened
+        || machine.cycles != 0 {
+        return false;
+    }
+    let bound = baseline_host::bind_current_identity(
+        &mut machine.host,
+        authority,
+        &address,
+        &selector,
+        size,
+    );
+    if bound {
+        baseline_host::set_block_context(&mut machine.host, height, time_ms);
+    }
+    bound
+}
+
 pub fn writes_state(executable: &Executable) -> bool {
     executable.access == BoolAccess::Write
 }
@@ -693,6 +722,11 @@ fn service(
         m.pc += 4;
         return None;
     }
+    let identity = m.protected && c10_admission::identity_service(number);
+    if identity
+        && (m.access != BoolAccess::Write || !baseline_host::has_current_identity(&m.host)) {
+        return Some(Stop::Unavailable);
+    }
     let record_op = m.access == BoolAccess::Write
         && (number == baseline_host::STATE_GET
             || number == baseline_host::STATE_SET
@@ -702,7 +736,8 @@ fn service(
         && (number == baseline_host::STATE_HAS
             || number == baseline_host::STATE_LEN
             || number == baseline_host::STATE_COUNT);
-    if !state_read
+    if !identity
+        && !state_read
         && !scan
         && !record_op
         && number != 0xf4
@@ -797,7 +832,7 @@ fn service(
             &mut backing,
         );
         written
-    } else if c10_default::handles(number) {
+    } else if !identity && c10_default::handles(number) {
         let profile = m.profile;
         let end = m.program.end;
         let mut regs = m.registers;
@@ -1111,6 +1146,9 @@ pub fn run(
     if machine.terminal != Stop::SliceComplete {
         return machine.terminal;
     }
+    if machine.program.needs_context && !baseline_host::has_current_identity(&machine.host) {
+        return Stop::Unavailable;
+    }
     if machine.access != BoolAccess::Unavailable {
         let after = machine.program.directory;
         if machine.access == BoolAccess::Read && contract_binding::bool_map(&image, after) != None {
@@ -1412,6 +1450,7 @@ fn probe_state(present: bool, length: Option<usize>, gas: u64, expected: Stop) {
         }
     };
     let program = Program {
+        needs_context: false,
         header: 48,
         first: 492,
         entry_pc: 492,
@@ -1499,6 +1538,7 @@ fn probe_write(initial: Cell, cap: u64, gas: u64, expected: Stop, spent: u64, pc
         }
     };
     let program = Program {
+        needs_context: false,
         header: 48,
         first: 776,
         entry_pc: 776,
@@ -1586,4 +1626,54 @@ fn a_sliced_state_write_replaces_or_discards_the_original_deletion() {
     probe_write(Cell::Missing, 226, 313, Stop::OutOfGas, 162, 40);
     probe_write(Cell::Missing, 226, 314, Stop::HostFault, 314, 40);
     probe_write(Cell::On, 227, 314, Stop::OutOfGas, 314, 44);
+}
+
+#[test]
+fn authority_uses_the_deployed_binding_before_default_host_dispatch() {
+    let mut image = [0u8; 56];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[48] = 0x23;
+    image[50] = 1;
+    image[51] = 0x60;
+    image[55] = 0x49;
+    let executable = match load(profile, &image, 56) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let regs = [0u64; 32];
+    let mut machine = start(executable, 140, 0, &regs);
+    let mut backing = [0u8; 144];
+    let mut published = [0u8; 0];
+    let plain = service(&image, &mut machine, 0x10023, 5, &mut backing, &mut published);
+    assert plain == None && machine.gas == 119 && machine.registers[10] == 0;
+    // Isolate the dispatcher after protected contract admission.
+    machine.protected = true;
+    machine.access = BoolAccess::Write;
+    machine.program.needs_context = true;
+    machine.cycles = 0;
+    machine.pc = 0;
+    let unbound = run(&image, &mut machine, &mut backing, &mut published, 1);
+    assert unbound == Stop::Unavailable && machine.gas == 119 && machine.cycles == 0;
+    let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
+    let selector = b"put";
+    let installed = baseline_host::set_contract_address(&mut machine.host, &address);
+    let bound = bind_current_context(&mut machine, 3, 1008, [0x54u8; 32], &address, &selector, 3);
+    baseline_memory::clear_windows(&mut machine.space);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, 144);
+    assert installed && bound && mapped;
+    let deployed = service(&image, &mut machine, 0x10023, 5, &mut backing, &mut published);
+    let late = bind_current_context(&mut machine, 3, 1008, [0x55u8; 32], &address, &selector, 3);
+    assert deployed == None && machine.gas == 0 && machine.registers[10] == 0x200000 && !late;
 }

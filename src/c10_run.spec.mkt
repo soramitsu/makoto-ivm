@@ -112,6 +112,23 @@ pub fn deployed_call(
     selector_size: usize,
 ) -> Option<Executable>;
 
+/// Bind each fresh deployed State writer after its contract address
+/// and State opening are installed and before the first run. The owner
+/// supplies the authenticated block height, transaction creation time,
+/// signing key and selected entrypoint from
+/// that exact invocation. A writer using a clock or identity service without this
+/// frame defers before any guest instruction. The standalone DefaultHost
+/// retains its original behavior.
+pub fn bind_current_context(
+    machine: &mut Machine,
+    height: u64,
+    time_ms: u64,
+    authority: [u8; 32],
+    address: &[u8; 60],
+    selector: &[u8],
+    size: usize,
+) -> bool;
+
 /// The signed logical name in the original image, if the entry needs
 /// a World binding. Bind the canonical address and exact scalar on the
 /// fresh machine before run, including for a proved missing key. A
