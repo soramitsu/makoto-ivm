@@ -8,7 +8,7 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
             profile: profile,
             protected: false,
             prepared: true,
-            argument: 0,
+            arguments: [0u64; 16],
             envelope: [0u8; 256],
             envelope_size: 0,
             precharge: 0,
@@ -73,7 +73,7 @@ pub fn public_call(
             return None;
         }
     };
-    if program.argument_words > 1
+    if program.argument_words > 16
         || (program.int_result && (program.bool_result || program.argument_words != 1))
         || (!program.int_result && !program.bool_result && program.argument_words != 0) {
         return None;
@@ -83,7 +83,7 @@ pub fn public_call(
         profile: Profile::C10AbiV1,
         protected: true,
         prepared: program.argument_words == 0,
-        argument: 0,
+        arguments: [0u64; 16],
         envelope: [0u8; 256],
         envelope_size: 0,
         precharge: 0,
@@ -156,13 +156,13 @@ pub fn prepare(
     used: usize,
     gas: u64,
 ) -> bool {
-    if !executable.protected || executable.program.argument_words != 1 || executable.prepared {
+    if !executable.protected || executable.program.argument_words == 0 || executable.prepared {
         return false;
     }
     let args = Arguments {
         start: executable.program.schema_start,
         end: executable.program.schema_end,
-        words: 1,
+        words: executable.program.argument_words,
     };
     let exact = match argument_record::charge(&args, used) {
         Some(v) => v,
@@ -185,7 +185,7 @@ pub fn prepare(
         if gas < plan.minimum || gas < plan.exact || plan.size == 0 || plan.size > envelope.len() {
             return false;
         }
-        executable.argument = 0x200000;
+        executable.arguments[0] = 0x200000;
         executable.envelope = envelope;
         executable.envelope_size = plan.size;
         executable.precharge = plan.exact;
@@ -202,7 +202,7 @@ pub fn prepare(
     if !valid {
         return false;
     }
-    executable.argument = words[0];
+    executable.arguments = words;
     executable.precharge = exact;
     executable.minimum = minimum;
     executable.prepared = true;
@@ -237,7 +237,8 @@ fn enter(m: &mut Machine) -> Stop {
         }
     }
     if m.program.argument_words != 0 {
-        let allocated_arg = baseline_host::reserve_result_word(&mut m.host, &area);
+        let count = m.program.argument_words;
+        let allocated_arg = baseline_host::reserve_arguments(&mut m.host, &area, count);
         m.arg_pointer = match allocated_arg {
             Some(v) => v,
             None => {
@@ -245,7 +246,7 @@ fn enter(m: &mut Machine) -> Stop {
             }
         };
         m.registers[10] = m.arg_pointer;
-        m.registers[11] = 1;
+        m.registers[11] = m.program.argument_words as u64;
         m.pending = true;
     }
     let allocated = baseline_host::reserve_result_word(&mut m.host, &area);
@@ -267,7 +268,11 @@ fn enter(m: &mut Machine) -> Stop {
         return Stop::OutOfGas;
     }
     m.gas -= bitmap;
-    if m.program.argument_words != 0 {
+    let mut remaining = m.program.argument_words;
+    while remaining > 0
+        decreases remaining
+    {
+        remaining -= 1;
         if m.gas == 0 {
             return Stop::OutOfGas;
         }
@@ -334,7 +339,7 @@ pub fn start(
         ready: false,
         returned: 0,
         arg_pointer: 0,
-        arg_value: executable.argument,
+        arguments: executable.arguments,
         envelope: executable.envelope,
         envelope_size: executable.envelope_size,
         limbs: [0u64; 8],
@@ -359,7 +364,7 @@ fn allowed(m: &Machine, address: u64, store: bool) -> bool {
     if address % 8 != 0 || address > u64::MAX - 8 {
         return true;
     }
-    if m.arg_pointer != 0 && address == m.arg_pointer {
+    if m.arg_pointer != 0 && address >= m.arg_pointer && address < m.result_pointer {
         return !store;
     }
     if address == m.result_pointer {
@@ -925,19 +930,20 @@ pub fn run(
         return machine.terminal;
     }
     if machine.pending {
-        let pos = match baseline_memory::offset(&machine.space, machine.arg_pointer, 8) {
+        let bytes = 8 * machine.program.argument_words;
+        let pos = match baseline_memory::offset(&machine.space, machine.arg_pointer, bytes) {
             Some(v) => v,
             None => {
                 return Stop::Unavailable;
             }
         };
-        if pos > backing.len() || backing.len() - pos < 8 {
+        if pos > backing.len() || backing.len() - pos < bytes {
             return Stop::Unavailable;
         }
         if machine.envelope_size != 0 {
             let source = match baseline_memory::offset(
                 &machine.space,
-                machine.arg_value,
+                machine.arguments[0],
                 machine.envelope_size,
             ) {
                 Some(v) => v,
@@ -960,10 +966,10 @@ pub fn run(
         }
         // Materialize the whole read-only argument table once, even across slices.
         let mut i: usize = 0;
-        while i < 8
-            decreases 8 - i
+        while i < bytes
+            decreases bytes - i
         {
-            backing[pos + i] = (machine.arg_value >> ((i * 8) as u32)) as% u8;
+            backing[pos + i] = (machine.arguments[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
             i += 1;
         }
         machine.pending = false;
@@ -1116,4 +1122,50 @@ fn protected_integer_result_preserves_sign_and_rejects_a_damaged_envelope() {
     let damaged = int_limbs(&data, 0, 84);
     let negative = [u64::MAX; 8];
     assert widened == Some(negative) && short == None && damaged == None;
+}
+
+#[test]
+fn the_second_argument_is_read_only_and_the_result_table_is_disjoint() {
+    let mut image = [0u8; 52];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[51] = 0x49;
+    let mut executable = match load(profile, &image, 52) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    // Isolate the frame owner. The Rust two-Boolean fixture has these
+    // words in declaration order and an adjacent result at 0x100010.
+    executable.protected = true;
+    executable.program.bool_result = true;
+    executable.program.argument_words = 2;
+    executable.arguments[1] = 1;
+    let initial = [0u64; 32];
+    let mut m = start(executable, 345, 0, &initial);
+    assert m.registers[10] == 0x100000 && m.registers[11] == 2;
+    assert m.registers[12] == 0x100010 && m.registers[13] == 1;
+    let read_arg = allowed(&m, 0x100008, false);
+    let write_arg = allowed(&m, 0x100008, true);
+    let read_slot = allowed(&m, 0x100010, false);
+    let write_slot = allowed(&m, 0x100010, true);
+    assert read_arg && !write_arg && !read_slot && write_slot;
+    let mut short = [7u8; 15];
+    let mut output = [0u8; 0];
+    let local = run(&image, &mut m, &mut short, &mut output, 0);
+    assert local == Stop::Unavailable && m.pending && short[0] == 7;
+    let mut backing = [7u8; 24];
+    let ready = run(&image, &mut m, &mut backing, &mut output, 0);
+    assert ready == Stop::SliceComplete && !m.pending;
+    assert backing[0] == 0 && backing[8] == 1 && backing[15] == 0 && backing[16] == 7;
 }

@@ -273,6 +273,10 @@ pub fn invoke_image(
     view: &View,
 ) -> Effect;
 
+/// Reserve the contiguous heap words of a nonempty root argument table.
+/// The following result allocation alone defines the protected result address.
+pub fn reserve_arguments(host: &mut State, space: &Layout, words: usize) -> Option<u64>;
+
 /// Allocate the protected root's aligned result word after its owner debits the call-table fee.
 pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64>;
 

@@ -1202,13 +1202,26 @@ fn input_allocation_prefix_cannot_shrink_or_exceed_the_guest_region() {
     assert valid && !stale && !overflow && size == 33;
 }
 
-pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64> {
-    if host.heap_used > space.heap_bytes || space.heap_bytes - host.heap_used < 8 {
+pub fn reserve_arguments(host: &mut State, space: &Layout, words: usize) -> Option<u64> {
+    if words == 0
+        || host.heap_used > space.heap_bytes
+        || words > (space.heap_bytes - host.heap_used) / 8 {
         host.fault = Failure::OutOfMemory;
         return None;
     }
     let address = 0x100000 + host.heap_used as u64;
-    host.heap_used += 8;
+    host.heap_used += words * 8;
+    Some(address)
+}
+
+pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64> {
+    let reserved = reserve_arguments(&mut host, &space, 1);
+    let address = match reserved {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
     host.result_word = address;
     Some(address)
 }
@@ -6350,4 +6363,17 @@ pub fn publish_summary(
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     publish_bytes(&envelope, 0, 506, 595, &mut host, &space, &mut backing)
+}
+
+#[test]
+fn root_argument_table_rejects_empty_and_oversized_reservations_atomically() {
+    let space = baseline_memory::layout(345, 24, false);
+    let mut host = start(24);
+    let empty = reserve_arguments(&mut host, &space, 0);
+    let excess = reserve_arguments(&mut host, &space, usize::MAX);
+    assert empty == None && excess == None && host.heap_used == 0;
+    let mut fresh = start(24);
+    let args = reserve_arguments(&mut fresh, &space, 2);
+    let slot = reserve_result_word(&mut fresh, &space);
+    assert args == Some(0x100000) && slot == Some(0x100010) && fresh.heap_used == 24;
 }

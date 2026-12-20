@@ -44,7 +44,7 @@ pub struct Machine {
     ready: bool,
     returned: u64,
     arg_pointer: u64,
-    arg_value: u64,
+    arguments: [u64; 16],
     envelope: [u8; 256],
     envelope_size: usize,
     limbs: [u64; 8],
@@ -60,7 +60,7 @@ pub struct Executable {
     profile: Profile,
     protected: bool,
     prepared: bool,
-    argument: u64,
+    arguments: [u64; 16],
     envelope: [u8; 256],
     envelope_size: usize,
     precharge: u64,
@@ -72,7 +72,7 @@ pub struct Executable {
 pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable>;
 
 /// Authenticate the single public callable using the image's signed type.
-/// Supports no-argument Unit, zero- or one-argument Bool, or one Int
+/// Supports no-argument Unit, Bool with zero to sixteen Boolean inputs, or one Int
 /// argument and an Int result. A View
 /// is valid here for standalone execution. The transaction caller must
 /// separately enforce the Kotoage entry kind and the World authorization.
@@ -104,8 +104,12 @@ pub fn unit(
     selector_size: usize,
 ) -> Option<Executable>;
 
-/// Authenticate a zero-argument Bool callable or one with a single Bool
-/// argument. Use needs_record and prepare before start for the latter.
+/// Authenticate a Boolean callable with up to sixteen Boolean arguments.
+/// Use needs_record and prepare before start. The signed order gives the
+/// read-only heap table, one little-endian word per parameter. The result
+/// starts immediately after that table. Each argument costs one node and
+/// one word validation, debited separately in declaration order. The
+/// admission bound reserves the original record length a second time.
 pub fn boolean(
     image: &[u8],
     used: usize,
