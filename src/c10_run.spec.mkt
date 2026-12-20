@@ -45,6 +45,9 @@ pub struct Machine {
     returned: u64,
     arg_pointer: u64,
     arg_value: u64,
+    envelope: [u8; 256],
+    envelope_size: usize,
+    limbs: [u64; 8],
     pending: bool,
     // One bit per aligned STORE64 in a frame of at most four MiB.
     written: [u64; 8192],
@@ -58,6 +61,8 @@ pub struct Executable {
     protected: bool,
     prepared: bool,
     argument: u64,
+    envelope: [u8; 256],
+    envelope_size: usize,
     precharge: u64,
     minimum: u64,
 }
@@ -111,6 +116,34 @@ pub fn boolean(
     selector: &[u8],
     selector_size: usize,
 ) -> Option<Executable>;
+
+/// One public Int parameter and one Int result. The fresh VM reserves the
+/// authenticated TLV in read-only INPUT, then places its pointer in the
+/// heap argument table. The gas bound includes seven bytes of alignment
+/// slack. The actual charge includes the aligned length of the envelope.
+/// In addition to the node and word checks, each pointer costs 16 plus
+/// its complete TLV size on both entry and return, before payload validation.
+pub fn integer(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable>;
+
+/// The protected result word is the guest pointer. Expose the validated
+/// signed value as eight little-endian two's-complement limbs, including
+/// sign extension to 512 bits. Only a completed Int invocation can return it.
+#[derive(Copy)]
+pub struct Integer {
+    pub pointer: u64,
+    pub limbs: [u64; 8],
+}
+pub fn returned_int(machine: &Machine) -> Option<Integer>;
 
 /// The argument schema is bound to the signed image. A required record must
 /// be canonical, must match that schema, and must fit the preparation bound.

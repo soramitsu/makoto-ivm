@@ -1,3 +1,6 @@
+use numeric_frame::NumericKind;
+use pointer_abi::Kind;
+
 pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
     match c10_admission::admit(profile, &image, used) {
         Some(v) => Some(Executable {
@@ -6,6 +9,8 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
             protected: false,
             prepared: true,
             argument: 0,
+            envelope: [0u8; 256],
+            envelope_size: 0,
             precharge: 0,
             minimum: 0,
         }),
@@ -14,6 +19,62 @@ pub fn load(profile: Profile, image: &[u8], used: usize) -> Option<Executable> {
 }
 
 pub fn public_call(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    let accepted = admit_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    );
+    match accepted {
+        Some(v) => if v.program.int_result { None } else { Some(v) },
+        None => None,
+    }
+}
+
+pub fn integer(
+    image: &[u8],
+    used: usize,
+    manifest: &[u8],
+    signed_bytes: usize,
+    signer: &[u8; 32],
+    signature: &[u8; 64],
+    registered: &[u8; 32],
+    selector: &[u8],
+    selector_size: usize,
+) -> Option<Executable> {
+    let accepted = admit_call(
+        &image,
+        used,
+        &manifest,
+        signed_bytes,
+        &signer,
+        &signature,
+        &registered,
+        &selector,
+        selector_size,
+    );
+    match accepted {
+        Some(v) => if !v.program.int_result { None } else { Some(v) },
+        None => None,
+    }
+}
+
+fn admit_call(
     image: &[u8],
     used: usize,
     manifest: &[u8],
@@ -40,7 +101,9 @@ pub fn public_call(
             return None;
         }
     };
-    if program.argument_words > 1 || (!program.bool_result && program.argument_words != 0) {
+    if program.argument_words > 1
+        || (program.int_result && (program.bool_result || program.argument_words != 1))
+        || (!program.int_result && !program.bool_result && program.argument_words != 0) {
         return None;
     }
     Some(Executable {
@@ -49,6 +112,8 @@ pub fn public_call(
         protected: true,
         prepared: program.argument_words == 0,
         argument: 0,
+        envelope: [0u8; 256],
+        envelope_size: 0,
         precharge: 0,
         minimum: 0,
     })
@@ -133,6 +198,29 @@ pub fn prepare(
             return false;
         }
     };
+    if executable.program.int_result {
+        if gas < exact + used as u64 + 7 {
+            return false;
+        }
+        let mut envelope = [0u8; 256];
+        let checked = argument_record::integer(&image, &args, &record, used, &mut envelope);
+        let plan = match checked {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if gas < plan.minimum || gas < plan.exact || plan.size == 0 || plan.size > envelope.len() {
+            return false;
+        }
+        executable.argument = 0x200000;
+        executable.envelope = envelope;
+        executable.envelope_size = plan.size;
+        executable.precharge = plan.exact;
+        executable.minimum = plan.minimum;
+        executable.prepared = true;
+        return true;
+    }
     let minimum = exact + used as u64;
     if minimum > gas {
         return false;
@@ -156,12 +244,26 @@ pub fn returned_bool(machine: &Machine) -> Option<bool> {
     None
 }
 
+pub fn returned_int(machine: &Machine) -> Option<Integer> {
+    if machine.ready && machine.program.int_result && machine.terminal == Stop::Halted {
+        return Some(Integer { pointer: machine.returned, limbs: machine.limbs });
+    }
+    None
+}
+
 fn enter(m: &mut Machine) -> Stop {
     if m.gas < 8 {
         return Stop::OutOfGas;
     }
     m.gas -= 8;
     let area = m.space;
+    if m.envelope_size > 0 {
+        let length = m.envelope_size;
+        let reserved = baseline_host::reserve_input(&mut m.host, length);
+        if !reserved {
+            return Stop::Unavailable;
+        }
+    }
     if m.program.argument_words != 0 {
         let allocated_arg = baseline_host::reserve_result_word(&mut m.host, &area);
         m.arg_pointer = match allocated_arg {
@@ -202,12 +304,22 @@ fn enter(m: &mut Machine) -> Stop {
             return Stop::OutOfGas;
         }
         m.gas -= 8;
+        if m.program.int_result {
+            let pointer_charge = 16 + m.envelope_size as u64;
+            if m.gas < pointer_charge {
+                return Stop::OutOfGas;
+            }
+            m.gas -= pointer_charge;
+        }
     }
     Stop::SliceComplete
 }
 
 pub fn returned_unit(machine: &Machine) -> bool {
-    machine.ready && !machine.program.bool_result && machine.terminal == Stop::Halted
+    machine.ready
+        && !machine.program.bool_result
+        && !machine.program.int_result
+        && machine.terminal == Stop::Halted
 }
 
 pub fn start(
@@ -251,6 +363,9 @@ pub fn start(
         returned: 0,
         arg_pointer: 0,
         arg_value: executable.argument,
+        envelope: executable.envelope,
+        envelope_size: executable.envelope_size,
+        limbs: [0u64; 8],
         pending: false,
         written: [0u64; 8192],
     };
@@ -299,7 +414,107 @@ fn record(m: &mut Machine, address: u64) {
     }
 }
 
-fn complete(m: &mut Machine, backing: &[u8], target: u64) -> Stop {
+// Widen only a canonical fixed Int frame. Verify the complete TLV digest,
+// schema, checksum, exact length and minimal sign encoding before copying.
+fn int_limbs(data: &[u8], start: usize, end: usize) -> Option<[u64; 8]> {
+    let view = match pointer_abi::open_range(&data, start, end) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let last = view.start + view.length;
+    if view.kind != Kind::Int
+        || !numeric_frame::valid(NumericKind::Integer, &data, view.start, last) {
+        return None;
+    }
+    let first = view.start + 44;
+    let sign = if first < last && data[last - 1] >= 128 { 255u8 } else { 0u8 };
+    let mut words = [0u64; 8];
+    let mut i: usize = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        let byte = if first + i < last { data[first + i] } else { sign };
+        words[i / 8] |= (byte as u64) <<% ((8 * (i % 8)) as u32);
+        i += 1;
+    }
+    Some(words)
+}
+
+fn invalid_int(m: &mut Machine) -> Stop {
+    m.host.fault = Failure::NoritoInvalid;
+    Stop::HostFault
+}
+
+// Charge the complete self-described envelope only after proving it is
+// owned. A short local workspace is retryable and has no pointer charge.
+fn read_int(m: &mut Machine, data: &[u8], start: usize, available: usize) -> Stop {
+    if available < 7 {
+        return invalid_int(&mut m);
+    }
+    if start > data.len() || data.len() - start < 7 {
+        return Stop::Unavailable;
+    }
+    let length = match byteorder::read_uint(&data, start + 3, data.len(), 4, Endian::Big) {
+        Some(v) => v,
+        None => {
+            return Stop::Unavailable;
+        }
+    };
+    if length + 39 > available as u64 {
+        return invalid_int(&mut m);
+    }
+    let total = length as usize + 39;
+    if data.len() - start < total {
+        return Stop::Unavailable;
+    }
+    let price = 16 + total as u64;
+    if m.gas < price {
+        return Stop::OutOfGas;
+    }
+    m.gas -= price;
+    let limbs = match int_limbs(&data, start, start + total) {
+        Some(v) => v,
+        None => {
+            return invalid_int(&mut m);
+        }
+    };
+    m.limbs = limbs;
+    Stop::SliceComplete
+}
+
+fn complete_int(m: &mut Machine, backing: &[u8], image: &[u8], pointer: u64) -> Stop {
+    if pointer < 0x100000 {
+        let view = baseline_image::current_view(&m.program);
+        let literal = match baseline_image::pointer(&image, &view, pointer) {
+            Some(v) => v,
+            None => {
+                return invalid_int(&mut m);
+            }
+        };
+        let outcome = read_int(&mut m, &image, literal.start, literal.end - literal.start);
+        return outcome;
+    }
+    let end = if pointer < 0x200000 {
+        0x100000 + baseline_host::heap_used(&m.host) as u64
+    } else {
+        0x210000u64
+    };
+    if pointer >= end || end - pointer < 7 {
+        return invalid_int(&mut m);
+    }
+    let pos = match baseline_memory::offset(&m.space, pointer, 7) {
+        Some(v) => v,
+        None => {
+            return Stop::Unavailable;
+        }
+    };
+    let outcome = read_int(&mut m, &backing, pos, (end - pointer) as usize);
+    outcome
+}
+
+fn complete(m: &mut Machine, backing: &[u8], image: &[u8], target: u64) -> Stop {
     if target != m.program.end as u64 || m.registers[11] != 1 {
         return Stop::ControlFlowViolation;
     }
@@ -327,7 +542,12 @@ fn complete(m: &mut Machine, backing: &[u8], target: u64) -> Stop {
             return Stop::Unavailable;
         }
     };
-    if bits > 1 || (!m.program.bool_result && bits != 0) {
+    if m.program.int_result {
+        let validated = complete_int(&mut m, &backing, &image, bits);
+        if validated != Stop::SliceComplete {
+            return validated;
+        }
+    } else if bits > 1 || (!m.program.bool_result && bits != 0) {
         return Stop::InvalidResult;
     }
     if m.registers[31] != c10_memory::stack_top(&m.space) {
@@ -692,7 +912,7 @@ fn step(image: &[u8], m: &mut Machine, backing: &mut [u8], published: &mut [u8])
         let align = (program.first as u64) & 3;
         target = (((first +% imm) -% align) & !3u64) | align;
         if m.protected {
-            let done = complete(&mut m, &backing, target);
+            let done = complete(&mut m, &backing, &image, target);
             if done == Stop::Unavailable {
                 m.gas += price + 9;
             }
@@ -742,12 +962,36 @@ pub fn run(
         if pos > backing.len() || backing.len() - pos < 8 {
             return Stop::Unavailable;
         }
+        if machine.envelope_size != 0 {
+            let source = match baseline_memory::offset(
+                &machine.space,
+                machine.arg_value,
+                machine.envelope_size,
+            ) {
+                Some(v) => v,
+                None => {
+                    return Stop::Unavailable;
+                }
+            };
+            if machine.envelope_size > machine.envelope.len()
+                || source > backing.len()
+                || machine.envelope_size > backing.len() - source {
+                return Stop::Unavailable;
+            }
+            let mut j: usize = 0;
+            while j < machine.envelope_size
+                decreases machine.envelope_size - j
+            {
+                backing[source + j] = machine.envelope[j];
+                j += 1;
+            }
+        }
         // Materialize the whole read-only argument table once, even across slices.
         let mut i: usize = 0;
         while i < 8
             decreases 8 - i
         {
-            backing[pos + i] = if i == 0 { machine.arg_value as u8 } else { 0u8 };
+            backing[pos + i] = (machine.arg_value >> ((i * 8) as u32)) as% u8;
             i += 1;
         }
         machine.pending = false;
@@ -883,4 +1127,21 @@ pub fn exhausted_at(machine: &Machine) -> Option<u64> {
         return None;
     }
     Some(machine.pc - machine.program.first as u64)
+}
+
+#[test]
+fn protected_integer_result_preserves_sign_and_rejects_a_damaged_envelope() {
+    let minus = numeric_frame::int_word(u64::MAX, true);
+    let mut frame_bytes = [0u8; 108];
+    let size = numeric_frame::write_int_word(&minus, &mut frame_bytes);
+    assert size == Some(45usize);
+    let mut data = [0u8; 147];
+    let total = pointer_abi::encode(Kind::Int, &frame_bytes, 45, &mut data);
+    assert total == Some(84usize);
+    let widened = int_limbs(&data, 0, 84);
+    let short = int_limbs(&data, 0, 83);
+    data[83] ^= 2;
+    let damaged = int_limbs(&data, 0, 84);
+    let negative = [u64::MAX; 8];
+    assert widened == Some(negative) && short == None && damaged == None;
 }

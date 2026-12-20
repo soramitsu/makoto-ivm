@@ -1,3 +1,24 @@
+use numeric_frame::NumericKind;
+use program_header::Profile;
+use pointer_abi::Kind;
+const RECORD_ID: [u8; 16] = [
+    0x87u8,
+    0xea,
+    0xbd,
+    0x05,
+    0xa0,
+    0xda,
+    0xe4,
+    0x71,
+    0x9e,
+    0x42,
+    0x1c,
+    0xa8,
+    0x15,
+    0xf3,
+    0x44,
+    0x49,
+];
 const SCHEMA_ID: [u8; 16] = [
     0xc8,
     0x79,
@@ -28,6 +49,78 @@ pub fn charge(args: &Arguments, record_size: usize) -> Option<u64> {
     Some(32 + record_size as u64 + 40 + (args.end - args.start) as u64 + 8 * (args.words as u64))
 }
 
+// Both scalar paths bind the original atom tape to the canonical schema frame.
+fn atoms(image: &[u8], args: &Arguments, record: &[u8], used: usize) -> Option<usize> {
+    if args.end > image.len() || used > record.len() {
+        return None;
+    }
+    let record_id = RECORD_ID;
+    let v = match frame::open_frame(&record, used, &record_id, 8) {
+        Some(f) => f,
+        None => {
+            return None;
+        }
+    };
+    if v.layout != Layout::Compact {
+        return None;
+    }
+    let h = match payload::read_field(&record, v.start, used, Layout::Compact) {
+        Some(f) => f,
+        None => {
+            return None;
+        }
+    };
+    if h.end - h.start != 32 {
+        return None;
+    }
+    let tape = match payload::read_field(&record, h.end, used, Layout::Compact) {
+        Some(f) => f,
+        None => {
+            return None;
+        }
+    };
+    if tape.end != used
+        || byteorder::read_uint(&record, tape.start, used, 8, Endian::Little)
+            != Some(args.words as u64) {
+        return None;
+    }
+    let schema_id = SCHEMA_ID;
+    let n = args.end - args.start;
+    let mut schema = [0u8; 2088];
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        schema[40 + i] = image[args.start + i];
+        i += 1;
+    }
+    let sealed = frame::seal_frame(&mut schema, &schema_id, Layout::Compact, 8, 40 + n);
+    if sealed != Some(40 + n) {
+        return None;
+    }
+    let domain = b"KOTODAMA_ENTRYPOINT_ARGUMENT_SCHEMA_V1";
+    let zero = [0u8];
+    let mut hash = blake2::start();
+    let a = blake2::update(&mut hash, &domain, 0, domain.len());
+    let b = blake2::update(&mut hash, &zero, 0, 1);
+    let c = blake2::update(&mut hash, &schema, 0, 40 + n);
+    if !a || !b || !c {
+        return None;
+    }
+    let mut actual = blake2::finish(&hash);
+    actual[31] |= 1;
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if actual[i] != record[h.start + i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(tape.start + 8)
+}
+
 pub fn decode(
     image: &[u8],
     args: &Arguments,
@@ -35,57 +128,15 @@ pub fn decode(
     used: usize,
     decoded: &mut [u64; 16],
 ) -> bool {
-    if charge(&args, used) == None || args.end > image.len() || used > record.len() {
+    if charge(&args, used) == None {
         return false;
     }
-    let record_id = [
-        0x87u8,
-        0xea,
-        0xbd,
-        0x05,
-        0xa0,
-        0xda,
-        0xe4,
-        0x71,
-        0x9e,
-        0x42,
-        0x1c,
-        0xa8,
-        0x15,
-        0xf3,
-        0x44,
-        0x49,
-    ];
-    let v = match frame::open_frame(&record, used, &record_id, 8) {
-        Some(f) => f,
+    let mut at = match atoms(&image, &args, &record, used) {
+        Some(v) => v,
         None => {
             return false;
         }
     };
-    if v.layout != Layout::Compact {
-        return false;
-    }
-    let h = match payload::read_field(&record, v.start, used, Layout::Compact) {
-        Some(f) => f,
-        None => {
-            return false;
-        }
-    };
-    if h.end - h.start != 32 {
-        return false;
-    }
-    let tape = match payload::read_field(&record, h.end, used, Layout::Compact) {
-        Some(f) => f,
-        None => {
-            return false;
-        }
-    };
-    if tape.end != used
-        || byteorder::read_uint(&record, tape.start, used, 8, Endian::Little)
-            != Some(args.words as u64) {
-        return false;
-    }
-    let mut at = tape.start + 8;
     let mut local = [0u64; 16];
     let mut i: usize = 0;
     while i < args.words
@@ -111,40 +162,6 @@ pub fn decode(
     if at != used {
         return false;
     }
-    let schema_id = SCHEMA_ID;
-    let n = args.end - args.start;
-    let mut schema = [0u8; 2088];
-    i = 0;
-    while i < n
-        decreases n - i
-    {
-        schema[40 + i] = image[args.start + i];
-        i += 1;
-    }
-    let sealed = frame::seal_frame(&mut schema, &schema_id, Layout::Compact, 8, 40 + n);
-    if sealed != Some(40 + n) {
-        return false;
-    }
-    let domain = b"KOTODAMA_ENTRYPOINT_ARGUMENT_SCHEMA_V1";
-    let zero = [0u8];
-    let mut hash = blake2::start();
-    let a = blake2::update(&mut hash, &domain, 0, domain.len());
-    let b = blake2::update(&mut hash, &zero, 0, 1);
-    let c = blake2::update(&mut hash, &schema, 0, 40 + n);
-    if !a || !b || !c {
-        return false;
-    }
-    let mut actual = blake2::finish(&hash);
-    actual[31] |= 1;
-    i = 0;
-    while i < 32
-        decreases 32 - i
-    {
-        if actual[i] != record[h.start + i] {
-            return false;
-        }
-        i += 1;
-    }
     i = 0;
     while i < args.words
         decreases args.words - i
@@ -153,6 +170,80 @@ pub fn decode(
         i += 1;
     }
     true
+}
+
+pub fn integer(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    envelope: &mut [u8; 256],
+) -> Option<IntArgument> {
+    let base = match charge(&args, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if args.words != 1 || !contract_binding::integer_argument(&image, args.start, args.end) {
+        return None;
+    }
+    let start = match atoms(&image, &args, &record, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let atom = match payload::read_field(&record, start, used, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    // Pointer(Vec<u8>) is variant 2. Its sole field contains a counted byte vector.
+    if atom.end != used
+        || byteorder::read_uint(&record, atom.start, atom.end, 4, Endian::Little) != Some(2) {
+        return None;
+    }
+    let field = match payload::read_field(&record, atom.start + 4, atom.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let bytes = match payload::read_bytes(&record, field.start, field.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let n = bytes.end - bytes.start;
+    if field.end != atom.end || bytes.end != field.end || n > envelope.len() {
+        return None;
+    }
+    let tlv = match pointer_abi::open_range(&record, bytes.start, bytes.end) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if tlv.kind != Kind::Int
+        || !pointer_abi::allowed(Profile::C10AbiV1, tlv.kind)
+        || !numeric_frame::valid(NumericKind::Integer, &record, tlv.start, tlv.start + tlv.length) {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < n
+        decreases n - i
+    {
+        envelope[i] = record[bytes.start + i];
+        i += 1;
+    }
+    Some(IntArgument {
+        size: n,
+        exact: base + (8 * ((n + 7) / 8)) as u64,
+        minimum: base + used as u64 + 7,
+    })
 }
 
 #[test]
@@ -164,6 +255,26 @@ fn preparation_charges_record_schema_and_one_table_allocation() {
     let bad = b"";
     let rejected = decode(&bad, &args, &bad, 0, &mut out);
     assert !rejected && out[0] == 9;
+}
+
+// Public Sample.run(int value) from the signed Rust C10 comparison.
+// A one-octet negative Int occupies 84 envelope bytes and 88 aligned bytes.
+#[test]
+fn one_signed_pointer_binds_the_schema_and_preserves_failed_output() {
+    let schema = b"\x24\x01\x00\x00\x00\x00\x00\x00\x00\x1b\x06\x05\x76\x61\x6c\x75\x65\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x00\x00\x00\x00";
+    let mut record = b"\x4e\x52\x54\x30\x00\x00\x87\xea\xbd\x05\xa0\xda\xe4\x71\x9e\x42\x1c\xa8\x15\xf3\x44\x49\x00\x8c\x00\x00\x00\x00\x00\x00\x00\x5b\x3d\x00\x76\xbf\x1a\x29\x00\x02\x20\xae\x4f\xc0\x06\x7f\x74\x3c\x94\x06\xdb\xb8\x66\xf2\xe7\x13\x07\x67\x75\x4f\x36\xdf\xb4\x3e\xff\xcd\xb1\x1e\xb9\xdc\xac\x72\x3d\x6a\x01\x00\x00\x00\x00\x00\x00\x00\x61\x02\x00\x00\x00\x5c\x54\x00\x00\x00\x00\x00\x00\x00\x00\x11\x01\x00\x00\x00\x2d\x4e\x52\x54\x30\x00\x00\x07\xc0\x39\x45\x73\x63\xb9\xe1\xd3\x6b\xbd\x31\xd9\x3d\xec\x4a\x00\x05\x00\x00\x00\x00\x00\x00\x00\x32\xff\xe0\xb9\xcc\x04\x64\x77\x00\x01\x00\x00\x00\xff\xa2\xe0\x8c\xf0\xc9\xd8\x0c\xe6\x53\x6a\x7f\xb0\x2b\xd8\xd7\x9c\xf4\x4b\xe5\xd1\x72\xcb\xe8\xab\x90\x4e\x2a\x0b\xd6\xca\x89\xab";
+    let args = Arguments { start: 0, end: schema.len(), words: 1 };
+    let mut out = [55u8; 256];
+    let checked = integer(&schema, &args, &record, record.len(), &mut out);
+    assert checked == Some(IntArgument { size: 84, exact: 385, minimum: 484 });
+    assert out[51] == 255 && out[83] == record[179] && out[84] == 55;
+    record[179] ^= 1;
+    let schema_id = RECORD_ID;
+    let sealed = frame::seal_frame(&mut record, &schema_id, Layout::Compact, 8, 180);
+    assert sealed == Some(180);
+    let mut slot = [55u8; 256];
+    let broken = integer(&schema, &args, &record, record.len(), &mut slot);
+    assert broken == None && slot == [55u8; 256];
 }
 
 pub fn reserve(record: usize, schema: usize) -> Option<u64> {

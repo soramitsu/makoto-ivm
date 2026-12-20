@@ -12,7 +12,31 @@ pub fn decode(
     decoded: &mut [u64; 16],
 ) -> bool;
 
-/// Exact stock prepared-record charge for the bounded Boolean schema, including materialization.
+/// Validated pointer bytes and preparation costs for one public Int argument.
+/// The result word and guest instructions are charged separately.
+#[derive(Copy)]
+pub struct IntArgument {
+    pub size: usize,
+    pub exact: u64,
+    pub minimum: u64,
+}
+
+/// Open one Pointer atom under the selected signed C10 Int schema. Check the
+/// record hash, ABI v1 envelope and canonical IntValueV1 before copying the
+/// complete envelope into the destination prefix. Failure preserves the buffer.
+/// Rust reserves the whole record plus seven bytes of pointer alignment before
+/// decode. The caller checks this bound in advance. Successful preparation
+/// charges only the actual aligned envelope in addition to the base charge.
+pub fn integer(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    envelope: &mut [u8; 256],
+) -> Option<IntArgument>;
+
+/// Preparation base, record, canonical schema frame and argument word table.
+/// This is the exact Bool charge. Int additionally pays for its aligned TLV.
 pub fn charge(args: &Arguments, record_size: usize) -> Option<u64>;
 
 pub const DECODE: u32 = 0x10026;
