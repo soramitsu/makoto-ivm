@@ -499,20 +499,25 @@ quantity and scale. The authenticated signer owns the selected Global
 holding. All transfers in the queue must name one common recipient.
 
 After `bind_current_context`, use `c10_run::bind_current_transfer` to bind
-the selected Global definition when `needs_transfer` is true. The holding
-for `GET_ACCOUNT_BALANCE` is bound independently by `bind_current_balance`.
-It may use another definition, such as the fee currency. Reads observe
-the authenticated opening throughout the call.
+the selected Global definition when `needs_transfer` is true. If the fee
+currency is distinct, `bind_current_secondary` can then bind its definition
+for explicit guest burns. Both bindings must precede the first slice.
+Secondary mints and transfers defer locally. The holding for
+`GET_ACCOUNT_BALANCE` is bound independently by `bind_current_balance`.
+Reads observe the authenticated opening throughout the call. A balance
+query binding alone never enables a secondary burn.
 
 After a valid Unit return, enumerate positions from zero up to
 `movement_count` in order. At each index `movement_kind` returns the raw
 syscall number (0x22 mint, 0x23 burn, 0x2c scoped transfer), and
-`movement_at` returns the quantity. `movement_recipient` returns the
-50-byte account commitment only if at least one transfer was queued.
+`movement_at` returns the quantity. `movement_secondary` is true only for
+a published burn of the second definition. `movement_recipient` returns
+the 50-byte account commitment only if at least one transfer was queued.
 Hidden and absent entries report kind zero and no quantity. A failed call
 discards all instructions and provisional State changes. The peer checks
-the deployed subject's authority and applies each instruction to the
-preceding result before charging the signer the final fee.
+the deployed subject's authority for each operation and definition, applies
+each instruction to the preceding result for that holding, then charges
+the final fee separately from any guest burn.
 
 The Rust `ledger-mixed` guest requests a mint of 30, a transfer of 17 and
 a burn of 9. Their retained sizes are 241, 305 and 241 bytes. Together
@@ -521,8 +526,8 @@ with the 227-byte State write the guest needs 1,014 bytes. A cap of
 second definition while the signer pays in the original fee currency.
 
 The transfer and supply accessors below expose a queue only when all
-instructions have the same kind. Use the movement accessors for a guest
-that may combine instructions.
+instructions have the same kind and use the primary definition. Use the
+movement accessors for a guest that may combine instructions or assets.
 
 ### Current deployed asset transfers
 
@@ -562,7 +567,7 @@ and the ledger rejects the second debit during settlement.
 
 ### Current deployed mint and burn
 
-A different account for a supply change, a different movement definition,
+A different account for a supply change, an unbound movement definition,
 a zero quantity or a 33rd instruction defers locally.
 
 `MINT_ASSET` and `BURN_ASSET` check the account, definition and quantity

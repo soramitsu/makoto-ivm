@@ -39,10 +39,12 @@ pub fn start(heap_ceiling: usize) -> State {
         physical_size: 0,
         balance: balance_read::empty(),
         transfer_definition: [0u8; 16],
+        secondary_definition: [0u8; 16],
         transfer_recipient: [0u8; 50],
         has_transfer_recipient: false,
         transfer_used: 0,
         movement_kinds: [0u8; 32],
+        secondary_burns: [false; 32],
         transfer_magnitudes: [0u8; 2048],
         transfer_scales: [0u8; 32],
         registration_owner: false,
@@ -164,6 +166,7 @@ fn account_result(
 fn invalidate_current_identity(host: &mut State) {
     host.current_identity = false;
     host.transfer_definition = [0u8; 16];
+    host.secondary_definition = [0u8; 16];
     host.transfer_recipient = [0u8; 50];
     host.has_transfer_recipient = false;
     host.transfer_used = 0;
@@ -3586,6 +3589,7 @@ pub fn finish_scalar(host: &mut State, returned: bool) {
     host.balance = balance_read::empty();
     ledger_effects::seal(&mut host.queue);
     host.transfer_definition = [0u8; 16];
+    host.secondary_definition = [0u8; 16];
     if !returned {
         host.transfer_recipient = [0u8; 50];
         host.has_transfer_recipient = false;
@@ -5925,10 +5929,23 @@ pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool {
         return false;
     }
     host.transfer_definition = [0u8; 16];
+    host.secondary_definition = [0u8; 16];
     if !host.current_identity || !transfer_input::valid_definition(definition) {
         return false;
     }
     host.transfer_definition = definition;
+    true
+}
+
+pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool {
+    if !current_transfer_bound(&host)
+        || host.transfer_used != 0
+        || host.secondary_definition != [0u8; 16]
+        || definition == host.transfer_definition
+        || !transfer_input::valid_definition(definition) {
+        return false;
+    }
+    host.secondary_definition = definition;
     true
 }
 
@@ -5948,6 +5965,10 @@ pub fn movement_kind(host: &State, index: usize) -> u32 {
     if index < movement_count(&host) { host.movement_kinds[index] as u32 } else { 0 }
 }
 
+pub fn movement_secondary(host: &State, index: usize) -> bool {
+    index < movement_count(&host) && host.secondary_burns[index]
+}
+
 pub fn movement_recipient(host: &State) -> Option<[u8; 50]> {
     if movement_count(&host) > 0 && host.has_transfer_recipient {
         Some(host.transfer_recipient)
@@ -5960,7 +5981,7 @@ pub fn movement_recipient(host: &State) -> Option<[u8; 50]> {
 // filtered subset that could settle without its preceding credit or debit.
 fn homogeneous_kind(host: &State) -> u32 {
     let count = movement_count(&host);
-    if count == 0 {
+    if count == 0 || host.secondary_burns[0] {
         return 0;
     }
     let first = host.movement_kinds[0];
@@ -5968,7 +5989,7 @@ fn homogeneous_kind(host: &State) -> u32 {
     while i < count
         decreases count - i
     {
-        if host.movement_kinds[i] != first {
+        if host.movement_kinds[i] != first || host.secondary_burns[i] {
             return 0;
         }
         i += 1;
@@ -6190,7 +6211,12 @@ fn ledger_instruction(
         i += 1;
     }
     let signer = account_commitment::single_id(0, &host.authority, 0, 32);
-    if signer != Some(source) || definition != host.transfer_definition {
+    let secondary = definition != host.transfer_definition;
+    if signer != Some(source)
+        || (secondary
+            && (number != BURN_ASSET
+                || host.secondary_definition == [0u8; 16]
+                || definition != host.secondary_definition)) {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let retained = if number == TRANSFER_ASSET_SCOPED {
@@ -6204,7 +6230,7 @@ fn ledger_instruction(
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
-    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number)
+    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number, secondary)
 }
 
 fn queue_ledger_effect(
@@ -6214,6 +6240,7 @@ fn queue_ledger_effect(
     bytes: u64,
     quote: u64,
     number: u32,
+    secondary: bool,
 ) -> Effect {
     let at = host.transfer_used;
     if bytes > host.retained.max_bytes - host.retained.bytes {
@@ -6238,6 +6265,7 @@ fn queue_ledger_effect(
         host.has_transfer_recipient = true;
     }
     host.movement_kinds[at] = number as u8;
+    host.secondary_burns[at] = secondary;
     pointer_transport::copy_literal(
         &mut host.transfer_magnitudes,
         &amount.magnitude,
@@ -7209,6 +7237,38 @@ fn current_contract_identity_prices_the_actual_payload_and_invalidates_on_rebind
 }
 
 #[test]
+fn secondary_burn_is_hidden_from_primary_supply_and_expires_on_rollback() {
+    let mut host = start(0);
+    host.current_identity = true;
+    let primary = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
+    let mut fee = primary;
+    fee[15] ^= 1;
+    let early = bind_current_secondary(&mut host, fee);
+    let opened = bind_current_transfer(&mut host, primary);
+    let bound = bind_current_secondary(&mut host, fee);
+    assert !early && opened && bound;
+    let q = quantity::from_u64(9);
+    let at = [0u8; 50];
+    let first = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, true);
+    let hidden = movement_secondary(&host, 0);
+    assert first.charge == 150 && !hidden;
+    finish_scalar(&mut host, false);
+    let dropped = movement_count(&host);
+    let expired = movement_secondary(&host, 0);
+    assert dropped == 0 && !expired && host.secondary_definition == [0u8; 16];
+    let rebound = bind_current_transfer(&mut host, primary);
+    let restored = bind_current_secondary(&mut host, fee);
+    assert rebound && restored;
+    let a = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, false);
+    let b = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, true);
+    finish_scalar(&mut host, true);
+    let main = movement_secondary(&host, 0);
+    let other = movement_secondary(&host, 1);
+    let old_view = supply_count(&host);
+    assert a.charge == 150 && b.charge == 150 && !main && other && old_view == 0;
+}
+
+#[test]
 fn supply_capacity_preserves_scale_and_discards_stale_bindings() {
     let mut host = start(0);
     let mut amount = quantity::from_u64(17);
@@ -7224,12 +7284,12 @@ fn supply_capacity_preserves_scale_and_discards_stale_bindings() {
             decreases 32 - i
         {
             amount.scale = (i % 29) as u32;
-            let paid = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind);
+            let paid = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, false);
             assert paid.charge == 150 && paid.write_register && paid.value == 0;
             i += 1;
         }
         let hidden = supply_count(&host);
-        let extra = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind);
+        let extra = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, false);
         assert hidden == 0 && extra.charge == 0 && host.fault == Failure::Workspace;
         assert host.retained.items == 32 && host.retained.bytes == 32 * 241;
         finish_scalar(&mut host, true);
@@ -7274,6 +7334,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
             305,
             180,
             TRANSFER_ASSET_SCOPED,
+            false,
         );
         assert paid.charge == 180 && paid.write_register && paid.value == 0;
         if i == 0 {
@@ -7284,6 +7345,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
                 305,
                 180,
                 TRANSFER_ASSET_SCOPED,
+                false,
             );
             assert changed.charge == 0
                 && host.fault == Failure::Workspace
@@ -7296,13 +7358,37 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
     assert pending == 0 && hidden == None && host.retained.items == 32;
     host.retained.max_items = 32;
     host.retained.max_bytes = 32 * 305 + 304;
-    let bytes = queue_ledger_effect(&mut host, recipient, amount, 305, 180, TRANSFER_ASSET_SCOPED);
+    let bytes = queue_ledger_effect(
+        &mut host,
+        recipient,
+        amount,
+        305,
+        180,
+        TRANSFER_ASSET_SCOPED,
+        false,
+    );
     assert bytes.charge == 180 && host.fault == Failure::HostOutputBytesExceeded;
     host.retained.max_bytes += 1;
-    let items = queue_ledger_effect(&mut host, recipient, amount, 305, 180, TRANSFER_ASSET_SCOPED);
+    let items = queue_ledger_effect(
+        &mut host,
+        recipient,
+        amount,
+        305,
+        180,
+        TRANSFER_ASSET_SCOPED,
+        false,
+    );
     assert items.charge == 180 && host.fault == Failure::HostOutputItemsExceeded;
     host.retained.max_items = 33;
-    let extra = queue_ledger_effect(&mut host, recipient, amount, 305, 180, TRANSFER_ASSET_SCOPED);
+    let extra = queue_ledger_effect(
+        &mut host,
+        recipient,
+        amount,
+        305,
+        180,
+        TRANSFER_ASSET_SCOPED,
+        false,
+    );
     assert extra.charge == 0 && host.fault == Failure::Workspace && host.retained.items == 32;
     assert host.retained.bytes == 32 * 305 && host.transfer_used == 32;
     // Model a successful return at the capacity boundary on the same

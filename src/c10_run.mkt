@@ -222,15 +222,27 @@ pub fn needs_transfer(executable: &Executable) -> bool {
     executable.program.needs_transfer
 }
 
+fn may_bind_movement(machine: &Machine) -> bool {
+    machine.protected
+        && machine.access == BoolAccess::Write
+        && machine.program.needs_transfer
+        && !machine.opened
+        && machine.cycles == 0
+}
+
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool {
-    if !machine.protected
-        || machine.access != BoolAccess::Write
-        || !machine.program.needs_transfer
-        || machine.opened
-        || machine.cycles != 0 {
+    if !may_bind_movement(&machine) {
         return false;
     }
     let bound = baseline_host::bind_current_transfer(&mut machine.host, definition);
+    bound
+}
+
+pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bool {
+    if !may_bind_movement(&machine) {
+        return false;
+    }
+    let bound = baseline_host::bind_current_secondary(&mut machine.host, definition);
     bound
 }
 
@@ -240,6 +252,10 @@ pub fn movement_count(machine: &Machine) -> usize {
 
 pub fn movement_kind(machine: &Machine, index: usize) -> u32 {
     if returned_unit(&machine) { baseline_host::movement_kind(&machine.host, index) } else { 0 }
+}
+
+pub fn movement_secondary(machine: &Machine, index: usize) -> bool {
+    returned_unit(&machine) && baseline_host::movement_secondary(&machine.host, index)
 }
 
 pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity> {
@@ -2141,12 +2157,18 @@ fn current_mixed_queue_uses_an_independent_balance_definition() {
     probe_ledger(0x22, 3, false);
 }
 
+#[test]
+fn current_mixed_queue_can_burn_the_secondary_asset_only_with_explicit_binding() {
+    probe_bound_ledger(0x22, 3, false, true);
+}
+
 fn probe_mixed_ledger(
     image: &[u8],
     machine: &mut Machine,
     literals: &[u8],
     asset: [u8; 16],
     recipient: [u8; 50],
+    secondary: bool,
 ) {
     // The fee asset has its own literal at 560 and its own read binding.
     // Reserve through byte 670 so the query response starts at 672.
@@ -2166,13 +2188,30 @@ fn probe_mixed_ledger(
     let opening = quantity::from_u64(999276);
     let read_bound = bind_current_balance(&mut machine, fee, Some(opening));
     assert made == Some(72) && wrapped == Some(111) && mapped && reserved && read_bound;
+    if secondary {
+        let same = bind_current_secondary(&mut machine, asset);
+        let invalid = bind_current_secondary(&mut machine, [0u8; 16]);
+        let bound = bind_current_secondary(&mut machine, fee);
+        assert !same && !invalid && bound;
+    }
     baseline_host::set_output_limits(&mut machine.host, 3, 241 + 305 + 241);
     machine.gas = 155 + 185 + 155 + 1675;
     machine.registers[11] = 0x200230;
     machine.registers[12] = 0x200181;
-    // A read binding cannot stand in for the movement definition.
-    let wrong = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
+    // A read binding cannot enable burns. Even an explicit burn binding
+    // never enables transfers or mints on that definition.
+    let denied = if secondary { 0x22u32 } else { 0x23u32 };
+    let wrong = service(&image, &mut machine, denied, 5, &mut backing, &mut published);
     assert wrong == Some(Stop::Unavailable) && machine.gas == 2170;
+    if secondary {
+        machine.registers[11] = 0x200089;
+        machine.registers[12] = 0x200230;
+        machine.registers[13] = 0x200181;
+        machine.registers[14] = 0;
+        let foreign = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+        assert foreign == Some(Stop::Unavailable) && machine.gas == 2170;
+        machine.registers[12] = 0x200181;
+    }
     machine.registers[11] = 0x200112;
     let issued = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
     let amount = quantity::from_u64(17);
@@ -2187,7 +2226,7 @@ fn probe_mixed_ledger(
     let last = quantity::from_u64(9);
     let changed = transfer_amount(&mut backing, last);
     machine.registers[10] = 0x200000;
-    machine.registers[11] = 0x200112;
+    machine.registers[11] = if secondary { 0x200230u64 } else { 0x200112u64 };
     machine.registers[12] = 0x200181;
     let burned = service(&image, &mut machine, 0x23, 5, &mut backing, &mut published);
     let retained = baseline_host::retained_output_bytes(&machine.host);
@@ -2203,7 +2242,8 @@ fn probe_mixed_ledger(
     baseline_host::finish_scalar(&mut machine.host, true);
     let early = movement_count(&machine);
     let hidden = movement_at(&machine, 1);
-    assert early == 0 && hidden == None;
+    let visible = movement_secondary(&machine, 2);
+    assert early == 0 && hidden == None && !visible;
     machine.ready = true;
     machine.terminal = Stop::Halted;
     let count = movement_count(&machine);
@@ -2214,6 +2254,11 @@ fn probe_mixed_ledger(
     let target = movement_recipient(&machine);
     assert count == 3 && mint == 0x22 && transfer == 0x2c && burn == 0x23 && past == 0;
     assert target == Some(recipient);
+    let primary = movement_secondary(&machine, 0);
+    let transferred = movement_secondary(&machine, 1);
+    let other = movement_secondary(&machine, 2);
+    let absent = movement_secondary(&machine, 3);
+    assert !primary && !transferred && other == secondary && !absent;
     let expected = quantity::from_u64(30);
     let a = movement_at(&machine, 0);
     let b = movement_at(&machine, 1);
@@ -2227,6 +2272,10 @@ fn probe_mixed_ledger(
 }
 
 fn probe_ledger(number: u32, count: usize, overdraw: bool) {
+    probe_bound_ledger(number, count, overdraw, false);
+}
+
+fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool) {
     let pair = count == 2;
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
@@ -2288,7 +2337,7 @@ fn probe_ledger(number: u32, count: usize, overdraw: bool) {
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
     if count == 3 {
-        probe_mixed_ledger(&image, &mut machine, &backing, asset, recipient);
+        probe_mixed_ledger(&image, &mut machine, &backing, asset, recipient, secondary);
         return;
     }
     if number != 0x2c && pair {

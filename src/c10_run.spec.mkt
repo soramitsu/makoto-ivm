@@ -139,9 +139,14 @@ pub fn needs_transfer(executable: &Executable) -> bool;
 
 /// Bind after bind_current_context and before the first slice. Rust
 /// CoreHost::transfer_balance_policy resolves a transfer definition before
-/// queuing its native instruction. Keep one Global definition for all
-/// movements during the invocation. The fee definition may differ.
+/// queuing its native instruction. The primary definition accepts
+/// mint, transfer and burn. The fee definition may differ.
 pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> bool;
+
+/// After bind_current_transfer, bind the distinct Global fee definition
+/// for explicit guest burns before the first slice. This is independent
+/// of the balance query and never authorizes a mint or a transfer.
+pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
 /// A valid Unit return publishes up to 32 positive ledger movements.
 /// As in Rust CoreHost::enqueue_priced_instruction, preserve the syscall
@@ -154,6 +159,9 @@ pub fn movement_count(machine: &Machine) -> usize
 /// At a zero-based position return 0x22, 0x23 or 0x2c. Before return,
 /// after any trap and beyond the last entry return zero.
 pub fn movement_kind(machine: &Machine, index: usize) -> u32;
+/// True for a published burn on the second definition. False on the
+/// primary definition, on a hidden queue and beyond the last entry.
+pub fn movement_secondary(machine: &Machine, index: usize) -> bool;
 /// The full original amount and scale. A hidden or absent position returns None.
 pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
 /// Common destination when any published movement is a transfer.
@@ -176,7 +184,7 @@ pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
 /// reads the opening holding throughout the call. The peer checks the
 /// contract's authority and applies every holding and supply transition
 /// in order, committing them atomically with State. Each instruction already
-/// paid 150 gas. Mixed queues expose no partial supply sequence.
+/// paid 150 gas. Mixed queues and secondary burns hide the supply view.
 pub fn supply_count(machine: &Machine) -> usize
     ensures result <= 32;
 /// A hidden or out-of-range position returns None.

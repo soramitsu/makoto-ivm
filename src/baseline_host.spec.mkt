@@ -27,10 +27,12 @@ pub struct State {
     physical_size: usize,
     balance: balance_read::Opening,
     transfer_definition: [u8; 16],
+    secondary_definition: [u8; 16],
     transfer_recipient: [u8; 50],
     has_transfer_recipient: bool,
     transfer_used: usize,
     movement_kinds: [u8; 32],
+    secondary_burns: [bool; 32],
     transfer_magnitudes: [u8; 2048],
     transfer_scales: [u8; 32],
     registration_owner: bool,
@@ -883,16 +885,21 @@ pub const MINT_ASSET: u32 = 0x22;
 pub const BURN_ASSET: u32 = 0x23;
 pub const TRANSFER_ASSET_SCOPED: u32 = 0x2c;
 pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
+/// Bind a second, distinct Global definition for explicit BURN_ASSET
+/// instructions only, after the primary movement binding.
+pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
 /// Rust CoreHost::enqueue_priced_instruction retains every priced effect
 /// in syscall order, independent of its kind. Only finish_scalar on a
 /// successful return publishes this queue. A fault discards it in full.
-/// Bind one authenticated Global definition for all movements. A balance
-/// query uses its own separately bound definition and opening amount.
+/// A balance query uses its own separately bound definition and opening
+/// amount. It never enables a secondary burn.
 pub fn movement_count(host: &State) -> usize
     ensures result <= 32;
 /// The raw 0x22, 0x23 or 0x2c syscall number. Zero for hidden or absent entries.
 pub fn movement_kind(host: &State, index: usize) -> u32;
+/// True only for a published burn on the second definition.
+pub fn movement_secondary(host: &State, index: usize) -> bool;
 /// The original quantity and scale at a zero-based position.
 pub fn movement_at(host: &State, index: usize) -> Option<quantity::Quantity>;
 /// Common recipient if any published instruction is a transfer.
@@ -904,8 +911,8 @@ pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
 /// Convenience for a queue containing exactly one transfer.
 pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
-/// Homogeneous supply views. A queue that mixes mints and burns or
-/// contains any transfer exposes no supply subset.
+/// Homogeneous primary supply views. A secondary burn, mixed sequence or
+/// transfer hides the entire supply view.
 pub fn supply_count(host: &State) -> usize
     ensures result <= 32;
 pub fn supply_at(host: &State, index: usize) -> Option<quantity::Quantity>;
@@ -916,7 +923,7 @@ pub fn supply_mint(host: &State) -> bool;
 /// Check AccountId, AssetDefinitionId and Quantity headers in r10 through
 /// r12 before reserving BASE_MINT or BASE_BURN (150). A successful call
 /// consumes one item and 64 bytes plus its compact InstructionBox length,
-/// and writes zero to r10. A different account or definition defers
+/// and writes zero to r10. A different account or unbound definition defers
 /// before reservation. Within the queue check bytes before
 /// items, then defer any zero quantity or a 33rd instruction.
 pub fn supply(
