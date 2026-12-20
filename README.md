@@ -11,6 +11,8 @@ This Kamotsu library implements instruction fetch, opcode gas prices, standalone
 | `public_scalar` | Decode the ordered source registers and apply all 31 operations of the C10 public scalar packet. Handles register aliases, r0, signed 14-bit immediates, wrapping arithmetic and high-word multiplication. A rejected word preserves the caller's register file. |
 | `c10_run` | Admit complete public images, execute 32-register programs in resumable slices and enforce single-frame return integrity for signed public Unit and Boolean entries. |
 | `c10_memory` | Derive the stack top and apply the C10 register and displacement rules for aligned LOAD64 and STORE64. |
+| `c10_default` | Dispatch standalone host calls alongside the shared numeric, codec and memory services. Track transfer batches and in-memory carrier values, meter requests and write Merkle paths. |
+| `c10_summary` | Encode the public execution summary and compute register and memory roots and paths from the pre-call state. |
 | `baseline_run` | Execute admitted standalone baseline scalar code using all 256 registers, its own gas and completed-cycle counters, branches, jumps and HALT. A caller can resume execution at a bounded time-slice boundary. |
 | `baseline_image` | Validate the original standalone baseline header and indexed literal directory, then resolve exact pointer starts and integer bits. |
 | `baseline_host` | Run standalone default-host `ALLOC`, `GROW_HEAP`, `TLV_LEN`, `INPUT_PUBLISH_TLV` and `COMMIT_OUTPUT` as ordinary baseline host instructions. Verify public signatures using the three stock schemes. |
@@ -76,7 +78,27 @@ The public baseline also executes the `ED25519VERIFY`, `ECDSAVERIFY` and `DILITH
 
 `unit` and `boolean` authenticate the canonical manifest against an external signer and registered code hash. For a single Boolean argument, `prepare` verifies the complete schema-bound record before allocating a read-only table. A one-word result table is write-only. The root frame may read a stack word only after initializing it. A return must restore the original stack pointer, link target, result pointer and count. Read `returned_unit` or `returned_bool` only after termination. A branch to HALT cannot manufacture a result.
 
-The node's `tools/c10` checks the architectural state against Rust a1fce15b31. Protected calls are restricted to a single public entry without host effects or nested calls. Standalone syscall behavior follows the default host. Ledger-backed services require an authenticated State and a separate execution context.
+Protected C10 calls are restricted to a single public entry without host effects or nested calls. The following services apply to standalone programs.
+
+### C10 default host
+
+The loader checks the selected profile before dispatch. ABI V1 shares allocation, TLV transport, output publication, numeric, JSON, digest and signature services with the baseline implementation. C10 applies its own dispatch rules. For example, the standalone host can check the typed inputs of an account or NFT operation and accept a transfer batch with at least one entry. These calls leave the ledger unchanged. Ledger-backed queries and writes require a separate host with authenticated State.
+
+A funded `SCALL` costs five gas before the host quote. A failed quote adds no charge. Calls that reserve the available balance can consume that reservation on a guest fault. An unbound service can trap with `Failure::NotImplemented` after its quote. Inspect `machine.host.fault` on `Stop::HostFault`.
+
+A local `Stop::Unavailable` leaves PC, gas and cycles at the call. For example, `JSON_GET_NFT_ID` defers DNS labels requiring IDNA, and `VALUE_ENCODE` defers unsupported account controllers. The standalone host also defers compressed SM2 points, potentially valid proof archives, AXT descriptor installation and general typed State schemas.
+
+### In-memory generic carrier
+
+`C10GenericCarrier` admits `ALLOC`, `INPUT_PUBLISH_TLV`, `STATE_GET`, `STATE_SET` and `STATE_DEL`. Each invocation starts with an empty map and retains up to 16 live canonical StatePaths across slices. Keys and values use authenticated `NoritoBytes` envelopes. A set borrows both from immutable literals or INPUT. A set backed by writable HEAP or a seventeenth live key returns `Stop::Unavailable`. A read returns zero for a missing path or publishes a fresh envelope for the saved bytes. Deletion frees the slot. This map has no durable storage or ledger authority.
+
+### Public summary and Merkle paths
+
+For an untraced public program, `EXECUTION_SUMMARY` (`0xf4`) returns a pointer in r10 to a 506-byte `NoritoBytes` envelope containing the 467-byte compact Norito v1 summary. It records completed cycles and gas after the five-gas debit, before charging the 595-gas service or publishing the result. Publication uses the next eight-byte-aligned INPUT slot or spills to HEAP. The summary binds the complete artifact, the 32 public registers, logical memory, the full OUTPUT region and the empty trace logs. Memory includes the loaded code and literals, HEAP, INPUT, OUTPUT, zero-filled gaps and the stack up to the gas-derived limit. Proof generation and summaries with tracing enabled remain outside this path.
+
+`GET_MERKLE_PATH` and `GET_MERKLE_COMPACT` select a 32-byte memory chunk by address. `GET_REGISTER_MERKLE_COMPACT` selects a register. Each uses the state before the call writes any bytes. Siblings run from leaf to root. A missing sibling occupies 32 zero bytes. A compact depth cap of zero requests the full path. A shorter cap also limits the optional root to the selected subtree. Each write obeys ordinary memory permissions and OUTPUT append rules.
+
+From the node checkout, run `python3 -B tools/c10/compare.py --peer "$peer"` with the checked peer, then repeat with `--values` and `--host` separately. The suites compare admission, status, PC, gas, cycles and all registers against Rust `a1fce15b31`. Guest loads also check returned bytes. Regenerating the host fixture checks syscall coverage against both Rust profile inventories. A rejected operand exercises that refusal only. See `tools/c10/README.md` for regeneration and signed entry comparisons.
 
 ## Signed public contract execution
 

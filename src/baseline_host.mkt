@@ -22,6 +22,10 @@ pub fn start(heap_ceiling: usize) -> State {
     State {
         authority: [0u8; 32],
         authority_bound: false,
+        batch_active: false,
+        batch_entries: false,
+        path_keys: [0u64; 16],
+        path_values: [0u64; 16],
         account_network: 65536,
         block_height: 0,
         block_time_ms: 0,
@@ -340,11 +344,11 @@ fn ceil_units(bytes: u64, width: u64) -> u64 {
     rounded / width
 }
 
-fn effect(charge: u64, writes: bool, value: u64) -> Effect {
+pub fn effect(charge: u64, writes: bool, value: u64) -> Effect {
     Effect { charge: charge, write_register: writes, value: value }
 }
 
-fn pointer_failure(host: &mut State, reason: Failure, charge: u64) -> Effect {
+pub fn pointer_failure(host: &mut State, reason: Failure, charge: u64) -> Effect {
     host.fault = reason;
     effect(charge, false, 0)
 }
@@ -577,7 +581,7 @@ fn raw_value(
     Some(value)
 }
 
-fn quoted_value(
+pub fn quoted_value(
     pointer: u64,
     host: &mut State,
     space: &Layout,
@@ -622,7 +626,12 @@ fn quoted_blob(
 
 // The immutable image was authenticated at admission. Read writable guest bytes after the
 // reservation so a digest mismatch consumes the host fee and a missing window remains resumable.
-fn authenticate_value(blob: &mut Value, pointer: u64, space: &Layout, backing: &[u8]) -> Failure {
+pub fn authenticate_value(
+    blob: &mut Value,
+    pointer: u64,
+    space: &Layout,
+    backing: &[u8],
+) -> Failure {
     if blob.literal {
         return Failure::Clear;
     }
@@ -686,7 +695,7 @@ pub fn contract_abort(
     pointer_failure(&mut host, Failure::NoritoInvalid, cost)
 }
 
-fn copy_blob(out: &mut [u8], blob: Value, backing: &[u8], image: &[u8]) {
+pub fn copy_blob(out: &mut [u8], blob: Value, backing: &[u8], image: &[u8]) {
     let mut i: usize = 0;
     while i < blob.length && i < out.len()
         decreases out.len() - i
@@ -6322,4 +6331,23 @@ pub fn build_json(
         return effect(charge, true, published.value);
     }
     published
+}
+
+pub fn publish_summary(
+    payload: &[u8; 467],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+) -> Effect {
+    host.fault = Failure::Clear;
+    if budget < 595 {
+        return pointer_failure(&mut host, Failure::OutOfGas, 0);
+    }
+    let mut envelope = [0u8; 506];
+    let encoded = pointer_abi::encode(Kind::NoritoBytes, &payload, 467, &mut envelope);
+    if encoded != Some(506) {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    }
+    publish_bytes(&envelope, 0, 506, 595, &mut host, &space, &mut backing)
 }

@@ -1,0 +1,46 @@
+/// Untraced public execution only. Rust a1fce15b31, ExecutionSummary v1.
+/// Capture the state before publishing this syscall's output. The reported gas
+/// includes SCALL's base price and excludes the 595-gas summary service. Memory
+/// covers the entire logical address space through the gas-derived stack limit,
+/// including read-only code, prior input and output, and unmapped zero ranges.
+/// Register leaves hash the public tag followed by one little-endian word.
+/// Memory leaves hash 32 bytes. Both trees mark SHA-256 digests as Iroha Hash
+/// values, combine ordered pairs, and carry an unpaired right edge unchanged.
+pub fn encode(
+    image: &[u8],
+    header: usize,
+    end: usize,
+    backing: &[u8],
+    stack: usize,
+    registers: &[u64; 32],
+    gas_limit: u64,
+    remaining: u64,
+    cycles: u64,
+    max_cycles: u64,
+    out: &mut [u8; 467],
+) -> bool;
+
+/// Public path for a 32-byte memory chunk or one of 32 public registers.
+/// Siblings are ordered from the leaf upward. An absent right sibling occupies
+/// 32 zero bytes, distinct from a digest of a present all-zero subtree.
+/// A zero cap requests a complete path. Positive caps limit both the path and
+/// its returned root to that depth. The direction bits are low leaf-index bits.
+#[derive(Copy)]
+pub struct Path {
+    pub root: [u8; 32],
+    pub siblings: [u8; 576],
+    pub depth: usize,
+    pub directions: u32,
+}
+
+pub fn register_path(registers: &[u64; 32], index: usize, cap: usize) -> Option<Path>;
+
+pub fn memory_path(
+    image: &[u8],
+    header: usize,
+    end: usize,
+    backing: &[u8],
+    stack: usize,
+    address: u64,
+    cap: usize,
+) -> Option<Path>;

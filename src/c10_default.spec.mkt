@@ -1,0 +1,52 @@
+use program_header::Profile;
+use baseline_host::Effect;
+use baseline_host::State;
+use baseline_host::Failure;
+use baseline_memory::Layout;
+use baseline_image::View;
+use value_syscall::Value;
+
+/// Public standalone C10 DefaultHost calls from Rust a1fce15b31.
+/// The loader's profile-specific admission check precedes the host's dispatch.
+/// This surface excludes the numeric and codec calls handled by the scalar engine.
+pub fn handles(number: u32) -> bool;
+
+/// The instruction has already reserved five gas. A pointer quote checks the header
+/// first. The enclosed digest and the decoded frame are checked once the resulting
+/// host fee is funded. A failed quote adds no charge. Reserve-available operations
+/// consume the full reservation on unmetered guest faults. A guest trap does not
+/// retire the instruction. Unsupported bindings instead return a local refusal.
+///
+/// Standalone account and NFT operations acknowledge authenticated nominal values
+/// without committing a ledger. Transfer batch end requires a nonempty open batch.
+/// The generic carrier retains up to sixteen distinct canonical StatePaths per run,
+/// with values backed by immutable input or literals. Missing reads produce zero.
+/// Unbound public inputs fail permission checks. Calls without a DefaultHost binding
+/// trap NotImplemented only after their actual quote. Unbound ledger queries
+/// 0xa1, 0xa7 and 0xf9 require 1000 gas up front, then trap for sixteen gas.
+/// A Merkle request quotes the depth before checking the destination, but
+/// invalid indices fail before the quote. The source is the pre-call register
+/// file or full public memory image (through end including code and zero gaps).
+/// Write the requested siblings leaf-first and then the optional root. Compact
+/// calls first write depth (one byte), low direction bits and depth again
+/// (little-endian u32s). A cap requests the root of that fragment only. Each
+/// write obeys the ordinary region and OUTPUT high water mark independently.
+///
+/// SM2 accepts a 65-byte uncompressed SEC1 point, fixed r || s, and either a
+/// UTF-8 identity or the protocol default 1234567812345678. Compressed points
+/// defer. Malformed proof archives return 0 and set status 5 (ZK) or 2 (VRF),
+/// with u64::MAX as the failing index for batch requests. Potentially valid
+/// archives, long ZK batches, AXT installation and typed state schemas
+/// defer to the caller. A deferral never becomes a guest trap.
+pub fn invoke(
+    profile: Profile,
+    number: u32,
+    registers: &mut [u64; 32],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    end: usize,
+) -> Effect;

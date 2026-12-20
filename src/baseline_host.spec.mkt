@@ -10,6 +10,12 @@ use pointer_abi::Kind;
 pub struct State {
     authority: [u8; 32],
     authority_bound: bool,
+    /// Standalone C10 DefaultHost batch state and invocation-local generic carrier.
+    /// Path slots refer exclusively to immutable, authenticated guest input and literals.
+    pub batch_active: bool,
+    pub batch_entries: bool,
+    pub path_keys: [u64; 16],
+    pub path_values: [u64; 16],
     block_height: u64,
     block_time_ms: u64,
     chain_id: [u8; 128],
@@ -69,6 +75,9 @@ pub enum Failure {
     NoritoInvalid,
     DecodeError,
     NotImplemented,
+    MemoryAccess,
+    PrivacyViolation,
+    RegisterOutOfBounds,
     PermissionDenied,
     HostOutputItemsExceeded,
     HostOutputBytesExceeded,
@@ -884,4 +893,36 @@ pub fn standalone_codec(
     backing: &[u8],
     image: &[u8],
     view: &View,
+) -> Effect;
+
+pub fn quoted_value(
+    pointer: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value>;
+
+pub fn authenticate_value(
+    blob: &mut Value,
+    pointer: u64,
+    space: &Layout,
+    backing: &[u8],
+) -> Failure;
+
+pub fn copy_blob(out: &mut [u8], blob: Value, backing: &[u8], image: &[u8]);
+
+pub fn effect(charge: u64, writes: bool, value: u64) -> Effect;
+
+pub fn pointer_failure(host: &mut State, reason: Failure, charge: u64) -> Effect;
+
+/// Publish one native C10 ExecutionSummary v1 through the ordinary INPUT
+/// allocator. A 467-byte frame costs 128 + 467, excluding SCALL.
+pub fn publish_summary(
+    payload: &[u8; 467],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
 ) -> Effect;

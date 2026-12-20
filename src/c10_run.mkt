@@ -221,10 +221,13 @@ pub fn start(
         profile: executable.profile,
         program: program,
         limit: limit,
+        gas_limit: gas,
+        trace_override: trace_override,
         terminal: Stop::SliceComplete,
         protected: executable.protected,
         result_pointer: 0,
         initialized: false,
+        entered: false,
         ready: false,
         returned: 0,
         arg_pointer: 0,
@@ -239,6 +242,7 @@ pub fn start(
     } else if m.protected {
         m.gas -= executable.precharge;
         let outcome = enter(&mut m);
+        m.entered = outcome == Stop::SliceComplete;
         m.terminal = outcome;
     }
     m
@@ -348,7 +352,8 @@ fn service(
         m.pc += 4;
         return None;
     }
-    if !baseline_host::handles(number)
+    if number != 0xf4
+        && !baseline_host::handles(number)
         && !baseline_host::int_constructor(number)
         && !digest_syscall::handles(number)
         && !json_fields::handles(number)
@@ -356,6 +361,7 @@ fn service(
         && number != signature_syscall::NUMBER
         && !baseline_host::int_read_call(number)
         && !baseline_host::int_arithmetic(number)
+        && !c10_default::handles(number)
         && !scaled_call::handles(number) {
         return Some(Stop::Unavailable);
     }
@@ -368,7 +374,56 @@ fn service(
     let d = m.registers[13];
     let e = m.registers[14];
     let f = m.registers[15];
-    let change = if scaled_call::handles(number) {
+    let change = if number == 0xf4 {
+        if m.protected || m.program.mode != 0 {
+            return Some(Stop::Unavailable);
+        }
+        let mut frame = [0u8; 467];
+        if budget >= 595 {
+            let ok = c10_summary::encode(
+                &image,
+                m.program.header,
+                m.program.end,
+                &backing,
+                area.stack_bytes,
+                &m.registers,
+                m.gas_limit,
+                budget,
+                m.cycles,
+                m.trace_override,
+                &mut frame,
+            );
+            if !ok {
+                return Some(Stop::Unavailable);
+            }
+        }
+        let written = baseline_host::publish_summary(
+            &frame,
+            budget,
+            &mut m.host,
+            &area,
+            &mut backing,
+        );
+        written
+    } else if c10_default::handles(number) {
+        let profile = m.profile;
+        let end = m.program.end;
+        let mut regs = m.registers;
+        let applied = c10_default::invoke(
+            profile,
+            number,
+            &mut regs,
+            budget,
+            &mut m.host,
+            &mut area,
+            &mut backing,
+            &image,
+            &view,
+            end,
+        );
+        m.registers = regs;
+        applied
+    } else if scaled_call::handles(number) {
         let args = [arg, b, c, d, e, f];
         let changed = baseline_host::calculate_decimals(
             number,
@@ -474,10 +529,14 @@ fn service(
         );
         invoked
     };
-    m.space = area;
-    if m.host.fault == Failure::Workspace || m.host.fault == Failure::Unavailable {
+    if m.host.fault == Failure::Workspace
+        || m.host.fault == Failure::Unavailable
+        || m.host.fault == Failure::NeedsIdna
+        || m.host.fault == Failure::UnsupportedController
+        || m.host.fault == Failure::UnopenedState {
         return Some(Stop::Unavailable);
     }
+    m.space = area;
     m.gas -= price;
     m.gas -= change.charge;
     if m.host.fault == Failure::OutOfGas || m.host.fault == Failure::StagedOutOfGas {
@@ -794,4 +853,15 @@ fn padding_shortfall_records_the_trace_bound_without_consuming_leftover_gas() {
     let mut output = [0u8; 0];
     let stop = run(&image, &mut m, &mut bytes, &mut output, 1);
     assert stop == Stop::OutOfGas && m.cycles == 4 && m.gas == 2 && m.pc == 4;
+}
+
+pub fn exhausted_at(machine: &Machine) -> Option<u64> {
+    if !machine.protected
+        || !machine.entered
+        || machine.terminal != Stop::OutOfGas
+        || machine.pc < machine.program.first as u64
+        || machine.pc >= machine.program.end as u64 {
+        return None;
+    }
+    Some(machine.pc - machine.program.first as u64)
 }

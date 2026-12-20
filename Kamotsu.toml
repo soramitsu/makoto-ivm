@@ -7,9 +7,10 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "host_output", "ledger_effects", "balance_read", "json_value", "json_fields", "json_nft", "account_text", "entry_value", "json_build", "scaled_call", "decimal_frame", "decimal_math", "decimal_round", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "pointer_transport", "scalar_overlay", "state_reserve", "state_slots", "state_walk", "state_candidates", "state_page", "state_record", "error_descriptor", "state_bool", "contract_run", "argument_record", "vector_instructions", "crypto_instructions", "c10_memory", "c10_run"]
+modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "host_output", "ledger_effects", "balance_read", "json_value", "json_fields", "json_nft", "account_text", "entry_value", "json_build", "scaled_call", "decimal_frame", "decimal_math", "decimal_round", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "pointer_transport", "scalar_overlay", "state_reserve", "state_slots", "state_walk", "state_candidates", "state_page", "state_record", "error_descriptor", "state_bool", "contract_run", "argument_record", "vector_instructions", "crypto_instructions", "c10_memory", "c10_summary", "c10_default", "c10_run"]
 
 [dependencies]
+sm2 = { path = "../sm2" }
 iroha_data_model = { path = "../iroha_data_model" }
 num_bigint = { path = "../num_bigint" }
 bech32 = { path = "../bech32" }

@@ -1,0 +1,1050 @@
+use numeric_frame::FrameStatus;
+use numeric_frame::NumericKind;
+
+fn carrier(n: u32) -> bool {
+    n >= 0x50 && n <= 0x52
+}
+
+fn unimplemented(n: u32) -> bool {
+    (n >= 0x10 && n <= 0x16)
+        || (n >= 0x20 && n <= 0x23)
+        || (n >= 0x30 && n <= 0x35)
+        || (n >= 0x40 && n <= 0x42)
+        || n == 0x7e
+        || (n >= 0xa1 && n <= 0xa7)
+        || (n >= 0xb8 && n <= 0xbe)
+        || (n >= 0xc0 && n <= 0xc4)
+        || n == 0xc8
+        || n == 0xc9
+        || n == 0xf9
+        || (n >= 0x10000 && n <= 0x10002)
+        || (n >= 0x10006 && n <= 0x10008)
+        || (n >= 0x10200 && n <= 0x10202)
+        || (n >= 0x10210 && n <= 0x10213)
+}
+
+fn mutation(n: u32) -> bool {
+    (n >= 0x17 && n <= 0x1a) || (n >= 0x24 && n <= 0x2a) || n == 0x2c
+}
+
+pub fn handles(number: u32) -> bool {
+    let n = number;
+    unimplemented(n)
+        || mutation(n)
+        || carrier(n)
+        || n == 3
+        || n == 4
+        || n == 0x2b
+        || n == 0x56
+        || (n >= 0x59 && n <= 0x5b)
+        || (n >= 0x60 && n <= 0x64)
+        || n == 0x66
+        || n == 0x67
+        || (n >= 0x91 && n <= 0x95)
+        || (n >= 0xb0 && n <= 0xb3)
+        || n == 0xb5
+        || n == 0xf1
+        || (n >= 0xf6 && n <= 0xfa)
+        || n == 0xfd
+        || n == 0xff
+        || n == 0x10020
+        || n == 0x10023
+        || n == 0x10026
+        || (n >= 0x10034 && n <= 0x10037)
+        || n == 0x1004e
+        || n == 0x10050
+        || n == 0x10053
+}
+
+fn fail(host: &mut State, reason: Failure, cost: u64) -> Effect {
+    baseline_host::pointer_failure(&mut host, reason, cost)
+}
+
+fn short(host: &mut State) -> Effect {
+    fail(&mut host, Failure::OutOfGas, 0)
+}
+
+fn defer(host: &mut State) -> Effect {
+    fail(&mut host, Failure::Unavailable, 0)
+}
+
+fn done(cost: u64) -> Effect {
+    baseline_host::effect(cost, false, 0)
+}
+
+fn quote(
+    ptr: u64,
+    tag: u16,
+    limit: usize,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Option<Value> {
+    let inspected = baseline_host::quoted_value(ptr, &mut host, &space, &backing, &image, &view);
+    let value = match inspected {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if (tag != 0 && value.type_id != tag) || value.length > limit {
+        host.fault = Failure::NoritoInvalid;
+        return None;
+    }
+    Some(value)
+}
+
+fn authentic(v: &mut Value, ptr: u64, host: &mut State, space: &Layout, backing: &[u8]) -> bool {
+    host.fault = baseline_host::authenticate_value(&mut v, ptr, &space, &backing);
+    host.fault == Failure::Clear
+}
+
+fn tags(n: u32) -> [u16; 5] {
+    match n {
+        0x17 => [1u16, 4, 0, 0, 0],
+        0x18 => [1u16, 4, 0, 0, 0],
+        0x19 => [1u16, 0, 0, 0, 0],
+        0x1a => [1u16, 3, 4, 0, 0],
+        0x24 => [1u16, 1, 2, 0, 0],
+        0x25 => [5u16, 1, 0, 0, 0],
+        0x26 => [1u16, 5, 1, 0, 0],
+        0x27 => [5u16, 3, 4, 0, 0],
+        0x28 => [5u16, 0, 0, 0, 0],
+        0x2c => [1u16, 1, 2, 0, 10],
+        _ => [0u16; 5],
+    }
+}
+
+fn mutate(
+    n: u32,
+    args: [u64; 5],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let mut fee = 16u64;
+    if n == 0x1a {
+        let inspected = quote(args[2], 0, 1048537, &mut host, &space, &backing, &image, &view);
+        let json = match inspected {
+            Some(v) => v,
+            None => {
+                return done(0);
+            }
+        };
+        fee += json.length as u64;
+    }
+    if n == 0x24 {
+        if budget < 4096 {
+            let change = short(&mut host);
+            return change;
+        }
+        if !host.batch_active {
+            let change = fail(&mut host, Failure::PermissionDenied, budget);
+            return change;
+        }
+    }
+    if n == 0x24 || n == 0x2c {
+        let inspected = quote(args[3], 16, 109, &mut host, &space, &backing, &image, &view);
+        let mut quantity = match inspected {
+            Some(v) => v,
+            None => {
+                return done(if n == 0x24 { budget } else { 0u64 });
+            }
+        };
+        fee += quantity.length as u64;
+        if budget < fee {
+            let change = short(&mut host);
+            return change;
+        }
+        let reserved = if n == 0x24 { budget } else { fee };
+        let valid = authentic(&mut quantity, args[3], &mut host, &space, &backing);
+        if !valid {
+            return done(reserved);
+        }
+        let mut frame = [0u8; 109];
+        baseline_host::copy_blob(&mut frame, quantity, &backing, &image);
+        if numeric_frame::classify(NumericKind::Quantity, &frame, 0, quantity.length)
+            != FrameStatus::Valid {
+            let change = fail(&mut host, Failure::DecodeError, reserved);
+            return change;
+        }
+    }
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    if n == 0x29 || n == 0x2a {
+        if host.batch_active == (n == 0x29) {
+            let change = fail(&mut host, Failure::PermissionDenied, fee);
+            return change;
+        }
+        host.batch_active = n == 0x29;
+        if !host.batch_active && !host.batch_entries {
+            let change = fail(&mut host, Failure::DecodeError, fee);
+            return change;
+        }
+        host.batch_entries = false;
+        return done(fee);
+    }
+    let required = tags(n);
+    let reserved = if n == 0x24 { budget } else { fee };
+    let mut i = 0usize;
+    while i < 5
+        decreases 5 - i
+    {
+        if required[i] != 0 {
+            let inspected = quote(
+                args[i],
+                required[i],
+                1048537,
+                &mut host,
+                &space,
+                &backing,
+                &image,
+                &view,
+            );
+            let mut value = match inspected {
+                Some(v) => v,
+                None => {
+                    return done(reserved);
+                }
+            };
+            let valid = authentic(&mut value, args[i], &mut host, &space, &backing);
+            if !valid {
+                return done(reserved);
+            }
+        }
+        i += 1;
+    }
+    if n == 0x19 && (args[1] == 0 || args[1] > 65535) {
+        let change = fail(&mut host, Failure::DecodeError, fee);
+        return change;
+    }
+    if n == 0x24 {
+        host.batch_entries = true;
+    }
+    done(fee)
+}
+
+fn carrier_value(
+    n: u32,
+    a: u64,
+    b: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let inspected = quote(a, 9, 16439, &mut host, &space, &backing, &image, &view);
+    let mut path = match inspected {
+        Some(v) => v,
+        None => {
+            return done(0);
+        }
+    };
+    let mut data = path;
+    let mut fee = 16 + path.length as u64;
+    if n == 0x51 {
+        let inspected = quote(b, 9, 524288, &mut host, &space, &backing, &image, &view);
+        data = match inspected {
+            Some(v) => v,
+            None => {
+                return done(0);
+            }
+        };
+        fee += data.length as u64;
+    }
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    let reserved = if n == 0x50 { budget } else { fee };
+    let valid = authentic(&mut path, a, &mut host, &space, &backing);
+    if !valid {
+        return done(reserved);
+    }
+    let mut framed = [0u8; 16439];
+    baseline_host::copy_blob(&mut framed, path, &backing, &image);
+    if state_path::open(&framed, path.length) == None {
+        let change = fail(&mut host, Failure::DecodeError, reserved);
+        return change;
+    }
+    if n == 0x51 {
+        let valid = authentic(&mut data, b, &mut host, &space, &backing);
+        if !valid {
+            return done(reserved);
+        }
+        // A borrowed snapshot cannot outlive the next guest write to the heap.
+        if (!path.literal && a < 0x200000) || (!data.literal && b < 0x200000) {
+            let change = defer(&mut host);
+            return change;
+        }
+    }
+    let mut index = 16usize;
+    let mut i = 0usize;
+    while i < 16
+        decreases 16 - i
+    {
+        let key = host.path_keys[i];
+        if key == 0 {
+            if index == 16 {
+                index = i;
+            }
+        } else {
+            let inspected = quote(key, 9, 16439, &mut host, &space, &backing, &image, &view);
+            let mut saved = match inspected {
+                Some(v) => v,
+                None => {
+                    let change = defer(&mut host);
+                    return change;
+                }
+            };
+            let valid = authentic(&mut saved, key, &mut host, &space, &backing);
+            if !valid {
+                let change = defer(&mut host);
+                return change;
+            }
+            if value_syscall::equal(saved, path, &image, &backing) {
+                index = i;
+            }
+        }
+        i += 1;
+    }
+    if n == 0x51 {
+        if index == 16 {
+            let change = defer(&mut host);
+            return change;
+        }
+        host.path_keys[index] = a;
+        host.path_values[index] = b;
+        return done(fee);
+    }
+    if n == 0x52 {
+        if index < 16 {
+            host.path_keys[index] = 0;
+            host.path_values[index] = 0;
+        }
+        return done(fee);
+    }
+    if index == 16 || host.path_keys[index] == 0 {
+        return baseline_host::effect(fee, true, 0);
+    }
+    let value = host.path_values[index];
+    let length = path.length as u64;
+    let write = baseline_host::value_call(
+        value_syscall::NORMALIZE,
+        value,
+        0,
+        budget - length,
+        &mut host,
+        &space,
+        &mut backing,
+        &image,
+        &view,
+    );
+    if host.fault != Failure::Clear {
+        return done(budget);
+    }
+    baseline_host::effect(length + write.charge, true, write.value)
+}
+
+fn sm2(
+    args: [u64; 4],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let blank = Value { literal: true, first: 0, length: 0, type_id: 6 };
+    let mut text = blank;
+    let mut sig = blank;
+    let mut pk = blank;
+    let mut identifier = blank;
+    let mut fee = 64u64;
+    let mut i = 0usize;
+    let count = if args[3] == 0 { 3usize } else { 4usize };
+    while i < count
+        decreases count - i
+    {
+        let inspected = quote(args[i], 6, 1048537, &mut host, &space, &backing, &image, &view);
+        let value = match inspected {
+            Some(v) => v,
+            None => {
+                return done(0);
+            }
+        };
+        if i == 0 {
+            text = value;
+        } else if i == 1 {
+            sig = value;
+        } else if i == 2 {
+            pk = value;
+        } else {
+            identifier = value;
+        }
+        fee += value.length as u64;
+        i += 1;
+    }
+    if budget < fee {
+        return short(&mut host);
+    }
+    let valid = authentic(&mut text, args[0], &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    let valid = authentic(&mut sig, args[1], &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    let valid = authentic(&mut pk, args[2], &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    if count == 4 {
+        let valid = authentic(&mut identifier, args[3], &mut host, &space, &backing);
+        if !valid {
+            return done(fee);
+        }
+    }
+    if count == 4 && !value_syscall::valid_utf8(identifier, &image, &backing) {
+        let change = fail(&mut host, Failure::NoritoInvalid, fee);
+        return change;
+    }
+    if sig.length != 64 || identifier.length > 8191 {
+        return baseline_host::effect(fee, true, 0);
+    }
+    if pk.length == 33 {
+        let change = defer(&mut host);
+        return change;
+    }
+    if pk.length != 65 {
+        return baseline_host::effect(fee, true, 0);
+    }
+    let mut key = [0u8; 8258];
+    let standard = b"1234567812345678";
+    let id_len = if count == 4 { identifier.length } else { 16usize };
+    key[0] = (id_len >> 8) as u8;
+    key[1] = id_len as% u8;
+    i = 0;
+    while i < id_len
+        decreases id_len - i
+    {
+        let at = identifier.first + 7 + i;
+        key[2 + i] = if count == 3 {
+            standard[i]
+        } else if identifier.literal {
+            image[at]
+        } else {
+            backing[at]
+        };
+        i += 1;
+    }
+    let mut signature = [0u8; 64];
+    let mut point = [0u8; 65];
+    baseline_host::copy_blob(&mut signature, sig, &backing, &image);
+    baseline_host::copy_blob(&mut point, pk, &backing, &image);
+    i = 0;
+    while i < 65
+        decreases 65 - i
+    {
+        key[2 + id_len + i] = point[i];
+        i += 1;
+    }
+    let first = text.first + 7;
+    let last = first + text.length;
+    let ok = if text.literal {
+        sm2_verify::verify(&key, id_len + 67, &image, first, last, &signature, 64)
+    } else {
+        sm2_verify::verify(&key, id_len + 67, &backing, first, last, &signature, 64)
+    };
+    baseline_host::effect(fee, true, if ok { 1u64 } else { 0u64 })
+}
+
+fn little(value: u32) -> [u8; 4] {
+    [value as% u8, (value >> 8) as% u8, (value >> 16) as% u8, (value >> 24) as u8]
+}
+
+fn write_path(
+    path: &c10_summary::Path,
+    compact: bool,
+    destination: u64,
+    root: u64,
+    space: &mut Layout,
+    backing: &mut [u8],
+) -> bool {
+    let mut at = destination;
+    if compact {
+        let depth = [path.depth as u8];
+        let directions = little(path.directions);
+        let count = little(path.depth as u32);
+        let depth_ok = baseline_memory::store_bytes(&mut space, &mut backing, at, &depth);
+        if !depth_ok {
+            return false;
+        }
+        let dirs_ok = baseline_memory::store_bytes(&mut space, &mut backing, at + 1, &directions);
+        if !dirs_ok {
+            return false;
+        }
+        let count_ok = baseline_memory::store_bytes(&mut space, &mut backing, at + 5, &count);
+        if !count_ok {
+            return false;
+        }
+        at += 9;
+    }
+    let mut i = 0usize;
+    while i < path.depth
+        decreases path.depth - i
+    {
+        let mut sibling = [0u8; 32];
+        let mut j = 0usize;
+        while j < 32
+            decreases 32 - j
+        {
+            sibling[j] = path.siblings[i * 32 + j];
+            j += 1;
+        }
+        let ok = baseline_memory::store_bytes(&mut space, &mut backing, at, &sibling);
+        if !ok {
+            return false;
+        }
+        at += 32;
+        i += 1;
+    }
+    if root != 0 {
+        let digest = path.root;
+        let ok = baseline_memory::store_bytes(&mut space, &mut backing, root, &digest);
+        return ok;
+    }
+    true
+}
+
+fn merkle(
+    n: u32,
+    regs: &[u64; 32],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    end: usize,
+) -> Effect {
+    let a = regs[10];
+    let dest = regs[11];
+    let count = regs[12];
+    let top = c10_memory::stack_top(&space);
+    let mut depth = if top <= 0x400000 { 17u64 } else { 18u64 };
+    if n == 0xff {
+        if a >= 32 {
+            let change = fail(&mut host, Failure::RegisterOutOfBounds, 0);
+            return change;
+        }
+        depth = 5;
+    } else if a >= top {
+        let change = fail(&mut host, Failure::MemoryAccess, 0);
+        return change;
+    }
+    if n != 0xf7 && count != 0 && count < depth {
+        depth = count;
+    }
+    let fee = 16 + depth;
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    if dest < 0x100000 || dest >= top || (dest >= 0x200000 && dest < 0x210000) {
+        let change = fail(&mut host, Failure::MemoryAccess, fee);
+        return change;
+    }
+    // The summary fold and the writes must refer to one fully resident C10 layout.
+    let stack = space.stack_bytes;
+    let required = 1048576 + 65536 + 32768 + stack;
+    if backing.len() < required || baseline_memory::backing_size(&space) != Some(required) {
+        let change = defer(&mut host);
+        return change;
+    }
+    let segment = baseline_image::segment(&view);
+    let computed = if n == 0xff {
+        c10_summary::register_path(&regs, a as usize, depth as usize)
+    } else {
+        c10_summary::memory_path(&image, segment.header, end, &backing, stack, a, depth as usize)
+    };
+    let path = match computed {
+        Some(v) => v,
+        None => {
+            let change = defer(&mut host);
+            return change;
+        }
+    };
+    if path.depth as u64 != depth || path.depth > 18 {
+        let change = defer(&mut host);
+        return change;
+    }
+    let root = if n == 0xf7 { count } else { regs[13] };
+    let written = write_path(&path, n != 0xf7, dest, root, &mut space, &mut backing);
+    if !written {
+        let change = fail(&mut host, Failure::MemoryAccess, fee);
+        return change;
+    }
+    baseline_host::effect(fee, true, depth)
+}
+
+fn debug_log(
+    ptr: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    if ptr == 0 {
+        if budget < 16 {
+            let change = short(&mut host);
+            return change;
+        }
+        return done(16);
+    }
+    let inspected = quote(ptr, 0, 1048537, &mut host, &space, &backing, &image, &view);
+    let mut value = match inspected {
+        Some(v) => v,
+        None => {
+            return done(0);
+        }
+    };
+    if value.type_id != 4 && value.type_id != 6 && value.type_id != 9 {
+        let change = fail(&mut host, Failure::NoritoInvalid, 0);
+        return change;
+    }
+    let fee = 16 + value.length as u64;
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    let valid = authentic(&mut value, ptr, &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    done(fee)
+}
+
+fn schema(
+    n: u32,
+    a: u64,
+    b: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let inspected = quote(a, 3, 32768, &mut host, &space, &backing, &image, &view);
+    let name = match inspected {
+        Some(v) => v,
+        None => {
+            return done(0);
+        }
+    };
+    let mut fee = 32u64 + name.length as u64 + 65536;
+    if n != 0x5b {
+        let tag = if n == 0x59 { 4u16 } else { 9u16 };
+        let inspected = quote(b, tag, 32768, &mut host, &space, &backing, &image, &view);
+        let body = match inspected {
+            Some(v) => v,
+            None => {
+                return done(0);
+            }
+        };
+        fee += body.length as u64;
+    }
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    fail(&mut host, Failure::NotImplemented, 16)
+}
+
+// Only classify an unambiguously malformed request. An archive whose prefix
+// admits a typed frame still needs the corresponding schema-specific decoder.
+fn archive(v: Value, backing: &[u8], image: &[u8]) -> bool {
+    if v.length < 40 {
+        return false;
+    }
+    let mut prefix = [0u8; 4];
+    baseline_host::copy_blob(&mut prefix, v, &backing, &image);
+    prefix[0] == 78 && prefix[1] == 82 && prefix[2] == 84 && prefix[3] == 48
+}
+
+fn proof_request(
+    n: u32,
+    regs: &mut [u64; 32],
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let ptr = regs[10];
+    let vrf = n == 0x66 || n == 0x67;
+    let tag = if n == 0xf6 { 0u16 } else { 9u16 };
+    let limit = if vrf { 65536usize } else { 1048537usize };
+    let inspected = quote(ptr, tag, limit, &mut host, &space, &backing, &image, &view);
+    let mut body = match inspected {
+        Some(v) => v,
+        None => {
+            return done(0);
+        }
+    };
+    let size = body.length as u64;
+    let mut fee = 250000 + 5 * size + 2000 * ((size + 31) / 32);
+    if n == 0x62 || n == 0x63 {
+        fee = 16 + size + 65536;
+    } else if n == 0x64 {
+        // A truncated archive defaults to one proof for the conservative quote.
+        // Longer batches require reading their count through a bounded header.
+        if size >= 48 {
+            let change = defer(&mut host);
+            return change;
+        }
+        fee += 5 * 88 + 2000;
+    } else if vrf {
+        let count = if n == 0x67 { 16u64 } else { 1u64 };
+        fee = 64 + 5 * size + count * 250000;
+    }
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    if n == 0xf6 {
+        let change = fail(&mut host, Failure::NotImplemented, 64);
+        return change;
+    }
+    let valid = authentic(&mut body, ptr, &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    if archive(body, &backing, &image) {
+        let change = defer(&mut host);
+        return change;
+    }
+    if n == 0x62 || n == 0x63 {
+        let change = fail(&mut host, Failure::NoritoInvalid, fee);
+        return change;
+    }
+    regs[11] = if vrf { 2u64 } else { 5u64 };
+    if n == 0x64 || n == 0x67 {
+        regs[12] = u64::MAX;
+    }
+    baseline_host::effect(if vrf { 64 + 5 * size } else { fee }, true, 0)
+}
+
+fn request(
+    n: u32,
+    a: u64,
+    b: u64,
+    budget: u64,
+    host: &mut State,
+    space: &Layout,
+    backing: &[u8],
+    image: &[u8],
+    view: &View,
+) -> Effect {
+    let mut fee = budget;
+    let mut tag = 9u16;
+    if n == 0x2b {
+        if budget < 4096 {
+            let change = short(&mut host);
+            return change;
+        }
+        if host.batch_active {
+            let change = fail(&mut host, Failure::PermissionDenied, budget);
+            return change;
+        }
+    } else if n == 0xf1 {
+        if budget < 16 {
+            let change = short(&mut host);
+            return change;
+        }
+        tag = 3;
+    } else if n == 0xb0 {
+        tag = 11;
+        fee = 0;
+    } else if n == 0x10034 {
+        fee = 0;
+    } else if budget == 0 {
+        let change = short(&mut host);
+        return change;
+    }
+    let inspected = quote(a, tag, 1048537, &mut host, &space, &backing, &image, &view);
+    let mut body = match inspected {
+        Some(v) => v,
+        None => {
+            return done(fee);
+        }
+    };
+    let mut base = body;
+    if n == 0x10034 {
+        let inspected = quote(b, 3, 310, &mut host, &space, &backing, &image, &view);
+        base = match inspected {
+            Some(v) => v,
+            None => {
+                return done(0);
+            }
+        };
+        fee = 16 + body.length as u64 + base.length as u64 + 4096;
+    } else if n == 0xb0 {
+        fee = 16 + body.length as u64;
+    }
+    if budget < fee {
+        let change = short(&mut host);
+        return change;
+    }
+    let valid = authentic(&mut body, a, &mut host, &space, &backing);
+    if !valid {
+        return done(fee);
+    }
+    if n == 0x10034 || n == 0xf1 {
+        let mut reason = Failure::NoritoInvalid;
+        if n == 0x10034 {
+            let valid = authentic(&mut base, b, &mut host, &space, &backing);
+            if !valid {
+                return done(fee);
+            }
+            reason = Failure::DecodeError;
+        } else {
+            base = body;
+        }
+        let mut framed = [0u8; 310];
+        baseline_host::copy_blob(&mut framed, base, &backing, &image);
+        if state_path::open_name(&framed, base.length) == None {
+            let change = fail(&mut host, reason, fee);
+            return change;
+        }
+        if n == 0xf1 {
+            let change = fail(&mut host, Failure::PermissionDenied, fee);
+            return change;
+        }
+    }
+    if archive(body, &backing, &image) {
+        let change = defer(&mut host);
+        return change;
+    }
+    if n == 0xb0 || n == 0x10034 {
+        let change = fail(&mut host, Failure::NoritoInvalid, fee);
+        return change;
+    }
+    fail(&mut host, Failure::DecodeError, fee)
+}
+
+pub fn invoke(
+    profile: Profile,
+    number: u32,
+    registers: &mut [u64; 32],
+    budget: u64,
+    host: &mut State,
+    space: &mut Layout,
+    backing: &mut [u8],
+    image: &[u8],
+    view: &View,
+    end: usize,
+) -> Effect {
+    let n = number;
+    host.fault = Failure::Clear;
+    let a = registers[10];
+    let b = registers[11];
+    let c = registers[12];
+    let d = registers[13];
+    let e = registers[14];
+    let f = registers[15];
+    if carrier(n) {
+        if profile != Profile::C10GenericCarrier {
+            let change = defer(&mut host);
+            return change;
+        }
+        let change = carrier_value(n, a, b, budget, &mut host, &space, &mut backing, &image, &view);
+        return change;
+    }
+    if profile != Profile::C10AbiV1 || !handles(n) {
+        let change = defer(&mut host);
+        return change;
+    }
+    if unimplemented(n) {
+        let fee = if n == 0x7e { 24u64 } else { 16u64 };
+        let query = n == 0xa1 || n == 0xa7 || n == 0xf9;
+        if budget < fee || (query && budget < 1000) {
+            let change = short(&mut host);
+            return change;
+        }
+        let change = fail(&mut host, Failure::NotImplemented, fee);
+        return change;
+    }
+    if n == 0x10020 || n == 0x10023 {
+        if budget < 16 {
+            let change = short(&mut host);
+            return change;
+        }
+        return baseline_host::effect(16, true, 0);
+    }
+    if n == 3 {
+        let change = debug_log(a, budget, &mut host, &space, &backing, &image, &view);
+        return change;
+    }
+    if n == 4 {
+        let change = baseline_host::contract_abort(
+            [a, b, c, d, e, f],
+            budget,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if mutation(n) {
+        let change = mutate(n, [a, b, c, d, e], budget, &mut host, &space, &backing, &image, &view);
+        return change;
+    }
+    if n == 0x56 {
+        let change = baseline_host::map_path(
+            a,
+            b,
+            false,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if n >= 0x59 && n <= 0x5b {
+        let change = schema(n, a, b, budget, &mut host, &space, &backing, &image, &view);
+        return change;
+    }
+    if (n >= 0x60 && n <= 0x67) || n == 0xf6 {
+        let change = proof_request(
+            n,
+            &mut registers,
+            budget,
+            &mut host,
+            &space,
+            &backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if n == 0x91 {
+        let change = sm2([a, b, c, d], budget, &mut host, &space, &backing, &image, &view);
+        return change;
+    }
+    if n >= 0x92 && n <= 0x95 {
+        let change = baseline_host::sm4_aead_call(
+            n,
+            [a, b, c, d, e],
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if n >= 0xb1 && n <= 0xb5 {
+        if budget < 4096 {
+            let change = short(&mut host);
+            return change;
+        }
+        // No AXT descriptor has been installed on this binding.
+        let change = fail(&mut host, Failure::PermissionDenied, budget);
+        return change;
+    }
+    if n == 0xf8 || n == 0xfd {
+        let change = fail(&mut host, Failure::PrivacyViolation, 0);
+        return change;
+    }
+    if n == 0xf7 || n == 0xfa || n == 0xff {
+        let change = merkle(
+            n,
+            &registers,
+            budget,
+            &mut host,
+            &mut space,
+            &mut backing,
+            &image,
+            &view,
+            end,
+        );
+        return change;
+    }
+    if n == 0x10026 {
+        let mut words = 0u64;
+        let change = baseline_host::decode_arguments(
+            a,
+            b,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+            &mut words,
+        );
+        if host.fault == Failure::Clear {
+            registers[11] = words;
+        }
+        return change;
+    }
+    if n == 0x10037 {
+        let change = baseline_host::path_from_name(
+            a,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if n == 0x1004e {
+        let change = baseline_host::build_json(
+            [a, b, c],
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    if n == 0x10050 || n == 0x10053 {
+        let change = baseline_host::render_entry(
+            n,
+            [a, b, c],
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &image,
+            &view,
+        );
+        return change;
+    }
+    request(n, a, b, budget, &mut host, &space, &backing, &image, &view)
+}

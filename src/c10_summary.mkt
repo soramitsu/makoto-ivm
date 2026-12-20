@@ -1,0 +1,528 @@
+use payload::Layout;
+
+// The upper bound of seven MiB fits in 18 levels plus the root. Keep only the
+// right edge and one complete zero subtree per height, even for sparse images.
+struct Tree {
+    leaves: usize,
+    edge: [u8; 608],
+    zero: [u8; 608],
+    watch: usize,
+    leaf: [u8; 32],
+    siblings: [u8; 576],
+}
+
+fn copy_hash(data: &mut [u8], at: usize, digest: &[u8; 32]) {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        data[at + i] = digest[i];
+        i += 1;
+    }
+}
+
+fn node(data: &[u8], level: usize) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        digest[i] = data[32 * level + i];
+        i += 1;
+    }
+    digest
+}
+
+fn marked(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = sha2::digest(&bytes);
+    hash[31] = hash[31] | 1;
+    hash
+}
+
+fn pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut input = [0u8; 64];
+    copy_hash(&mut input, 0, &left);
+    copy_hash(&mut input, 32, &right);
+    marked(&input)
+}
+
+fn empty_tree() -> Tree {
+    Tree {
+        leaves: 0,
+        edge: [0u8; 608],
+        zero: [0u8; 608],
+        watch: 262144,
+        leaf: [0u8; 32],
+        siblings: [0u8; 576],
+    }
+}
+
+fn push(tree: &mut Tree, digest: &[u8; 32], level: usize, size: usize) {
+    let mut value = node(&digest, 0);
+    let end = tree.leaves + size;
+    if tree.watch >= tree.leaves && tree.watch < end {
+        // A multi-leaf input can only be one of pad_to's zero subtrees.
+        tree.leaf = if level == 0 { value } else { node(&tree.zero, 0) };
+        let mut i: usize = 0;
+        while i < level
+            decreases level - i
+        {
+            let sibling = node(&tree.zero, i);
+            copy_hash(&mut tree.siblings, 32 * i, &sibling);
+            i += 1;
+        }
+    }
+    let mut height = level;
+    let mut width = size;
+    while height < 18 && (tree.leaves & width) != 0
+        decreases 18 - height
+    {
+        let left = node(&tree.edge, height);
+        if tree.watch >= end - 2 * width && tree.watch < end {
+            let sibling = if tree.watch < end - width { value } else { left };
+            copy_hash(&mut tree.siblings, 32 * height, &sibling);
+        }
+        value = pair(&left, &value);
+        height += 1;
+        width *= 2;
+    }
+    copy_hash(&mut tree.edge, height * 32, &value);
+    tree.leaves += size;
+}
+
+fn root(tree: &mut Tree) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    let mut first = true;
+    let mut level: usize = 0;
+    let mut width: usize = 1;
+    while level < 19
+        decreases 19 - level
+    {
+        if (tree.leaves & width) != 0 {
+            let left = node(&tree.edge, level);
+            let boundary = tree.leaves & !(width - 1);
+            if !first && tree.watch >= boundary - width && tree.watch < tree.leaves {
+                let sibling = if tree.watch < boundary { digest } else { left };
+                copy_hash(&mut tree.siblings, 32 * level, &sibling);
+            }
+            digest = if first { left } else { pair(&left, &digest) };
+            first = false;
+        }
+        level += 1;
+        width *= 2;
+    }
+    digest
+}
+
+fn pad_to(tree: &mut Tree, target: usize) {
+    while tree.leaves < target
+        decreases target - tree.leaves
+    {
+        let mut size: usize = 1;
+        let mut level: usize = 0;
+        while level < 18 && size <= (target - tree.leaves) / 2 && (tree.leaves & size) == 0
+            decreases 18 - level
+        {
+            size *= 2;
+            level += 1;
+        }
+        let digest = node(&tree.zero, level);
+        push(&mut tree, &digest, level, size);
+    }
+}
+
+fn extend(tree: &mut Tree, bytes: &[u8], first: usize, length: usize, address: usize) {
+    let mut at: usize = 0;
+    while at < length
+        decreases length - at
+    {
+        let leaf = (address + at) / 32;
+        let mut chunk = [0u8; 32];
+        let mut any = 0u8;
+        let mut i: usize = 0;
+        while i < 32 && at < length
+            decreases 32 - i
+        {
+            let v = bytes[first + at];
+            any = any | v;
+            chunk[i] = v;
+            i += 1;
+            at += 1;
+        }
+        if any != 0 {
+            pad_to(&mut tree, leaf);
+            let hash = marked(&chunk);
+            push(&mut tree, &hash, 0, 1);
+        }
+    }
+}
+
+fn sparse_tree() -> Tree {
+    let mut tree = empty_tree();
+    let blank = [0u8; 32];
+    let mut zero = marked(&blank);
+    let mut i: usize = 0;
+    while i < 19
+        decreases 19 - i
+    {
+        copy_hash(&mut tree.zero, i * 32, &zero);
+        zero = pair(&zero, &zero);
+        i += 1;
+    }
+    tree
+}
+
+fn memory_tree(
+    image: &[u8],
+    header: usize,
+    end: usize,
+    backing: &[u8],
+    stack: usize,
+    watch: usize,
+) -> Tree {
+    let mut tree = sparse_tree();
+    tree.watch = watch;
+    extend(&mut tree, &image, header, end, 0);
+    extend(&mut tree, &backing, 0, 0x118000, 0x100000);
+    extend(&mut tree, &backing, 0x118000, stack, 0x300000);
+    pad_to(&mut tree, (0x300000 + stack + 31) / 32);
+    tree
+}
+
+fn word(out: &mut [u8], start: usize, value: u64) {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out[start + i] = (value >> (8 * i) as u32) as% u8;
+        i += 1;
+    }
+}
+
+fn register_tree(registers: &[u64; 32], watch: usize) -> Tree {
+    let mut tree = empty_tree();
+    tree.watch = watch;
+    let mut leaf = [0u8; 9];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        word(&mut leaf, 1, registers[i]);
+        let hash = marked(&leaf);
+        push(&mut tree, &hash, 0, 1);
+        i += 1;
+    }
+    tree
+}
+
+// All nodes are marked Iroha hashes. Only a missing sibling is represented by
+// zero bytes, so a partial root can fold over present nodes without padding.
+fn path(tree: &mut Tree, cap: usize) -> Path {
+    let full = root(&mut tree);
+    let mut width: usize = 1;
+    let mut depth: usize = 0;
+    while width < tree.leaves && depth < 18 && (cap == 0 || depth < cap)
+        decreases 18 - depth
+    {
+        width *= 2;
+        depth += 1;
+    }
+    let mut digest = full;
+    if width < tree.leaves {
+        digest = tree.leaf;
+        let mut level: usize = 0;
+        let mut span: usize = 1;
+        while level < depth
+            decreases depth - level
+        {
+            let other = node(&tree.siblings, level);
+            if other[31] != 0 {
+                digest = if (tree.watch & span) == 0 {
+                    pair(&digest, &other)
+                } else {
+                    pair(&other, &digest)
+                };
+            }
+            level += 1;
+            span *= 2;
+        }
+    }
+    let mut siblings = [0u8; 576];
+    let mut i: usize = 0;
+    while i < depth * 32
+        decreases depth * 32 - i
+    {
+        siblings[i] = tree.siblings[i];
+        i += 1;
+    }
+    Path {
+        root: digest,
+        siblings: siblings,
+        depth: depth,
+        directions: (tree.watch & (width - 1)) as u32,
+    }
+}
+
+pub fn register_path(registers: &[u64; 32], index: usize, cap: usize) -> Option<Path> {
+    if index >= 32 {
+        return None;
+    }
+    let mut tree = register_tree(&registers, index);
+    let selected = path(&mut tree, cap);
+    Some(selected)
+}
+
+pub fn memory_path(
+    image: &[u8],
+    header: usize,
+    end: usize,
+    backing: &[u8],
+    stack: usize,
+    address: u64,
+    cap: usize,
+) -> Option<Path> {
+    if header != 48
+        || end > 1048576
+        || header + end > image.len()
+        || stack > 4194304
+        || 0x118000 + stack > backing.len()
+        || address >= 0x300000 + stack as u64 {
+        return None;
+    }
+    let mut tree = memory_tree(&image, header, end, &backing, stack, (address / 32) as usize);
+    let selected = path(&mut tree, cap);
+    Some(selected)
+}
+
+fn trace(label: &[u8]) -> [u8; 32] {
+    let mut state = sha2::new();
+    sha2::update(&mut state, &label);
+    let empty = [0u8; 8];
+    sha2::update(&mut state, &empty);
+    sha2::finalize(&state)
+}
+
+fn output_hash(backing: &[u8]) -> [u8; 32] {
+    let mut state = sha2::new();
+    let label = b"ivm-summary:output:v1";
+    sha2::update(&mut state, &label);
+    let mut size = [0u8; 8];
+    word(&mut size, 0, 32768);
+    sha2::update(&mut state, &size);
+    let mut at: usize = 0x110000;
+    while at < 0x118000
+        decreases 0x118000 - at
+    {
+        let block = node(&backing, at / 32);
+        sha2::update(&mut state, &block);
+        at += 32;
+    }
+    sha2::finalize(&state)
+}
+
+fn hash_field(out: &mut [u8], index: usize, hash: &[u8; 32]) {
+    out[43 + 33 * index] = 32;
+    copy_hash(&mut out, 44 + 33 * index, &hash);
+}
+
+pub fn encode(
+    image: &[u8],
+    header: usize,
+    end: usize,
+    backing: &[u8],
+    stack: usize,
+    registers: &[u64; 32],
+    gas_limit: u64,
+    remaining: u64,
+    cycles: u64,
+    max_cycles: u64,
+    out: &mut [u8; 467],
+) -> bool {
+    if header != 48
+        || end > 1048576
+        || header + end > image.len()
+        || stack > 4194304
+        || 0x118000 + stack > backing.len()
+        || remaining > gas_limit {
+        return false;
+    }
+    let mut code = blake2::start();
+    let domain = b"iroha:ivm:contract-artifact:v1";
+    let label = blake2::update(&mut code, &domain, 0, domain.len());
+    let suffix = blake2::push(&mut code, 0);
+    let data = blake2::update(&mut code, &image, 0, header + end);
+    if !label || !suffix || !data {
+        return false;
+    }
+    let mut identity = blake2::finish(&code);
+    identity[31] = identity[31] | 1;
+    out[40] = 2;
+    out[41] = 1;
+    out[42] = 0;
+    hash_field(&mut out, 0, &identity);
+    let mut reg_tree = register_tree(&registers, 262144);
+    let regs = root(&mut reg_tree);
+    hash_field(&mut out, 1, &regs);
+    let mut mem_tree = memory_tree(&image, header, end, &backing, stack, 262144);
+    let memory = root(&mut mem_tree);
+    hash_field(&mut out, 2, &memory);
+    let output = output_hash(&backing);
+    hash_field(&mut out, 3, &output);
+    let pc_label = b"ivm-summary:pc-trace:v1";
+    let pc = trace(&pc_label);
+    let delta_label = b"ivm-summary:delta-trace:v1";
+    let delta = trace(&delta_label);
+    let mem_log_label = b"ivm-summary:memory-log:v1";
+    let mem_log = trace(&mem_log_label);
+    let reg_log_label = b"ivm-summary:register-log:v1";
+    let reg_log = trace(&reg_log_label);
+    let steps_label = b"ivm-summary:step-log:v1";
+    let steps = trace(&steps_label);
+    hash_field(&mut out, 4, &pc);
+    hash_field(&mut out, 5, &delta);
+    hash_field(&mut out, 6, &delta);
+    hash_field(&mut out, 7, &mem_log);
+    hash_field(&mut out, 8, &reg_log);
+    hash_field(&mut out, 9, &steps);
+    let counters = [cycles, max_cycles, gas_limit - remaining, remaining, 0u64, 0, 0, 0, 0, 0];
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        out[373 + 9 * i] = 8;
+        word(&mut out, 374 + 9 * i, counters[i]);
+        i += 1;
+    }
+    out[463] = 1;
+    out[464] = 0;
+    out[465] = 1;
+    out[466] = 0;
+    let name = b"ivm::execution_summary::ExecutionSummary";
+    let schema = sha256::schema_hash(&name);
+    let sealed = frame::seal_frame(&mut out, &schema, Layout::Compact, 8, 467);
+    sealed == Some(467)
+}
+
+#[test]
+fn execution_summary_register_tree_and_sparse_zero_tail_match_the_public_vm() {
+    // Rust SCALL 0xf4, HALT at gas 1,000. Only the stack pointer is nonzero.
+    let mut registers = [0u64; 32];
+    registers[31] = 0x310000;
+    let mut reg_tree = register_tree(&registers, 262144);
+    let regs = root(&mut reg_tree);
+    let expected_registers: [u8; 32] = [
+        0xbd,
+        0xb2,
+        0x69,
+        0x1a,
+        0xdf,
+        0xe4,
+        0xcf,
+        0xfd,
+        0xed,
+        0x93,
+        0xdf,
+        0xe0,
+        0xf6,
+        0xe9,
+        0x7d,
+        0x10,
+        0x20,
+        0x2a,
+        0x1c,
+        0x76,
+        0x9d,
+        0x7f,
+        0x5a,
+        0xaf,
+        0xdf,
+        0x57,
+        0x2e,
+        0x20,
+        0xf3,
+        0xed,
+        0x43,
+        0x29,
+    ];
+    assert regs == expected_registers;
+    let code = [0xf4u8, 0, 0, 0x60, 0, 0, 0, 0x49];
+    let mut tree = sparse_tree();
+    extend(&mut tree, &code, 0, code.len(), 0);
+    pad_to(&mut tree, 0x310000 / 32);
+    let memory = root(&mut tree);
+    let expected_memory: [u8; 32] = [
+        0xf,
+        0x97,
+        0xf,
+        0x44,
+        0x2f,
+        0xba,
+        0x72,
+        0x1a,
+        0x33,
+        0xb,
+        0x58,
+        0x4,
+        0xa6,
+        0xfb,
+        0x5f,
+        0x87,
+        0x8b,
+        0x79,
+        0x7b,
+        0x4b,
+        0x71,
+        0xae,
+        0xb4,
+        0x9c,
+        0x60,
+        0x7e,
+        0xa9,
+        0x38,
+        0xc6,
+        0x3a,
+        0xdd,
+        0x6b,
+    ];
+    assert memory == expected_memory;
+}
+
+#[test]
+fn an_unpaired_memory_chunk_keeps_missing_siblings_distinct_from_zero_memory() {
+    // A half-chunk at the top of a 65,552-byte stack, gas = 16,388.
+    let mut tree = sparse_tree();
+    tree.watch = 0x310000 / 32;
+    let total = tree.watch + 1;
+    pad_to(&mut tree, total);
+    let first = path(&mut tree, 1);
+    let zero_leaf = node(&tree.zero, 0);
+    assert first.depth == 1 && first.directions == 0 && first.root == zero_leaf;
+    assert first.siblings == [0u8; 576];
+    let all = path(&mut tree, 0);
+    assert all.depth == 17 && all.directions == 0x18800;
+    let absent = node(&all.siblings, 10);
+    let neighbor = node(&all.siblings, 11);
+    let complete = node(&tree.zero, 11);
+    assert absent == [0u8; 32] && neighbor == complete;
+}
+
+#[test]
+fn register_path_stops_at_the_requested_depth() {
+    let mut registers = [0u64; 32];
+    registers[31] = 0x310000;
+    let selected = match register_path(&registers, 31, 1) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let left = [0u8; 9];
+    let right = [0u8, 0, 0, 0x31, 0, 0, 0, 0, 0];
+    let a = marked(&left);
+    let b = marked(&right);
+    let expected = pair(&a, &b);
+    let sibling = node(&selected.siblings, 0);
+    assert selected.depth == 1 && selected.directions == 1;
+    assert selected.root == expected && sibling == a;
+}

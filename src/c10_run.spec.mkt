@@ -34,10 +34,13 @@ pub struct Machine {
     profile: Profile,
     program: Program,
     limit: u64,
+    gas_limit: u64,
+    trace_override: u64,
     terminal: Stop,
     protected: bool,
     result_pointer: u64,
     initialized: bool,
+    entered: bool,
     ready: bool,
     returned: u64,
     arg_pointer: u64,
@@ -114,7 +117,7 @@ pub fn returned_bool(machine: &Machine) -> Option<bool>;
 pub fn returned_unit(machine: &Machine) -> bool;
 
 /// A nonzero trace override replaces the header bound only in ZK
-/// mode. No private inputs, proof production are implied.
+/// mode. This runner accepts public inputs and does not produce proofs.
 /// Protected calls ignore initial registers. The root reserves one result word
 /// before installing r1 and r10..r13, then pays one gas per frame bitmap byte.
 /// Stack reads require prior writes in this frame. Its result is write-only.
@@ -130,6 +133,8 @@ pub fn start(executable: Executable, gas: u64, trace_override: u64, initial: &[u
 /// A fallthrough to end without HALT takes precedence over the next trace check.
 /// On termination public ZK-mode runs charge one gas per trace padding cycle.
 /// The cycle counter reaches the bound even if that final charge fails.
+/// A local workspace, IDNA, controller or binding refusal leaves the syscall
+/// unretired, with PC and gas unchanged, and returns Unavailable.
 pub fn run(
     image: &[u8],
     machine: &mut Machine,
@@ -137,3 +142,9 @@ pub fn run(
     published: &mut [u8],
     step_limit: usize,
 ) -> Stop;
+
+/// After root frame setup the Execute location is relative to the code
+/// section, even if the first instruction traps before retiring. See Rust
+/// ivm.rs, begin_root_call and the following fault_position assignment.
+/// Never label a frame setup refusal or a local resource limit as Execute.
+pub fn exhausted_at(machine: &Machine) -> Option<u64>;
