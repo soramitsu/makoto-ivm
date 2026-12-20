@@ -2297,7 +2297,7 @@ fn probe_mixed_ledger(
 }
 
 #[test]
-fn current_transfers_keep_distinct_assets_and_targets_in_guest_order() {
+fn current_supply_and_transfers_keep_distinct_assets_and_targets_in_guest_order() {
     probe_ledger(0x2c, 3, false);
 }
 
@@ -2330,15 +2330,15 @@ fn probe_routes(
     let same = bind_current_additional(&mut machine, asset);
     let collision = bind_current_additional(&mut machine, fee);
     let invalid = bind_current_additional(&mut machine, [0u8; 16]);
-    let registered = bind_current_additional(&mut machine, other);
-    assert secondary && !same && !collision && !invalid && registered;
-    baseline_host::set_output_limits(&mut machine.host, 3, 915);
-    machine.gas = 555;
+    baseline_host::set_output_limits(&mut machine.host, 5, 915 + 482);
+    machine.gas = 555 + 310;
     machine.registers[11] = 0x200230;
     machine.registers[12] = 0x200181;
     let mint = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
     let burn = service(&image, &mut machine, 0x23, 5, &mut backing, &mut published);
-    assert mint == Some(Stop::Unavailable) && burn == Some(Stop::Unavailable) && machine.gas == 555;
+    assert mint == Some(Stop::Unavailable) && burn == Some(Stop::Unavailable) && machine.gas == 865;
+    let registered = bind_current_additional(&mut machine, other);
+    assert secondary && !same && !collision && !invalid && registered;
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     machine.registers[13] = 0x200181;
@@ -2352,8 +2352,15 @@ fn probe_routes(
     machine.registers[11] = 0x200089;
     machine.registers[12] = 0x200112;
     let last = service(&image, &mut machine, 0x2c, 5, &mut backing, &mut published);
+    machine.registers[10] = 0x200000;
+    machine.registers[11] = 0x200230;
+    machine.registers[12] = 0x200181;
+    let issued = service(&image, &mut machine, 0x22, 5, &mut backing, &mut published);
+    machine.registers[10] = 0x200000;
+    let destroyed = service(&image, &mut machine, 0x23, 5, &mut backing, &mut published);
     let retained = baseline_host::retained_output_bytes(&machine.host);
-    assert first == None && second == None && last == None && machine.gas == 0 && retained == 915;
+    assert first == None && second == None && last == None && issued == None && destroyed == None;
+    assert machine.gas == 0 && retained == 1397;
     baseline_host::finish_scalar(&mut machine.host, true);
     let hidden = movement_recipient_at(&machine, 1);
     let unready = movement_additional(&machine, 1);
@@ -2364,11 +2371,16 @@ fn probe_routes(
     let a = movement_recipient_at(&machine, 0);
     let b = movement_recipient_at(&machine, 1);
     let c = movement_recipient_at(&machine, 2);
-    assert count == 3 && a == Some(recipient) && b == Some(signer) && c == a;
+    assert count == 5 && a == Some(recipient) && b == Some(signer) && c == a;
     let x = movement_additional(&machine, 0);
     let y = movement_additional(&machine, 1);
     let z = movement_additional(&machine, 2);
-    let past = movement_additional(&machine, 3);
+    let extra_mint = movement_additional(&machine, 3);
+    let extra_burn = movement_additional(&machine, 4);
+    let fee_burn = movement_secondary(&machine, 4);
+    let no_target = movement_recipient_at(&machine, 4);
+    assert extra_mint && extra_burn && !fee_burn && no_target == None;
+    let past = movement_additional(&machine, 5);
     let charged = movement_secondary(&machine, 1);
     assert !x && y && !z && !past && !charged;
     let single = movement_recipient(&machine);

@@ -44,7 +44,7 @@ pub fn start(heap_ceiling: usize) -> State {
         transfer_recipients: [0u8; 1600],
         transfer_used: 0,
         movement_kinds: [0u8; 32],
-        non_primary: [false; 32],
+        movement_assets: [0u8; 32],
         transfer_magnitudes: [0u8; 2048],
         transfer_scales: [0u8; 32],
         registration_owner: false,
@@ -5979,11 +5979,11 @@ pub fn movement_kind(host: &State, index: usize) -> u32 {
 }
 
 pub fn movement_secondary(host: &State, index: usize) -> bool {
-    movement_kind(&host, index) == BURN_ASSET && host.non_primary[index]
+    movement_kind(&host, index) == BURN_ASSET && host.movement_assets[index] == 1
 }
 
 pub fn movement_additional(host: &State, index: usize) -> bool {
-    movement_kind(&host, index) == TRANSFER_ASSET_SCOPED && host.non_primary[index]
+    movement_kind(&host, index) != 0 && host.movement_assets[index] == 2
 }
 
 pub fn movement_recipient_at(host: &State, index: usize) -> Option<[u8; 50]> {
@@ -6004,7 +6004,7 @@ pub fn movement_recipient(host: &State) -> Option<[u8; 50]> {
     {
         if host.movement_kinds[i] as u32 == TRANSFER_ASSET_SCOPED {
             let target = movement_recipient_at(&host, i);
-            if host.non_primary[i] || (common != None && common != target) {
+            if host.movement_assets[i] != 0 || (common != None && common != target) {
                 return None;
             }
             common = target;
@@ -6018,7 +6018,7 @@ pub fn movement_recipient(host: &State) -> Option<[u8; 50]> {
 // filtered subset that could settle without its preceding credit or debit.
 fn homogeneous_kind(host: &State) -> u32 {
     let count = movement_count(&host);
-    if count == 0 || host.non_primary[0] {
+    if count == 0 || host.movement_assets[0] != 0 {
         return 0;
     }
     let first = host.movement_kinds[0];
@@ -6026,7 +6026,7 @@ fn homogeneous_kind(host: &State) -> u32 {
     while i < count
         decreases count - i
     {
-        if host.movement_kinds[i] != first || host.non_primary[i] {
+        if host.movement_kinds[i] != first || host.movement_assets[i] != 0 {
             return 0;
         }
         i += 1;
@@ -6252,20 +6252,20 @@ fn ledger_instruction(
         i += 1;
     }
     let signer = account_commitment::single_id(0, &host.authority, 0, 32);
-    let non_primary = definition != host.transfer_definition;
-    // The instruction kind determines which optional binding is eligible.
-    // The balance query never grants either capability.
-    let alternate = if number == BURN_ASSET {
-        host.secondary_definition
-    } else if number == TRANSFER_ASSET_SCOPED {
-        host.additional_definition
-    } else {
-        [0u8; 16]
-    };
-    if signer != Some(source)
-        || (non_primary && (alternate == [0u8; 16] || definition != alternate)) {
+    // Keep the definition independent of the opcode. A burn may use
+    // either business holding or the separately bound fee currency.
+    if signer != Some(source) || definition == [0u8; 16] {
         return pointer_failure(&mut host, Failure::Workspace, 0);
     }
+    let bucket = if definition == host.transfer_definition {
+        0u8
+    } else if definition == host.additional_definition {
+        2u8
+    } else if number == BURN_ASSET && definition == host.secondary_definition {
+        1u8
+    } else {
+        return pointer_failure(&mut host, Failure::Workspace, 0);
+    };
     let retained = if number == TRANSFER_ASSET_SCOPED {
         ledger_effects::retained_transfer_bytes(lengths[3])
     } else {
@@ -6277,7 +6277,7 @@ fn ledger_instruction(
             return pointer_failure(&mut host, Failure::Workspace, 0);
         }
     };
-    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number, non_primary)
+    queue_ledger_effect(&mut host, recipient, amount, bytes, quote, number, bucket)
 }
 
 fn queue_ledger_effect(
@@ -6287,7 +6287,7 @@ fn queue_ledger_effect(
     bytes: u64,
     quote: u64,
     number: u32,
-    non_primary: bool,
+    bucket: u8,
 ) -> Effect {
     let at = host.transfer_used;
     if bytes > host.retained.max_bytes - host.retained.bytes {
@@ -6309,7 +6309,7 @@ fn queue_ledger_effect(
         pointer_transport::copy_literal(&mut host.transfer_recipients, &recipient, 0, at * 50, 50);
     }
     host.movement_kinds[at] = number as u8;
-    host.non_primary[at] = non_primary;
+    host.movement_assets[at] = bucket;
     pointer_transport::copy_literal(
         &mut host.transfer_magnitudes,
         &amount.magnitude,
@@ -7293,7 +7293,7 @@ fn secondary_burn_is_hidden_from_primary_supply_and_expires_on_rollback() {
     assert !early && opened && bound;
     let q = quantity::from_u64(9);
     let at = [0u8; 50];
-    let first = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, true);
+    let first = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, 1);
     let hidden = movement_secondary(&host, 0);
     assert first.charge == 150 && !hidden;
     finish_scalar(&mut host, false);
@@ -7303,8 +7303,8 @@ fn secondary_burn_is_hidden_from_primary_supply_and_expires_on_rollback() {
     let rebound = bind_current_transfer(&mut host, primary);
     let restored = bind_current_secondary(&mut host, fee);
     assert rebound && restored;
-    let a = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, false);
-    let b = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, true);
+    let a = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, 0);
+    let b = queue_ledger_effect(&mut host, at, q, 241, 150, BURN_ASSET, 1);
     finish_scalar(&mut host, true);
     let main = movement_secondary(&host, 0);
     let other = movement_secondary(&host, 1);
@@ -7328,12 +7328,12 @@ fn supply_capacity_preserves_scale_and_discards_stale_bindings() {
             decreases 32 - i
         {
             amount.scale = (i % 29) as u32;
-            let paid = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, false);
+            let paid = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, 0);
             assert paid.charge == 150 && paid.write_register && paid.value == 0;
             i += 1;
         }
         let hidden = supply_count(&host);
-        let extra = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, false);
+        let extra = queue_ledger_effect(&mut host, recipient, amount, 241, 150, kind, 0);
         assert hidden == 0 && extra.charge == 0 && host.fault == Failure::Workspace;
         assert host.retained.items == 32 && host.retained.bytes == 32 * 241;
         finish_scalar(&mut host, true);
@@ -7377,7 +7377,7 @@ fn different_primary_recipients_hide_the_single_target_view() {
         decreases 32 - i
     {
         id[49] = i as u8;
-        let paid = queue_ledger_effect(&mut host, id, q, 305, 180, TRANSFER_ASSET_SCOPED, false);
+        let paid = queue_ledger_effect(&mut host, id, q, 305, 180, TRANSFER_ASSET_SCOPED, 0);
         assert paid.charge == 180;
         i += 1;
     }
@@ -7424,7 +7424,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
             305,
             180,
             TRANSFER_ASSET_SCOPED,
-            false,
+            0,
         );
         assert paid.charge == 180 && paid.write_register && paid.value == 0;
         i += 1;
@@ -7441,7 +7441,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
         305,
         180,
         TRANSFER_ASSET_SCOPED,
-        false,
+        0,
     );
     assert bytes.charge == 180 && host.fault == Failure::HostOutputBytesExceeded;
     host.retained.max_bytes += 1;
@@ -7452,7 +7452,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
         305,
         180,
         TRANSFER_ASSET_SCOPED,
-        false,
+        0,
     );
     assert items.charge == 180 && host.fault == Failure::HostOutputItemsExceeded;
     host.retained.max_items = 33;
@@ -7463,7 +7463,7 @@ fn transfer_capacity_preserves_scale_and_follows_guest_output_limits() {
         305,
         180,
         TRANSFER_ASSET_SCOPED,
-        false,
+        0,
     );
     assert extra.charge == 0 && host.fault == Failure::Workspace && host.retained.items == 32;
     assert host.retained.bytes == 32 * 305 && host.transfer_used == 32;

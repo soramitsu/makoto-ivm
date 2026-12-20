@@ -32,7 +32,7 @@ pub struct State {
     transfer_recipients: [u8; 1600],
     transfer_used: usize,
     movement_kinds: [u8; 32],
-    non_primary: [bool; 32],
+    movement_assets: [u8; 32],
     transfer_magnitudes: [u8; 2048],
     transfer_scales: [u8; 32],
     registration_owner: bool,
@@ -888,7 +888,7 @@ pub fn bind_current_transfer(host: &mut State, definition: [u8; 16]) -> bool;
 /// Bind a second, distinct Global definition for explicit BURN_ASSET
 /// instructions only, after the primary movement binding.
 pub fn bind_current_secondary(host: &mut State, definition: [u8; 16]) -> bool;
-/// Bind a distinct Global definition for scoped transfers only, after
+/// Bind a distinct Global definition for transfers, mints and burns after
 /// the primary and any fee-burn binding.
 pub fn bind_current_additional(host: &mut State, definition: [u8; 16]) -> bool;
 pub fn current_transfer_bound(host: &State) -> bool;
@@ -901,9 +901,9 @@ pub fn movement_count(host: &State) -> usize
     ensures result <= 32;
 /// The raw 0x22, 0x23 or 0x2c syscall number. Zero for hidden or absent entries.
 pub fn movement_kind(host: &State, index: usize) -> u32;
-/// True only for a published burn on the second definition.
+/// True only for a published burn on the separate fee definition.
 pub fn movement_secondary(host: &State, index: usize) -> bool;
-/// True only for a published transfer on the additional business definition.
+/// True only for a published movement on the additional business definition.
 pub fn movement_additional(host: &State, index: usize) -> bool;
 /// The original quantity and scale at a zero-based position.
 pub fn movement_at(host: &State, index: usize) -> Option<quantity::Quantity>;
@@ -919,7 +919,7 @@ pub fn transfer_at(host: &State, index: usize) -> Option<quantity::Quantity>;
 /// Convenience for a queue containing exactly one transfer.
 pub fn current_transfer(host: &State) -> Option<quantity::Quantity>;
 pub fn transfer_recipient(host: &State) -> Option<[u8; 50]>;
-/// Homogeneous primary supply views. A secondary burn, mixed sequence or
+/// Homogeneous primary supply views. A non-primary movement, mixed sequence or
 /// transfer hides the entire supply view.
 pub fn supply_count(host: &State) -> usize
     ensures result <= 32;

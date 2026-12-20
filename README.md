@@ -503,9 +503,8 @@ After `bind_current_context`, use `c10_run::bind_current_transfer` to bind
 the selected Global definition when `needs_transfer` is true. If the fee
 currency is distinct, `bind_current_secondary` can then bind its definition
 for explicit guest burns. Finally, `bind_current_additional` can bind
-another business definition for transfers. All definitions must be
-distinct and bound before the first slice. A mint or burn on the
-additional business asset defers locally, as does a transfer or mint
+another business definition for mints, burns and transfers. All definitions
+must be distinct and bound before the first slice. The host defers a transfer or mint
 on the separate fee currency. The holding for
 `GET_ACCOUNT_BALANCE` is bound independently by `bind_current_balance`.
 Reads observe the authenticated opening throughout the call. A balance
@@ -516,7 +515,7 @@ After a valid Unit return, enumerate positions from zero up to
 syscall number (0x22 mint, 0x23 burn, 0x2c scoped transfer), and
 `movement_at` returns the quantity. `movement_secondary` is true only for
 a published burn of the separate fee currency. `movement_additional` is
-true only for a transfer of the additional business asset. For each
+true for each movement of the additional business asset. For each
 transfer, `movement_recipient_at` returns the 50-byte account commitment
 at that index. Mints and burns have no recipient.
 Hidden and absent entries report kind zero and no quantity. A failed call

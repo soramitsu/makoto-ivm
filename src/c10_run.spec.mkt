@@ -148,8 +148,8 @@ pub fn bind_current_transfer(machine: &mut Machine, definition: [u8; 16]) -> boo
 /// of the balance query and never authorizes a mint or a transfer.
 pub fn bind_current_secondary(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
-/// Bind one additional transparent Global business definition for scoped
-/// transfers only. Bind after the primary and any secondary fee definition
+/// Bind one additional transparent Global business definition for mints,
+/// burns and transfers. Bind after the primary and any secondary fee definition
 /// and before the first slice. All bound definitions must be distinct.
 pub fn bind_current_additional(machine: &mut Machine, definition: [u8; 16]) -> bool;
 
@@ -167,7 +167,7 @@ pub fn movement_kind(machine: &Machine, index: usize) -> u32;
 /// True for a published burn on the second definition. False on the
 /// primary definition, on a hidden queue and beyond the last entry.
 pub fn movement_secondary(machine: &Machine, index: usize) -> bool;
-/// True only for a published transfer on the additional definition.
+/// True only for a published movement on the additional definition.
 pub fn movement_additional(machine: &Machine, index: usize) -> bool;
 /// The full original amount and scale. A hidden or absent position returns None.
 pub fn movement_at(machine: &Machine, index: usize) -> Option<quantity::Quantity>;
@@ -195,7 +195,7 @@ pub fn transfer_recipient(machine: &Machine) -> Option<[u8; 50]>;
 /// reads the opening holding throughout the call. The peer checks the
 /// contract's authority and applies every holding and supply transition
 /// in order, committing them atomically with State. Each instruction already
-/// paid 150 gas. Mixed queues and secondary burns hide the supply view.
+/// paid 150 gas. Mixed queues and non-primary movements hide the supply view.
 pub fn supply_count(machine: &Machine) -> usize
     ensures result <= 32;
 /// A hidden or out-of-range position returns None.
