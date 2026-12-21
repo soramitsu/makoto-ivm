@@ -28,12 +28,7 @@ pub struct State {
     balance: balance_read::Opening,
     business_balance: balance_read::Opening,
     additional_balance: balance_read::Opening,
-    /// A single authorization decision for one foreign account. Retain
-    /// the verified key to bind further definitions for that same owner.
-    foreign_key: [u8; 32],
-    foreign_balance: balance_read::Opening,
-    foreign_second: balance_read::Opening,
-    foreign_third: balance_read::Opening,
+    foreign_balances: balance_read::Foreign,
     transfer_definition: [u8; 16],
     /// Zero selects the caller until the ledger owner binds a distinct source.
     transfer_holder: [u8; 32],
@@ -1012,8 +1007,8 @@ pub fn add_current_balance(
 /// The ledger owner proves the signer's read permission for this account
 /// and authenticates its Global holding or absence. Use the same gas and
 /// Quantity encoding as for a signer read. Bind up to three distinct
-/// definitions under one decision for one foreign account. Replacing
-/// the primary clears every opening and the decision.
+/// definitions per foreign account. Replacing the primary clears every
+/// opening and each independently proven permission decision.
 pub fn bind_foreign_balance(
     host: &mut State,
     key: [u8; 32],
@@ -1022,7 +1017,7 @@ pub fn bind_foreign_balance(
 ) -> bool;
 /// The ledger owner has proven that the caller may not read this foreign
 /// holding under the active query policy. Each denial covers only its
-/// exact pair. No authorizations may coexist with a denial.
+/// exact pair. A denial excludes grants for that same account.
 pub fn deny_current_balance(host: &mut State, key: [u8; 32], definition: [u8; 16]) -> bool;
 pub fn current_balance_bound(host: &State) -> bool;
 /// Reserve the remaining budget after the 1,000 gas minimum. Validate

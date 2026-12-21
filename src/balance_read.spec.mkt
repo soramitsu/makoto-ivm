@@ -34,6 +34,36 @@ pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantit
 /// The ledger owner proves denial. No holding or quantity is disclosed.
 pub fn deny_current(key: [u8; 32], id: [u8; 16]) -> Opening;
 
+/// Up to 128 foreign accounts, each with up to three distinct Global
+/// definitions. Rust Initial checks FindAssetById permission at account
+/// scope. Decisions for different accounts are independent. An opening
+/// or denial can only answer the exact pair the ledger owner supplied.
+/// Keep the verified keys and account commitments once per account.
+/// Store the original magnitude and scale instead of repeated frames.
+#[derive(Copy)]
+pub struct Foreign {
+    used: usize,
+    keys: [u8; 4096],
+    accounts: [u8; 6400],
+    definitions: [u8; 6144],
+    magnitudes: [u8; 24576],
+    tags: [u8; 384],
+}
+pub fn empty_foreign() -> Foreign;
+/// Reject duplicates, signer aliases, unverified keys and inconsistent
+/// per-account permissions without changing any prior decision.
+pub fn add_foreign(
+    rows: &mut Foreign,
+    signer: &Opening,
+    key: [u8; 32],
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+    denied: bool,
+) -> bool;
+/// Reconstitute the demanded canonical pair only. A missing decision is
+/// Unbound even if other definitions on this account have been denied.
+pub fn foreign_opening(rows: &Foreign, who: &[u8; 119], what: &[u8; 72]) -> Opening;
+
 /// Count the bare singular output, framed QueryResponse and emitted Quantity.
 /// Rust records the synthetic missing holding as one processed item. The
 /// normal singular result contributes bytes and zero processed items. Both

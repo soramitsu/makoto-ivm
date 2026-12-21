@@ -1,4 +1,5 @@
 use numeric_frame::NumericKind;
+use payload::Layout;
 pub fn empty() -> Opening {
     Opening {
         current: false,
@@ -105,6 +106,188 @@ pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantit
     o
 }
 
+// Zero is an unused slot. Tags 1..29 encode a present Quantity's
+// scale plus one. In particular present zero and absent are distinct.
+const MISSING: u8 = 30;
+const DENIED: u8 = 31;
+
+pub fn empty_foreign() -> Foreign {
+    Foreign {
+        used: 0,
+        keys: [0u8; 4096],
+        accounts: [0u8; 6400],
+        definitions: [0u8; 6144],
+        magnitudes: [0u8; 24576],
+        tags: [0u8; 384],
+    }
+}
+
+fn matches_row(rows: &[u8], index: usize, value: &[u8]) -> bool {
+    let at = index * value.len();
+    let mut i = 0usize;
+    while i < value.len()
+        decreases value.len() - i
+    {
+        if rows[at + i] != value[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn locate(rows: &[u8], used: usize, value: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < used
+        decreases used - i
+    {
+        if matches_row(&rows, i, &value) {
+            return i;
+        }
+        i += 1;
+    }
+    used
+}
+
+fn store_row(rows: &mut [u8], index: usize, value: &[u8]) {
+    let at = index * value.len();
+    let mut i = 0usize;
+    while i < value.len()
+        decreases value.len() - i
+    {
+        rows[at + i] = value[i];
+        i += 1;
+    }
+}
+
+pub fn add_foreign(
+    rows: &mut Foreign,
+    signer: &Opening,
+    key: [u8; 32],
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+    denied: bool,
+) -> bool {
+    if !signer.current || !transfer_input::valid_definition(definition) {
+        return false;
+    }
+    let tag = match value {
+        Some(v) => {
+            if denied || !quantity::valid(v) {
+                return false;
+            }
+            (v.scale as u8) + 1
+        }
+        None => if denied { DENIED } else { MISSING },
+    };
+    let index = locate(&rows.keys, rows.used, &key);
+    if index >= 128 {
+        return false;
+    }
+    let mut slot = 3 * index;
+    if index == rows.used {
+        let account = match account_commitment::single_id(0, &key, 0, 32) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let caller = account_commitment::read(&signer.account, 40, 98, Layout::Fixed);
+        if caller == None
+            || caller == Some(account)
+            || locate(&rows.accounts, rows.used, &account) != rows.used
+            || !edwards::is_prime_order_key(&key) {
+            return false;
+        }
+        store_row(&mut rows.keys, index, &key);
+        store_row(&mut rows.accounts, index, &account);
+        rows.used += 1;
+    } else {
+        if (rows.tags[slot] == DENIED) != denied {
+            return false;
+        }
+        let end = slot + 3;
+        while slot < end && rows.tags[slot] != 0
+            decreases end - slot
+        {
+            if matches_row(&rows.definitions, slot, &definition) {
+                return false;
+            }
+            slot += 1;
+        }
+        if slot == end {
+            return false;
+        }
+    }
+    store_row(&mut rows.definitions, slot, &definition);
+    match value {
+        Some(v) => {
+            store_row(&mut rows.magnitudes, slot, &v.magnitude);
+        }
+        None => {}
+    }
+    rows.tags[slot] = tag;
+    true
+}
+
+pub fn foreign_opening(rows: &Foreign, who: &[u8; 119], what: &[u8; 72]) -> Opening {
+    let account = match account_commitment::read(&who, 40, 98, Layout::Fixed) {
+        Some(v) => v,
+        None => {
+            return empty();
+        }
+    };
+    let index = locate(&rows.accounts, rows.used, &account);
+    if index == rows.used {
+        return empty();
+    }
+    let definition = match asset_frame::decode(&what, 0, 72) {
+        Some(v) => v,
+        None => {
+            return empty();
+        }
+    };
+    let mut slot = 3 * index;
+    let end = slot + 3;
+    while slot < end
+        decreases end - slot
+    {
+        let tag = rows.tags[slot];
+        if tag == 0 {
+            return empty();
+        }
+        if matches_row(&rows.definitions, slot, &definition) {
+            let mut key = [0u8; 32];
+            pointer_transport::copy_literal(&mut key, &rows.keys, index * 32, 0, 32);
+            let mut opening = if tag == DENIED {
+                current_pair(key, definition)
+            } else if tag == MISSING {
+                bind_current(key, definition, None)
+            } else {
+                let mut q = quantity::zero();
+                q.scale = (tag - 1) as u32;
+                pointer_transport::copy_literal(
+                    &mut q.magnitude,
+                    &rows.magnitudes,
+                    slot * 64,
+                    0,
+                    64,
+                );
+                bind_current(key, definition, Some(q))
+            };
+            if !opening.current || opening.account != who || opening.definition != what {
+                return empty();
+            }
+            if tag == DENIED {
+                opening.status = Status::Denied;
+            }
+            return opening;
+        }
+        slot += 1;
+    }
+    empty()
+}
+
 fn variant_size(body: u64) -> u64 {
     let prefix = if body < 128 { 1u64 } else { 2u64 };
     4 + prefix + body
@@ -157,4 +340,70 @@ fn measured_balance_charges_present_absent_and_both_variant_boundaries() {
     let old_frame = bind(payer, asset, Status::Present, &present.quantity, present.size);
     let historical = gas(&old_frame);
     assert !old_frame.current && historical == 1760;
+}
+
+#[test]
+fn recipient_permissions_are_independent_on_the_same_definition() {
+    probe_recipients(true);
+}
+
+#[test]
+fn recipient_rows_do_not_share_values_or_scales() {
+    probe_recipients(false);
+}
+
+fn probe_recipients(denied: bool) {
+    let a = b"\x19\x7f\x6b\x23\xe1\x6c\x85\x32\xc6\xab\xc8\x38\xfa\xcd\x5e\xa7\x89\xbe\x0c\x76\xb2\x92\x03\x34\x03\x9b\xfa\x8b\x3d\x36\x8d\x61";
+    let b = b"\x45\x08\xa0\x7a\xa9\x41\x70\x7f\x3e\xb2\xdb\x94\xc8\x89\x7a\x80\xb2\xc1\x19\x74\x76\xb6\xde\x21\x3a\xc2\x73\xdf\x7d\x86\xc4\xff";
+    let c = b"\x94\x75\xc6\xcf\x0e\xda\x34\x05\x75\x28\xd8\x69\x47\x81\xec\xc9\x2a\xd6\x39\xd7\xe2\xbd\x27\x76\x1e\xd3\xef\x74\x92\x4b\xeb\x07";
+    let id = b"\x05\x05\x05\x05\x05\x05\x40\x05\x80\x05\x05\x05\x05\x05\x05\x05";
+    let mut other = id;
+    other[15] ^= 1;
+    let signer = bind_current(a, id, Some(quantity::from_u64(1000)));
+    let sent = Some(quantity::from_u64(117));
+    let mut fractional = quantity::from_u64(507);
+    fractional.scale = 1;
+    let received = if denied { None } else { Some(fractional) };
+    let mut rows = empty_foreign();
+    let first = add_foreign(&mut rows, &signer, b, id, sent, false);
+    let second = add_foreign(&mut rows, &signer, c, id, received, denied);
+    let more = add_foreign(&mut rows, &signer, b, other, None, false);
+    let conflict = add_foreign(&mut rows, &signer, c, other, None, !denied);
+    assert first && second && more && !conflict && rows.used == 2;
+    let x = bind_current(b, id, sent);
+    let y = bind_current(c, id, received);
+    let z = bind_current(b, other, None);
+    let one = foreign_opening(&rows, &x.account, &x.definition);
+    let two = foreign_opening(&rows, &y.account, &y.definition);
+    let absent = foreign_opening(&rows, &x.account, &z.definition);
+    let unknown = foreign_opening(&rows, &y.account, &z.definition);
+    assert one == x && absent == z && unknown.status == Status::Unbound;
+    assert (denied && two.status == Status::Denied && two.size == 0) || (!denied && two == y);
+}
+
+#[test]
+fn last_foreign_row_keeps_its_third_definition_at_capacity() {
+    let a = b"\x19\x7f\x6b\x23\xe1\x6c\x85\x32\xc6\xab\xc8\x38\xfa\xcd\x5e\xa7\x89\xbe\x0c\x76\xb2\x92\x03\x34\x03\x9b\xfa\x8b\x3d\x36\x8d\x61";
+    let b = b"\x45\x08\xa0\x7a\xa9\x41\x70\x7f\x3e\xb2\xdb\x94\xc8\x89\x7a\x80\xb2\xc1\x19\x74\x76\xb6\xde\x21\x3a\xc2\x73\xdf\x7d\x86\xc4\xff";
+    let c = b"\x94\x75\xc6\xcf\x0e\xda\x34\x05\x75\x28\xd8\x69\x47\x81\xec\xc9\x2a\xd6\x39\xd7\xe2\xbd\x27\x76\x1e\xd3\xef\x74\x92\x4b\xeb\x07";
+    let id = b"\x05\x05\x05\x05\x05\x05\x40\x05\x80\x05\x05\x05\x05\x05\x05\x05";
+    let mut other = id;
+    other[15] ^= 1;
+    let mut last = id;
+    last[15] ^= 2;
+    let signer = bind_current(a, id, None);
+    let mut rows = empty_foreign();
+    // Reserve the preceding rows to exercise the final byte of each array.
+    rows.used = 127;
+    let mut maximum = quantity::zero();
+    maximum.magnitude = [255u8; 64];
+    maximum.magnitude[63] = 127;
+    let first = add_foreign(&mut rows, &signer, b, id, None, false);
+    let overflow = add_foreign(&mut rows, &signer, c, id, None, false);
+    let zero = add_foreign(&mut rows, &signer, b, other, Some(quantity::zero()), false);
+    let third = add_foreign(&mut rows, &signer, b, last, Some(maximum), false);
+    assert first && !overflow && zero && third && rows.used == 128;
+    let expected = bind_current(b, last, Some(maximum));
+    let actual = foreign_opening(&rows, &expected.account, &expected.definition);
+    assert actual == expected && actual.size == 109;
 }

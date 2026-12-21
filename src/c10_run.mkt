@@ -2846,7 +2846,7 @@ fn probe_current_balance(status: balance_read::Status) {
         assert visible && absent;
         if delegated {
             let fee = bind_foreign_balance(&mut machine, foreign, asset, amount);
-            let changed = bind_foreign_balance(&mut machine, [9u8; 32], last, None);
+            let changed = bind_foreign_balance(&mut machine, key, last, None);
             let denied = deny_current_balance(&mut machine, foreign, other);
             let business = bind_foreign_balance(&mut machine, foreign, last, None);
             let duplicate = bind_foreign_balance(&mut machine, foreign, last, amount);

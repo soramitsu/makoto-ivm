@@ -238,11 +238,12 @@ pub fn add_current_balance(
     value: Option<quantity::Quantity>,
 ) -> bool;
 /// After bind_current_balance and before execution, supply up to three
-/// Global holdings of one authorized foreign account. Rust CoreHost
-/// FindAssetById checks the signer's access to the requested account.
+/// Global holdings per authorized foreign account, up to 128 accounts.
+/// Rust CoreHost checks the signer's access to the requested account
+/// on every FindAssetById query.
 /// The ledger owner proves that access and each holding or absence.
-/// Distinct definitions share the first decision. Changing the account
-/// or mixing grants and denials fails. GET_AUTHORITY returns the signer.
+/// Distinct definitions share the first decision for that account. Other
+/// accounts may have different permissions. GET_AUTHORITY returns the signer.
 pub fn bind_foreign_balance(
     machine: &mut Machine,
     key: [u8; 32],
@@ -250,7 +251,7 @@ pub fn bind_foreign_balance(
     value: Option<quantity::Quantity>,
 ) -> bool;
 /// Bind a proven denial after bind_current_balance. Up to three distinct
-/// definitions on one foreign account can be bound. Only an exact bound
+/// definitions per foreign account can be bound. Only an exact bound
 /// pair can produce the PermissionDenied trap.
 /// Rust ledger-cross-owners-balance-denied consumes all 200,000 gas at B's
 /// PC 96 under signer A. The literal B account is readable under signer B.
