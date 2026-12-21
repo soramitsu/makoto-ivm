@@ -94,9 +94,12 @@ pub fn public_call(
 /// group of up to sixteen declared scalars or one StateMap<bool, V> with
 /// a scalar value. Boolean reads use STATE_HAS and STATE_LEN. A signed
 /// writer may also call STATE_GET, STATE_SET, STATE_DEL and STATE_COUNT.
-/// A single Boolean slot writer may take one Boolean argument. As in
-/// Iroha block-argument-write, prepare the signed record before start
-/// and charge the argument table separately from the State operations.
+/// A nontraced single Boolean slot writer may take up to sixteen Bool
+/// or Int arguments. Prepare each signed record on a fresh copy of
+/// its own target's template using the remaining transaction gas.
+/// In Iroha ledger-cross-owners-typed the same word index can be inline
+/// in one call and an INPUT pointer in the next. Meter preparation,
+/// argument words and pointer envelopes before the State operations.
 /// Withdrawing a proposed SET on a failed Unit return retains both costs.
 /// COUNT requires bind_scalar_prefix with a complete authenticated range.
 /// It observes staged changes and charges for each examined key, including
@@ -369,6 +372,11 @@ pub fn returned_bool(machine: &Machine) -> Option<bool>;
 /// the original aligned return target, SP, result base, count one, and an initialized zero.
 /// Debit the schema node and the returned word separately before validation.
 pub fn returned_unit(machine: &Machine) -> bool;
+
+/// Initialize the host for an authenticated opening after dispatch
+/// refused an argument record. No VM entry, argument plan or gas debit.
+/// The caller can retain the same rollback path as a trapped writer.
+pub fn refused(executable: Executable, gas: u64) -> Machine;
 
 /// A nonzero trace override replaces the header bound only in ZK
 /// mode. This runner accepts public inputs and does not produce proofs.

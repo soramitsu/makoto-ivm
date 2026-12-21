@@ -168,14 +168,14 @@ pub fn deployed_call(
 }
 
 fn state_executable(program: Program, slot: Span, access: BoolAccess) -> Option<Executable> {
-    // The writer binder admits a single Boolean on a scalar Boolean
-    // declaration. The caller must still supply this signature's record.
+    // The signed writer interface binds each Bool or Int parameter
+    // independently of the scalar slot. Its record is per invocation.
     if program.int_result
         || program.bool_result
         || (program.argument_words != 0
             && (access != BoolAccess::Write
                 || slot.start == slot.end
-                || program.argument_words != 1)) {
+                || program.argument_words > 16)) {
         return None;
     }
     Some(Executable {
@@ -592,6 +592,14 @@ pub fn returned_unit(machine: &Machine) -> bool {
         && !machine.program.bool_result
         && !machine.program.int_result
         && machine.terminal == Stop::Halted
+}
+
+pub fn refused(executable: Executable, gas: u64) -> Machine {
+    let mut empty = executable;
+    empty.prepared = false;
+    empty.plan = argument_record::empty();
+    let initial = [0u64; 32];
+    start(empty, gas, 0, &initial)
 }
 
 pub fn start(
@@ -1643,6 +1651,78 @@ fn state_writer_needs_a_fresh_signed_approval_before_entry() {
     let ready = start(call, 200000, 0, &initial);
     assert ready.entered && ready.plan.words[0] == 1 && ready.gas < 200000;
     assert ready.registers[11] == 1 && ready.registers[12] == ready.registers[10] + 8;
+}
+
+#[test]
+fn typed_writers_bind_each_argument_table_to_its_own_declaration() {
+    // Original schemas and argument records from Rust ledger-cross-owners-typed.
+    // A takes (true, -2), B takes (2^128, true). Both write a Bool.
+    let a = b"\x3f\x02\x00\x00\x00\x00\x00\x00\x00\x1e\x09\x08\x61\x70\x70\x72\x6f\x76\x65\x64\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x03\x00\x00\x00\x17\x02\x01\x6e\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x00\x00\x00\x00";
+    let b = b"\x3f\x02\x00\x00\x00\x00\x00\x00\x00\x17\x02\x01\x6e\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x00\x00\x00\x00\x1e\x09\x08\x61\x70\x70\x72\x6f\x76\x65\x64\x13\x12\x01\x00\x00\x00\x00\x00\x00\x00\x09\x05\x00\x00\x00\x04\x03\x00\x00\x00";
+    let first = b"\x4e\x52\x54\x30\x00\x00\x87\xea\xbd\x05\xa0\xda\xe4\x71\x9e\x42\x1c\xa8\x15\xf3\x44\x49\x00\x93\x00\x00\x00\x00\x00\x00\x00\x7c\x9c\x5d\xf2\x0c\xd2\x3b\x6b\x02\x20\xf2\xef\xa2\x15\x73\x90\xc5\x8d\x7f\x65\x2e\x76\x8b\x10\x16\x0a\xbe\x3f\x74\x74\x2a\x69\xa4\x4e\x74\x7a\x7a\x59\x65\x8b\xc9\x27\x71\x02\x00\x00\x00\x00\x00\x00\x00\x06\x01\x00\x00\x00\x01\x01\x61\x02\x00\x00\x00\x5c\x54\x00\x00\x00\x00\x00\x00\x00\x00\x11\x01\x00\x00\x00\x2d\x4e\x52\x54\x30\x00\x00\x07\xc0\x39\x45\x73\x63\xb9\xe1\xd3\x6b\xbd\x31\xd9\x3d\xec\x4a\x00\x05\x00\x00\x00\x00\x00\x00\x00\x5d\xa0\x47\xba\x72\x48\x4a\xc4\x00\x01\x00\x00\x00\xfe\x9f\xa9\x71\x8c\x97\xdf\x99\xb2\xeb\x5a\xe6\x87\xc3\x45\x54\xb4\xbe\x7d\xbd\xc3\x49\x9e\x6a\xe7\xd0\x04\x4f\x8d\x5d\x16\x60\xe3";
+    let second = b"\x4e\x52\x54\x30\x00\x00\x87\xea\xbd\x05\xa0\xda\xe4\x71\x9e\x42\x1c\xa8\x15\xf3\x44\x49\x00\xa4\x00\x00\x00\x00\x00\x00\x00\xbe\x1b\x7f\xa8\x27\x61\x8d\xa4\x02\x20\x9e\x09\x8e\x98\xca\xd8\x6b\x85\x79\xf6\x3c\xe7\x34\x26\x9c\xad\x39\x9d\x77\xac\x51\x22\x42\x2a\x52\x8e\x9b\x51\x2b\xe4\x2e\x5b\x81\x01\x02\x00\x00\x00\x00\x00\x00\x00\x71\x02\x00\x00\x00\x6c\x64\x00\x00\x00\x00\x00\x00\x00\x00\x11\x01\x00\x00\x00\x3d\x4e\x52\x54\x30\x00\x00\x07\xc0\x39\x45\x73\x63\xb9\xe1\xd3\x6b\xbd\x31\xd9\x3d\xec\x4a\x00\x15\x00\x00\x00\x00\x00\x00\x00\x68\x59\xd8\xa3\x78\x21\x92\x08\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xbe\x48\x4d\x73\x34\x27\x4e\xf1\xb2\x9a\x8f\x5a\x56\x5c\xfc\x4a\x1e\x51\x5b\x29\x41\xbc\xd9\x1b\x15\x05\x7c\xbb\xe7\x6f\xeb\xf7\x06\x01\x00\x00\x00\x01\x01";
+    let mut image = [0u8; 52];
+    let profile = Profile::C10AbiV1;
+    let header = program_header::Metadata {
+        major: 1,
+        minor: 1,
+        mode: 0,
+        cycles: 0,
+        abi_version: 1,
+    };
+    let encoded = program_header::encode(profile, header, 0, &mut image);
+    assert encoded == Some(48);
+    image[51] = 0x49;
+    let mut program = match c10_admission::admit(profile, &image, 52) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let slot = Span { start: 1, end: 8 };
+    program.schema_end = a.len();
+    program.argument_words = 17;
+    let too_many = state_executable(program, slot, BoolAccess::Write);
+    program.argument_words = 2;
+    let read = state_executable(program, slot, BoolAccess::Read);
+    assert too_many == None && read == None;
+    let template = match state_executable(program, slot, BoolAccess::Write) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut left = template;
+    let mut right = template;
+    let stale = prepare(&mut right, &b, &first, first.len(), 200000);
+    let schema = argument_schema(&right);
+    let small = argument_record::minimum(&a, &schema, first.len());
+    let wide_bound = argument_record::minimum(&b, &schema, second.len());
+    assert small == Some(533) && wide_bound == Some(567);
+    let short = prepare(&mut right, &b, &second, second.len(), 566);
+    let stopped = refused(right, 566);
+    assert stopped.gas == 566 && !stopped.entered && stopped.terminal == Stop::Unavailable;
+    let ok_a = prepare(&mut left, &a, &first, first.len(), 200000);
+    let ok_b = prepare(&mut right, &b, &second, second.len(), 567);
+    let reused = prepare(&mut left, &b, &second, second.len(), 200000);
+    assert !stale && !short && ok_a && ok_b && !reused;
+    let initial = [0u64; 32];
+    let one = start(left, 200000, 0, &initial);
+    let two = start(right, 200000, 0, &initial);
+    assert one.entered && two.entered && one.registers[11] == 2 && two.registers[11] == 2;
+    assert one.plan.words[0] == 1 && one.plan.words[1] == 0x200000;
+    assert two.plan.words[0] == 0x200000 && two.plan.words[1] == 1;
+    assert one.plan.exact == 427 && one.plan.used == 84;
+    assert two.plan.exact == 460 && two.plan.used == 100;
+    let negative = int_limbs(&one.plan.input, 0, one.plan.used);
+    let wide = int_limbs(&two.plan.input, 0, two.plan.used);
+    let mut minus_two = [u64::MAX; 8];
+    minus_two[0] = u64::MAX - 1;
+    let mut power = [0u64; 8];
+    power[2] = 1;
+    assert negative == Some(minus_two) && wide == Some(power);
 }
 
 #[test]

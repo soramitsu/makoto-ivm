@@ -226,13 +226,14 @@ pub fn empty() -> Plan {
     }
 }
 
-pub fn prepare(
-    image: &[u8],
-    args: &Arguments,
-    record: &[u8],
-    used: usize,
-    gas: u64,
-) -> Option<Plan> {
+#[derive(Copy)]
+struct Preparation {
+    base: u64,
+    minimum: u64,
+    mask: u32,
+}
+
+fn preparation(image: &[u8], args: &Arguments, used: usize) -> Option<Preparation> {
     let base = match charge(&args, used) {
         Some(v) => v,
         None => {
@@ -259,9 +260,33 @@ pub fn prepare(
         pointers = used / 39;
     }
     let minimum = base + used as u64 + 7 * (pointers as u64);
-    if gas < minimum {
+    Some(Preparation { base: base, minimum: minimum, mask: mask })
+}
+
+pub fn minimum(image: &[u8], args: &Arguments, used: usize) -> Option<u64> {
+    match preparation(&image, &args, used) {
+        Some(bound) => Some(bound.minimum),
+        None => None,
+    }
+}
+
+pub fn prepare(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    used: usize,
+    gas: u64,
+) -> Option<Plan> {
+    let bound = match preparation(&image, &args, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if gas < bound.minimum {
         return None;
     }
+    let mask = bound.mask;
     let mut at = match atoms(&image, &args, &record, used) {
         Some(v) => v,
         None => {
@@ -269,9 +294,9 @@ pub fn prepare(
         }
     };
     let mut plan = empty();
-    plan.exact = base;
-    plan.minimum = minimum;
-    i = 0;
+    plan.exact = bound.base;
+    plan.minimum = bound.minimum;
+    let mut i = 0usize;
     while i < args.words
         decreases args.words - i
     {
@@ -315,7 +340,7 @@ pub fn prepare(
         at = item.end;
         i += 1;
     }
-    if at != used || plan.exact > minimum {
+    if at != used || plan.exact > bound.minimum {
         return None;
     }
     Some(plan)

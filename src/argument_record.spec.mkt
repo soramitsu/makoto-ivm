@@ -28,6 +28,11 @@ pub struct Plan {
 }
 pub fn empty() -> Plan;
 
+/// Rust checks the schema-derived reservation before decoding the record.
+/// Insufficient remaining gas rejects the invocation even when the final
+/// aligned allocations would cost less. This check consumes no gas.
+pub fn minimum(image: &[u8], args: &Arguments, used: usize) -> Option<u64>;
+
 /// Rust argument_record.rs and ivm.rs at a1fce15b31. Bind the complete
 /// atom tape to the signed schema before returning any guest data. Reserve
 /// the record plus up to seven bytes per possible pointer before decoding.
