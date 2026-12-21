@@ -40,7 +40,10 @@ pub fn start(heap_ceiling: usize) -> State {
         balance: balance_read::empty(),
         business_balance: balance_read::empty(),
         additional_balance: balance_read::empty(),
+        foreign_key: [0u8; 32],
         foreign_balance: balance_read::empty(),
+        foreign_second: balance_read::empty(),
+        foreign_third: balance_read::empty(),
         transfer_definition: [0u8; 16],
         transfer_holder: [0u8; 32],
         secondary_definition: [0u8; 16],
@@ -6350,7 +6353,10 @@ fn clear_balances(host: &mut State) {
     host.balance = balance_read::empty();
     host.business_balance = balance_read::empty();
     host.additional_balance = balance_read::empty();
+    host.foreign_key = [0u8; 32];
     host.foreign_balance = balance_read::empty();
+    host.foreign_second = balance_read::empty();
+    host.foreign_third = balance_read::empty();
 }
 
 pub fn bind_global_balance(
@@ -6403,8 +6409,54 @@ pub fn add_current_balance(
     true
 }
 
-fn may_bind_foreign(host: &State, key: [u8; 32]) -> bool {
-    current_balance_bound(&host) && !host.foreign_balance.current && key != host.authority
+fn bind_foreign(
+    host: &mut State,
+    key: [u8; 32],
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+    denied: bool,
+) -> bool {
+    if !current_balance_bound(&host) || host.foreign_third.current || key == host.authority {
+        return false;
+    }
+    let first = host.foreign_balance;
+    if first.current && (key != host.foreign_key || (first.status == Status::Denied) != denied) {
+        return false;
+    }
+    // Initial authorizes FindAssetById at account scope. Verify the
+    // foreign key once, then require it byte for byte on every binding.
+    let opening = if denied {
+        if first.current {
+            let mut next = first;
+            let encoded = asset_frame::encode(definition, &mut next.definition);
+            if encoded != Some(72) {
+                return false;
+            }
+            next
+        } else {
+            balance_read::deny_current(key, definition)
+        }
+    } else {
+        if !first.current && !edwards::is_prime_order_key(&key) {
+            return false;
+        }
+        balance_read::bind_current(key, definition, value)
+    };
+    if !opening.current
+        || opening.account == host.balance.account
+        || opening.definition == first.definition
+        || opening.definition == host.foreign_second.definition {
+        return false;
+    }
+    if !first.current {
+        host.foreign_key = key;
+        host.foreign_balance = opening;
+    } else if !host.foreign_second.current {
+        host.foreign_second = opening;
+    } else {
+        host.foreign_third = opening;
+    }
+    true
 }
 
 pub fn bind_foreign_balance(
@@ -6413,27 +6465,13 @@ pub fn bind_foreign_balance(
     definition: [u8; 16],
     value: Option<quantity::Quantity>,
 ) -> bool {
-    if !may_bind_foreign(&host, key) || !edwards::is_prime_order_key(&key) {
-        return false;
-    }
-    let opening = balance_read::bind_current(key, definition, value);
-    if !opening.current || opening.account == host.balance.account {
-        return false;
-    }
-    host.foreign_balance = opening;
-    true
+    let bound = bind_foreign(&mut host, key, definition, value, false);
+    bound
 }
 
 pub fn deny_current_balance(host: &mut State, key: [u8; 32], definition: [u8; 16]) -> bool {
-    if !may_bind_foreign(&host, key) {
-        return false;
-    }
-    let denied = balance_read::deny_current(key, definition);
-    if denied.status != Status::Denied || denied.account == host.balance.account {
-        return false;
-    }
-    host.foreign_balance = denied;
-    true
+    let bound = bind_foreign(&mut host, key, definition, None, true);
+    bound
 }
 
 pub fn current_balance_bound(host: &State) -> bool {
@@ -6451,10 +6489,16 @@ fn balance_opening(host: &State, who: &[u8; 119], what: &[u8; 72]) -> balance_re
         if host.additional_balance.current && what == host.additional_balance.definition {
             return host.additional_balance;
         }
-    } else if host.foreign_balance.current
-        && who == host.foreign_balance.account
-        && what == host.foreign_balance.definition {
-        return host.foreign_balance;
+    } else if host.foreign_balance.current && who == host.foreign_balance.account {
+        if what == host.foreign_balance.definition {
+            return host.foreign_balance;
+        }
+        if host.foreign_second.current && what == host.foreign_second.definition {
+            return host.foreign_second;
+        }
+        if host.foreign_third.current && what == host.foreign_third.definition {
+            return host.foreign_third;
+        }
     }
     balance_read::empty()
 }
@@ -7423,20 +7467,35 @@ fn current_balance_openings_expire_together_and_cannot_shadow_other_pairs() {
     let b = add_current_balance(&mut host, second, Some(quantity::zero()));
     let excess = add_current_balance(&mut host, third, None);
     let denial = deny_current_balance(&mut host, foreign, first);
-    let changed = deny_current_balance(&mut host, foreign, second);
-    let override_denial = bind_foreign_balance(&mut host, foreign, first, None);
+    let changed = deny_current_balance(&mut host, [9u8; 32], second);
+    let override_denial = bind_foreign_balance(&mut host, foreign, second, None);
+    let repeat = deny_current_balance(&mut host, foreign, first);
+    let malformed = deny_current_balance(&mut host, foreign, [0u8; 16]);
+    let another = deny_current_balance(&mut host, foreign, second);
+    let fee_denied = deny_current_balance(&mut host, foreign, fee);
+    let fourth = deny_current_balance(&mut host, foreign, third);
     assert a && !duplicate && b && !excess && denial && !changed && !override_denial;
+    assert !repeat && !malformed && another && fee_denied && !fourth;
     assert host.business_balance.status == Status::Absent
         && host.additional_balance.status == Status::Present
         && host.foreign_balance.definition == host.business_balance.definition;
+    let who = host.foreign_balance.account;
+    let found = balance_opening(&host, &who, &host.additional_balance.definition);
+    let charge = balance_opening(&host, &who, &host.balance.definition);
+    assert found.status == Status::Denied && charge.status == Status::Denied;
     // Exercise each invalidation path from the same authenticated openings.
     let primary = host.balance;
     let business = host.business_balance;
     let additional = host.additional_balance;
     let denied = host.foreign_balance;
+    let next = host.foreign_second;
+    let last = host.foreign_third;
     let failed = bind_current_balance(&mut host, [0u8; 16], None);
     assert !failed && !host.balance.current && !host.business_balance.current;
     assert !host.additional_balance.current && !host.foreign_balance.current;
+    assert !host.foreign_second.current
+        && !host.foreign_third.current
+        && host.foreign_key == [0u8; 32];
     let mut i = 0usize;
     while i < 3
         decreases 3 - i
@@ -7444,7 +7503,10 @@ fn current_balance_openings_expire_together_and_cannot_shadow_other_pairs() {
         host.balance = primary;
         host.business_balance = business;
         host.additional_balance = additional;
+        host.foreign_key = foreign;
         host.foreign_balance = denied;
+        host.foreign_second = next;
+        host.foreign_third = last;
         if i == 2 {
             set_ed25519_authority(&mut host, foreign);
         } else {
@@ -7452,6 +7514,9 @@ fn current_balance_openings_expire_together_and_cannot_shadow_other_pairs() {
         }
         assert !host.balance.current && !host.business_balance.current;
         assert !host.additional_balance.current && !host.foreign_balance.current;
+        assert !host.foreign_second.current
+            && !host.foreign_third.current
+            && host.foreign_key == [0u8; 32];
         i += 1;
     }
 }

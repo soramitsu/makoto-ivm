@@ -2833,6 +2833,8 @@ fn probe_current_balance(status: balance_read::Status) {
     other[15] ^= 1;
     let mut last = asset;
     last[15] ^= 2;
+    let mut unknown_asset = asset;
+    unknown_asset[15] ^= 3;
     let foreign = b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff";
     let expected = Some(quantity::from_u64(1004));
     let extra = status != Status::Unbound;
@@ -2843,10 +2845,14 @@ fn probe_current_balance(status: balance_read::Status) {
         let absent = add_current_balance(&mut machine, last, None);
         assert visible && absent;
         if delegated {
-            let opened = bind_foreign_balance(&mut machine, foreign, other, holding);
-            let changed = bind_foreign_balance(&mut machine, foreign, last, None);
+            let fee = bind_foreign_balance(&mut machine, foreign, asset, amount);
+            let changed = bind_foreign_balance(&mut machine, [9u8; 32], last, None);
             let denied = deny_current_balance(&mut machine, foreign, other);
-            assert opened && !changed && !denied;
+            let business = bind_foreign_balance(&mut machine, foreign, last, None);
+            let duplicate = bind_foreign_balance(&mut machine, foreign, last, amount);
+            let opened = bind_foreign_balance(&mut machine, foreign, other, holding);
+            let excess = bind_foreign_balance(&mut machine, foreign, unknown_asset, None);
+            assert fee && !changed && !denied && business && !duplicate && opened && !excess;
         } else {
             let denied = deny_current_balance(&mut machine, foreign, other);
             assert denied;
@@ -2875,6 +2881,9 @@ fn probe_current_balance(status: balance_read::Status) {
         assert zero == None && machine.gas == 1305 && machine.registers[10] == 0x200158;
         // The same foreign account on a different definition has no
         // decision. A mistyped definition fails before authorization.
+        let unbound = asset_frame::encode(unknown_asset, &mut payload);
+        let literal = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
+        assert unbound == Some(72) && literal == Some(111);
         let foreign_pair = balance_read::bind_current(foreign, other, None);
         let mut account = [0u8; 137];
         let exact = pointer_abi::encode(Kind::AccountId, &foreign_pair.account, 98, &mut account);
