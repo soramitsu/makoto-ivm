@@ -330,19 +330,43 @@ pub fn needs_balance(executable: &Executable) -> bool {
     executable.program.needs_balance
 }
 
+fn may_bind_balance(machine: &Machine) -> bool {
+    machine.protected
+        && machine.access == BoolAccess::Write
+        && machine.program.needs_balance
+        && !machine.opened
+        && machine.cycles == 0
+}
+
 pub fn bind_current_balance(
     machine: &mut Machine,
     definition: [u8; 16],
     value: Option<quantity::Quantity>,
 ) -> bool {
-    if !machine.protected
-        || machine.access != BoolAccess::Write
-        || !machine.program.needs_balance
-        || machine.opened
-        || machine.cycles != 0 {
+    if !may_bind_balance(&machine) {
         return false;
     }
     let bound = baseline_host::bind_current_balance(&mut machine.host, definition, value);
+    bound
+}
+
+pub fn add_current_balance(
+    machine: &mut Machine,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool {
+    if !may_bind_balance(&machine) {
+        return false;
+    }
+    let bound = baseline_host::add_current_balance(&mut machine.host, definition, value);
+    bound
+}
+
+pub fn deny_current_balance(machine: &mut Machine, key: [u8; 32], definition: [u8; 16]) -> bool {
+    if !may_bind_balance(&machine) {
+        return false;
+    }
+    let bound = baseline_host::deny_current_balance(&mut machine.host, key, definition);
     bound
 }
 
@@ -2728,6 +2752,15 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
 
 #[test]
 fn current_balance_requires_the_signed_pair_and_funds_one_quantity() {
+    probe_current_balance(false);
+}
+
+#[test]
+fn current_balance_selects_each_callers_asset_and_a_single_denied_pair() {
+    probe_current_balance(true);
+}
+
+fn probe_current_balance(extra: bool) {
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
     let header = program_header::Metadata {
@@ -2774,13 +2807,72 @@ fn current_balance_requires_the_signed_pair_and_funds_one_quantity() {
     let mut payload = [0u8; 72];
     let mut other = asset;
     other[15] ^= 1;
+    let mut last = asset;
+    last[15] ^= 2;
+    let foreign = b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff";
+    let expected = Some(quantity::from_u64(1004));
+    if extra {
+        let visible = add_current_balance(&mut machine, other, expected);
+        let absent = add_current_balance(&mut machine, last, None);
+        let denied = deny_current_balance(&mut machine, foreign, other);
+        assert visible && absent && denied;
+    }
     let encoded_other = asset_frame::encode(other, &mut payload);
     let literal = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
     let reserved = baseline_host::reserve_input(&mut machine.host, 112);
     assert encoded_other == Some(72) && literal == Some(111) && reserved;
+    // Measure the syscalls independently of protected entry overhead.
+    machine.gas = 5000;
     let caller = service(&image, &mut machine, 0xa4, 5, &mut backing, &mut published);
-    assert caller == None && machine.registers[10] == 0x200070;
+    assert caller == None && machine.registers[10] == 0x200070 && machine.gas == 4881;
     machine.registers[11] = 0x200000;
+    if extra {
+        // GET_AUTHORITY is directly usable in GET_ACCOUNT_BALANCE. The
+        // two-byte mantissa costs 1,664 host gas. Missing costs 1,902.
+        let read = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        let observed = quantity::from_le_bytes(&backing, 307, 309, backing[309] as u32);
+        assert read == None && observed == expected && machine.gas == 3212;
+        let encoded = asset_frame::encode(last, &mut payload);
+        let literal = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
+        assert encoded == Some(72) && literal == Some(111);
+        machine.registers[10] = 0x200070;
+        let zero = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        assert zero == None && machine.gas == 1305 && machine.registers[10] == 0x200158;
+        // The same foreign account on a different definition has no
+        // decision. A mistyped definition fails before authorization.
+        let foreign_pair = balance_read::bind_current(foreign, other, None);
+        let mut account = [0u8; 137];
+        let exact = pointer_abi::encode(Kind::AccountId, &foreign_pair.account, 98, &mut account);
+        assert exact == Some(137);
+        pointer_transport::copy_literal(&mut backing, &account, 0, 112, 137);
+        machine.registers[10] = 0x200070;
+        let unknown = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        assert unknown == Some(Stop::Unavailable) && machine.gas == 1305;
+        assert machine.host.fault == Failure::Workspace;
+        machine.registers[11] = 0x200070;
+        let wrong = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        assert wrong == Some(Stop::HostFault) && machine.host.fault == Failure::NoritoInvalid;
+        assert machine.gas == 0;
+        let id = pointer_abi::encode(
+            Kind::AssetDefinitionId,
+            &foreign_pair.definition,
+            72,
+            &mut backing,
+        );
+        assert id == Some(111);
+        machine.registers[11] = 0x200000;
+        machine.gas = 1254;
+        let short = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        assert short == Some(Stop::OutOfGas) && machine.gas == 0;
+        machine.gas = 1255;
+        let denied = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+        assert denied == Some(Stop::HostFault) && machine.host.fault == Failure::PermissionDenied;
+        assert machine.gas == 0 && machine.registers[10] == 0x200070;
+        return;
+    }
+    let late = add_current_balance(&mut machine, other, expected);
+    let too_late = deny_current_balance(&mut machine, foreign, other);
+    assert !late && !too_late;
     let before = machine.gas;
     let unknown = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
     assert unknown == Some(Stop::Unavailable) && machine.gas == before && machine.cycles == 1;

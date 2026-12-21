@@ -26,9 +26,12 @@ pub fn empty() -> Opening;
 pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usize) -> Opening;
 /// The authenticated current caller already passed signature verification.
 /// Bind its committed AccountId, the selected Global definition and the
-/// holding before this transaction. None requires proven nonmembership,
+/// holding at invocation entry. None requires proven nonmembership,
 /// as in CoreHost execute_account_balance_query_on_state.
 pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening;
+/// Bind a policy denial to the exact canonical account and asset frames.
+/// The ledger owner proves denial. No holding or quantity is disclosed.
+pub fn deny_current(key: [u8; 32], id: [u8; 16]) -> Opening;
 
 /// Count the bare singular output, framed QueryResponse and emitted Quantity.
 /// Rust records the synthetic missing holding as one processed item. The

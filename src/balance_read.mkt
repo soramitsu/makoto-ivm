@@ -47,7 +47,7 @@ pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usi
     }
     o
 }
-pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening {
+fn current_pair(key: [u8; 32], id: [u8; 16]) -> Opening {
     let account = match account_commitment::single_id(0, &key, 0, 32) {
         Some(v) => v,
         None => {
@@ -58,6 +58,26 @@ pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantit
     let a = authority_account::encode_current(&account, &mut o.account);
     let d = asset_frame::encode(id, &mut o.definition);
     if a != Some(98) || d != Some(72) {
+        return empty();
+    }
+    o.current = true;
+    o
+}
+
+pub fn deny_current(key: [u8; 32], id: [u8; 16]) -> Opening {
+    if !edwards::is_prime_order_key(&key) {
+        return empty();
+    }
+    let mut o = current_pair(key, id);
+    if o.current {
+        o.status = Status::Denied;
+    }
+    o
+}
+
+pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening {
+    let mut o = current_pair(key, id);
+    if !o.current {
         return empty();
     }
     let amount = match value {
@@ -82,7 +102,6 @@ pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantit
         }
     };
     o.status = if value == None { Status::Absent } else { Status::Present };
-    o.current = true;
     o
 }
 

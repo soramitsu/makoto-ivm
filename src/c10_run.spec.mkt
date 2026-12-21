@@ -220,13 +220,28 @@ pub fn needs_balance(executable: &Executable) -> bool;
 /// Bind the pre-charge holding after bind_current_context and before run.
 /// The ledger owner verifies query permission and membership of the signer
 /// and Global definition. None requires a proven missing holding. The
-/// opening remains immutable across slices and calls within a transaction.
-/// Apply previous signed transactions' retained fees before the next bind.
+/// opening remains immutable across slices of this invocation. Rust
+/// CoreHost binds each call to the signed authority and current transaction
+/// view. Include prior calls' successful effects and prior transactions'
+/// retained fees. Exclude this call's queue and the current signature's fee.
 pub fn bind_current_balance(
     machine: &mut Machine,
     definition: [u8; 16],
     value: Option<quantity::Quantity>,
 ) -> bool;
+/// After bind_current_balance and before execution, bind up to two distinct
+/// authenticated business holdings of the same signer. GET_AUTHORITY
+/// continues to report the signer when the movement holder differs.
+pub fn add_current_balance(
+    machine: &mut Machine,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool;
+/// Bind one proven foreign query denial after bind_current_balance. Only
+/// this exact account and definition can produce the PermissionDenied trap.
+/// Rust ledger-cross-owners-balance-denied consumes all 200,000 gas at B's
+/// PC 96 under signer A. The literal B account is readable under signer B.
+pub fn deny_current_balance(machine: &mut Machine, key: [u8; 32], definition: [u8; 16]) -> bool;
 
 /// The signed logical name in the original image, if the entry needs
 /// a World binding. Bind the canonical address and exact scalar on the

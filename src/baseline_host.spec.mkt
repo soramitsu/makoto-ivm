@@ -26,6 +26,9 @@ pub struct State {
     state_name: [u8; 32],
     physical_size: usize,
     balance: balance_read::Opening,
+    business_balance: balance_read::Opening,
+    additional_balance: balance_read::Opening,
+    denied_balance: balance_read::Opening,
     transfer_definition: [u8; 16],
     /// Zero selects the caller until the ledger owner binds a distinct source.
     transfer_holder: [u8; 32],
@@ -987,17 +990,29 @@ pub fn bind_global_balance(
 pub fn balance_bound(host: &State) -> bool;
 /// Bind only a current caller's own Global holding. The owner attests
 /// the read permission, definition, membership and exact projected value.
-/// Replacing the identity invalidates this opening even on a failed bind.
+/// Replacing the identity or the primary binding invalidates every opening,
+/// even on a failed bind.
 pub fn bind_current_balance(
     host: &mut State,
     definition: [u8; 16],
     value: Option<quantity::Quantity>,
 ) -> bool;
+/// After the primary, add up to two more Global definitions for the
+/// authenticated caller. Reject invalid, duplicate or excess bindings.
+pub fn add_current_balance(
+    host: &mut State,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool;
+/// The ledger owner has proven that the caller may not read this foreign
+/// holding under the active query policy. Bind exactly one such pair.
+pub fn deny_current_balance(host: &mut State, key: [u8; 32], definition: [u8; 16]) -> bool;
 pub fn current_balance_bound(host: &State) -> bool;
 /// Reserve the remaining budget after the 1,000 gas minimum. Validate
-/// the typed account and definition before issuing FindAssetById. Any
-/// other valid pair needs a different opening and defers locally.
-
+/// both typed frames before selecting FindAssetById. Rust CoreHost
+/// preflights one item at 1,250 gas before policy evaluation. A proven
+/// denial consumes the reservation. Any other valid pair needs another
+/// opening and defers locally.
 pub fn read_balance(
     account: u64,
     definition: u64,

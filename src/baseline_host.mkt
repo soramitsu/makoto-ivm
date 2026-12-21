@@ -38,6 +38,9 @@ pub fn start(heap_ceiling: usize) -> State {
         state_name: [0u8; 32],
         physical_size: 0,
         balance: balance_read::empty(),
+        business_balance: balance_read::empty(),
+        additional_balance: balance_read::empty(),
+        denied_balance: balance_read::empty(),
         transfer_definition: [0u8; 16],
         transfer_holder: [0u8; 32],
         secondary_definition: [0u8; 16],
@@ -172,7 +175,7 @@ fn invalidate_current_identity(host: &mut State) {
     host.additional_definition = [0u8; 16];
     host.transfer_used = 0;
     if host.balance.current {
-        host.balance = balance_read::empty();
+        clear_balances(&mut host);
     }
 }
 
@@ -3587,7 +3590,7 @@ fn refresh_scalar(host: &mut State) {
 
 pub fn finish_scalar(host: &mut State, returned: bool) {
     host.result_word = 0;
-    host.balance = balance_read::empty();
+    clear_balances(&mut host);
     ledger_effects::seal(&mut host.queue);
     host.transfer_definition = [0u8; 16];
     host.transfer_holder = [0u8; 32];
@@ -6343,6 +6346,13 @@ fn queue_ledger_effect(
     effect(quote, true, 0)
 }
 
+fn clear_balances(host: &mut State) {
+    host.balance = balance_read::empty();
+    host.business_balance = balance_read::empty();
+    host.additional_balance = balance_read::empty();
+    host.denied_balance = balance_read::empty();
+}
+
 pub fn bind_global_balance(
     host: &mut State,
     key: [u8; 32],
@@ -6351,6 +6361,7 @@ pub fn bind_global_balance(
     value: &[u8],
     used: usize,
 ) -> bool {
+    clear_balances(&mut host);
     host.balance = balance_read::bind(key, id, status, &value, used);
     balance_bound(&host)
 }
@@ -6365,12 +6376,66 @@ pub fn bind_current_balance(
     if !host.current_identity {
         return false;
     }
+    clear_balances(&mut host);
     host.balance = balance_read::bind_current(host.authority, definition, value);
     current_balance_bound(&host)
 }
 
+pub fn add_current_balance(
+    host: &mut State,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool {
+    if !current_balance_bound(&host) || host.additional_balance.current {
+        return false;
+    }
+    let opening = balance_read::bind_current(host.authority, definition, value);
+    if !opening.current
+        || opening.definition == host.balance.definition
+        || opening.definition == host.business_balance.definition {
+        return false;
+    }
+    if host.business_balance.current {
+        host.additional_balance = opening;
+    } else {
+        host.business_balance = opening;
+    }
+    true
+}
+
+pub fn deny_current_balance(host: &mut State, key: [u8; 32], definition: [u8; 16]) -> bool {
+    if !current_balance_bound(&host) || host.denied_balance.current || key == host.authority {
+        return false;
+    }
+    let denied = balance_read::deny_current(key, definition);
+    if denied.status != Status::Denied || denied.account == host.balance.account {
+        return false;
+    }
+    host.denied_balance = denied;
+    true
+}
+
 pub fn current_balance_bound(host: &State) -> bool {
     host.current_identity && host.balance.current && balance_bound(&host)
+}
+
+fn balance_opening(host: &State, who: &[u8; 119], what: &[u8; 72]) -> balance_read::Opening {
+    if who == host.balance.account {
+        if what == host.balance.definition {
+            return host.balance;
+        }
+        if host.business_balance.current && what == host.business_balance.definition {
+            return host.business_balance;
+        }
+        if host.additional_balance.current && what == host.additional_balance.definition {
+            return host.additional_balance;
+        }
+    } else if host.denied_balance.current
+        && who == host.denied_balance.account
+        && what == host.denied_balance.definition {
+        return host.denied_balance;
+    }
+    balance_read::empty()
 }
 
 pub fn read_balance(
@@ -6413,11 +6478,12 @@ pub fn read_balance(
     let mut who = [0u8; 119];
     copy_blob(&mut who, first, &backing, &image);
     if host.balance.status == Status::Unbound || who != host.balance.account {
-        if host.balance.current
-            && literal_admission::account_id(&who, 0, 98) != LiteralStatus::Checked {
+        if !host.balance.current {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
+        if literal_admission::account_id(&who, 0, 98) != LiteralStatus::Checked {
             return pointer_failure(&mut host, Failure::DecodeError, budget);
         }
-        return pointer_failure(&mut host, Failure::Workspace, 0);
     }
     let b = quoted_value(definition, &mut host, &space, &backing, &image, &view);
     let mut second = match b {
@@ -6442,29 +6508,27 @@ pub fn read_balance(
     }
     let mut what = [0u8; 72];
     copy_blob(&mut what, second, &backing, &image);
-    if what != host.balance.definition {
+    let opening = balance_opening(&host, &who, &what);
+    if opening.status == Status::Unbound {
         if asset_frame::decode(&what, 0, 72) == None {
             return pointer_failure(&mut host, Failure::DecodeError, budget);
         }
-        return pointer_failure(&mut host, Failure::Workspace, 0);
+        if !host.balance.current || budget >= 1250 {
+            return pointer_failure(&mut host, Failure::Workspace, 0);
+        }
     }
     if budget < 1250 {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
-    if host.balance.status == Status::Denied {
+    if opening.status == Status::Denied {
         return pointer_failure(&mut host, Failure::PermissionDenied, budget);
     }
-    let gas = balance_read::gas(&host.balance);
+    let gas = balance_read::gas(&opening);
     if budget < gas {
         return pointer_failure(&mut host, Failure::OutOfGas, budget);
     }
     let mut bytes = [0u8; 148];
-    let wrote = pointer_abi::encode(
-        Kind::Quantity,
-        &host.balance.quantity,
-        host.balance.size,
-        &mut bytes,
-    );
+    let wrote = pointer_abi::encode(Kind::Quantity, &opening.quantity, opening.size, &mut bytes);
     let n = match wrote {
         Some(v) => v,
         None => {
@@ -7299,6 +7363,71 @@ fn current_contract_identity_prices_the_actual_payload_and_invalidates_on_rebind
     let reset = set_contract_address(&mut host, &address);
     let valid = has_current_identity(&host);
     assert reset && !valid;
+}
+
+#[test]
+fn current_balance_denial_requires_a_valid_foreign_key() {
+    let fee = b"\x87Z\x0d\xfbY\x98Ag\x92\xb1n0\x82\x957-";
+    let bad = balance_read::deny_current([0u8; 32], fee);
+    assert !bad.current && bad.status == Status::Unbound;
+}
+
+#[test]
+fn current_balance_openings_expire_together_and_cannot_shadow_other_pairs() {
+    let mut host = start(0);
+    let signer = b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff";
+    let foreign = b"\x19\x7fk#\xe1l\x852\xc6\xab\xc88\xfa\xcd^\xa7\x89\xbe\x0cv\xb2\x92\x034\x03\x9b\xfa\x8b=6\x8da";
+    let fee = b"\x87Z\x0d\xfbY\x98Ag\x92\xb1n0\x82\x957-";
+    let mut first = fee;
+    first[15] ^= 1;
+    let mut second = fee;
+    second[15] ^= 2;
+    let mut third = fee;
+    third[15] ^= 3;
+    set_ed25519_authority(&mut host, signer);
+    host.current_identity = true;
+    let before = add_current_balance(&mut host, first, None);
+    let early = deny_current_balance(&mut host, foreign, first);
+    let bound = bind_current_balance(&mut host, fee, Some(quantity::from_u64(100)));
+    let invalid = add_current_balance(&mut host, [0u8; 16], None);
+    let shadow = add_current_balance(&mut host, fee, None);
+    let own = deny_current_balance(&mut host, signer, first);
+    assert !before && !early && bound && !invalid && !shadow && !own;
+    let a = add_current_balance(&mut host, first, None);
+    let duplicate = add_current_balance(&mut host, first, Some(quantity::zero()));
+    let b = add_current_balance(&mut host, second, Some(quantity::zero()));
+    let excess = add_current_balance(&mut host, third, None);
+    let denial = deny_current_balance(&mut host, foreign, first);
+    let changed = deny_current_balance(&mut host, foreign, second);
+    assert a && !duplicate && b && !excess && denial && !changed;
+    assert host.business_balance.status == Status::Absent
+        && host.additional_balance.status == Status::Present
+        && host.denied_balance.definition == host.business_balance.definition;
+    // Exercise each invalidation path from the same authenticated openings.
+    let primary = host.balance;
+    let business = host.business_balance;
+    let additional = host.additional_balance;
+    let denied = host.denied_balance;
+    let failed = bind_current_balance(&mut host, [0u8; 16], None);
+    assert !failed && !host.balance.current && !host.business_balance.current;
+    assert !host.additional_balance.current && !host.denied_balance.current;
+    let mut i = 0usize;
+    while i < 3
+        decreases 3 - i
+    {
+        host.balance = primary;
+        host.business_balance = business;
+        host.additional_balance = additional;
+        host.denied_balance = denied;
+        if i == 2 {
+            set_ed25519_authority(&mut host, foreign);
+        } else {
+            finish_scalar(&mut host, i == 0);
+        }
+        assert !host.balance.current && !host.business_balance.current;
+        assert !host.additional_balance.current && !host.denied_balance.current;
+        i += 1;
+    }
 }
 
 #[test]

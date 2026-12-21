@@ -86,7 +86,9 @@ A deployed Unit writer with one Boolean slot can receive up to sixteen Bool or I
 
 Use `c10_run::bind_current_context` on each fresh deployed writer once its address and State openings are bound. Supply the verified block height and the signed transaction creation time. For ordinary calls both `CURRENT_TIME_MS` and `SYSVAR_BLOCK_TIME_MS` return the latter. The two authority calls expose the signer. The contract subject uses the protocol commitment of the active address. Each returns a fresh AccountId pointer wrapping a 98-byte canonical frame. The address and selected entrypoint return Blob pointers. Protected code that references any of these services defers without its authenticated context. See Iroha `2426856b92`, `block-clock` and `block-identity`.
 
-If `needs_balance` is set, call `bind_current_balance` after binding the caller. The caller must be authorized to read its own Global fee holding. Bind the authenticated value before charging the transaction. A different account or definition needs another opening. The present holding in Iroha `ca0cf479d4` costs 1,670 host gas. Iroha `c1ae1d6d06` checks both sides of the 1,000 gas minimum and the one-item reservation, plus one gas short of the final charge.
+If `needs_balance` is set, call `bind_current_balance` after binding the caller. Supply the signer's authenticated Global fee holding. Use `add_current_balance` for up to two other Global definitions held by the signer. Supply `None` only for proven absence. Each invocation sees effects applied by earlier calls in its batch and fees retained from earlier signatures. Its own queued operations and the fee for the current signature are still pending. The Rust `ledger-cross-owners-balance-business` batch reads 1,000 in the first invocation and 1,004 in the next.
+
+When the active executor denies the signer's access to a foreign holding, use `deny_current_balance` to bind that exact account and definition. The VM validates both typed operands and preflights one query item before charging the full reservation for a denial. A valid pair without an authenticated decision defers execution. The present holding in Iroha `ca0cf479d4` costs 1,670 host gas. Iroha `c1ae1d6d06` checks both sides of the 1,000 gas minimum and the one-item reservation, plus one gas short of the final charge.
 
 For two to sixteen current scalar declarations or a Boolean-key map, `state_group` identifies the signed directory. Set the contract address and use `baseline_host::bind_current_states` with the complete verified opening in physical path order. One output budget covers the entire group. A failure after the first mutation restores every original. The typed rejection guests also exercise Quantity conversion from Int, Quantity subtraction and the distinction between InvalidAddress and WrongType.
 
@@ -495,7 +497,8 @@ with matching Iroha core and IVM builds for the signed query comparison.
 A protected writer with ledger write access can request up to 32 positive
 quantities in one invocation. The same queue accepts mints, burns and
 scoped transfers in any order, with each operation retaining its original
-quantity and scale. The authenticated signer owns the source holdings.
+quantity and scale. The source defaults to the signer. Use
+`bind_current_holder` for an authenticated deployer's business holding.
 Each transfer keeps its own Global definition and recipient, even if
 later instructions reuse or overwrite the same guest pointers.
 
