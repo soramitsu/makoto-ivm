@@ -28,7 +28,9 @@ pub struct State {
     balance: balance_read::Opening,
     business_balance: balance_read::Opening,
     additional_balance: balance_read::Opening,
-    denied_balance: balance_read::Opening,
+    /// A single authorization decision per invocation, scoped to the
+    /// exact foreign account and definition, independent of the signer.
+    foreign_balance: balance_read::Opening,
     transfer_definition: [u8; 16],
     /// Zero selects the caller until the ledger owner binds a distinct source.
     transfer_holder: [u8; 32],
@@ -1001,6 +1003,16 @@ pub fn bind_current_balance(
 /// authenticated caller. Reject invalid, duplicate or excess bindings.
 pub fn add_current_balance(
     host: &mut State,
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool;
+/// The ledger owner proves the signer's read permission for this account
+/// and authenticates its Global holding or absence. Use the same gas and
+/// Quantity encoding as for a signer read. A prior foreign decision, even
+/// a denial, cannot be replaced. Replacing the primary clears the decision.
+pub fn bind_foreign_balance(
+    host: &mut State,
+    key: [u8; 32],
     definition: [u8; 16],
     value: Option<quantity::Quantity>,
 ) -> bool;

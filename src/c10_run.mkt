@@ -1,3 +1,4 @@
+use balance_read::Status;
 use payload::Layout;
 use state_record::Check;
 use scalar_overlay::Cell;
@@ -359,6 +360,19 @@ pub fn add_current_balance(
         return false;
     }
     let bound = baseline_host::add_current_balance(&mut machine.host, definition, value);
+    bound
+}
+
+pub fn bind_foreign_balance(
+    machine: &mut Machine,
+    key: [u8; 32],
+    definition: [u8; 16],
+    value: Option<quantity::Quantity>,
+) -> bool {
+    if !may_bind_balance(&machine) {
+        return false;
+    }
+    let bound = baseline_host::bind_foreign_balance(&mut machine.host, key, definition, value);
     bound
 }
 
@@ -2752,15 +2766,25 @@ fn probe_bound_ledger(number: u32, count: usize, overdraw: bool, secondary: bool
 
 #[test]
 fn current_balance_requires_the_signed_pair_and_funds_one_quantity() {
-    probe_current_balance(false);
+    probe_current_balance(Status::Unbound);
 }
 
 #[test]
 fn current_balance_selects_each_callers_asset_and_a_single_denied_pair() {
-    probe_current_balance(true);
+    probe_current_balance(Status::Denied);
 }
 
-fn probe_current_balance(extra: bool) {
+#[test]
+fn authorized_foreign_balance_preserves_the_signers_own_holding() {
+    probe_current_balance(Status::Present);
+}
+
+#[test]
+fn authorized_foreign_absence_pays_for_the_synthetic_item() {
+    probe_current_balance(Status::Absent);
+}
+
+fn probe_current_balance(status: balance_read::Status) {
     let mut image = [0u8; 56];
     let profile = Profile::C10AbiV1;
     let header = program_header::Metadata {
@@ -2789,10 +2813,10 @@ fn probe_current_balance(extra: bool) {
     executable.program.needs_balance = true;
     let regs = [0u64; 32];
     let mut machine = start(executable, 5000, 0, &regs);
-    let mut backing = [0u8; 512];
+    let mut backing = [0u8; 576];
     let mut published = [0u8; 0];
     baseline_memory::clear_windows(&mut machine.space);
-    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, 512);
+    let mapped = baseline_memory::add_window(&mut machine.space, 0x200000, backing.len());
     let address = b"irohac1qyqqqqqqqqqqqq8vsudw4hrllzf4vxt8vrcuay8nr4rjr5gmwldaz";
     let selector = b"run";
     let asset = b"\x87\x5a\x0d\xfb\x59\x98\x41\x67\x92\xb1\x6e\x30\x82\x95\x37\x2d";
@@ -2811,11 +2835,22 @@ fn probe_current_balance(extra: bool) {
     last[15] ^= 2;
     let foreign = b"E\x08\xa0z\xa9Ap\x7f>\xb2\xdb\x94\xc8\x89z\x80\xb2\xc1\x19tv\xb6\xde!:\xc2s\xdf}\x86\xc4\xff";
     let expected = Some(quantity::from_u64(1004));
+    let extra = status != Status::Unbound;
+    let delegated = status == Status::Present || status == Status::Absent;
+    let holding = if status == Status::Present { Some(quantity::from_u64(998886)) } else { None };
     if extra {
         let visible = add_current_balance(&mut machine, other, expected);
         let absent = add_current_balance(&mut machine, last, None);
-        let denied = deny_current_balance(&mut machine, foreign, other);
-        assert visible && absent && denied;
+        assert visible && absent;
+        if delegated {
+            let opened = bind_foreign_balance(&mut machine, foreign, other, holding);
+            let changed = bind_foreign_balance(&mut machine, foreign, last, None);
+            let denied = deny_current_balance(&mut machine, foreign, other);
+            assert opened && !changed && !denied;
+        } else {
+            let denied = deny_current_balance(&mut machine, foreign, other);
+            assert denied;
+        }
     }
     let encoded_other = asset_frame::encode(other, &mut payload);
     let literal = pointer_abi::encode(Kind::AssetDefinitionId, &payload, 72, &mut backing);
@@ -2864,6 +2899,19 @@ fn probe_current_balance(extra: bool) {
         machine.gas = 1254;
         let short = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
         assert short == Some(Stop::OutOfGas) && machine.gas == 0;
+        if delegated {
+            // Same definition as the signer's 1,004 above. The selected
+            // foreign account has either 998,886 or a proven absence.
+            let missing = holding == None;
+            machine.gas = if missing { 1907u64 } else { 1675u64 };
+            let paid = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
+            assert paid == None && machine.gas == 0 && machine.registers[10] == 0x2001b0;
+            let end = if missing { 483usize } else { 486usize };
+            let value = quantity::from_le_bytes(&backing, 483, end, backing[end] as u32);
+            let expected_foreign = if missing { Some(quantity::zero()) } else { holding };
+            assert value == expected_foreign;
+            return;
+        }
         machine.gas = 1255;
         let denied = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
         assert denied == Some(Stop::HostFault) && machine.host.fault == Failure::PermissionDenied;
@@ -2872,7 +2920,8 @@ fn probe_current_balance(extra: bool) {
     }
     let late = add_current_balance(&mut machine, other, expected);
     let too_late = deny_current_balance(&mut machine, foreign, other);
-    assert !late && !too_late;
+    let foreign_late = bind_foreign_balance(&mut machine, foreign, other, expected);
+    assert !late && !too_late && !foreign_late;
     let before = machine.gas;
     let unknown = service(&image, &mut machine, 0xf9, 5, &mut backing, &mut published);
     assert unknown == Some(Stop::Unavailable) && machine.gas == before && machine.cycles == 1;

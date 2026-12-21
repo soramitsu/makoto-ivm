@@ -24,8 +24,9 @@ pub struct Opening {
 }
 pub fn empty() -> Opening;
 pub fn bind(key: [u8; 32], id: [u8; 16], status: Status, value: &[u8], used: usize) -> Opening;
-/// The authenticated current caller already passed signature verification.
-/// Bind its committed AccountId, the selected Global definition and the
+/// The current signer passed signature verification. For an authorized
+/// foreign read, the host verifies the foreign key separately. Bind the
+/// selected account's committed ID, the Global definition and the
 /// holding at invocation entry. None requires proven nonmembership,
 /// as in CoreHost execute_account_balance_query_on_state.
 pub fn bind_current(key: [u8; 32], id: [u8; 16], value: Option<quantity::Quantity>) -> Opening;
