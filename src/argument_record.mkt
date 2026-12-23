@@ -71,6 +71,7 @@ pub fn decode(
     let mut local = [0u64; 16];
     let mut i: usize = 0;
     while i < args.words
+        invariant i <= args.words && args.words <= 16
         decreases args.words - i
     {
         let a = match payload::read_field(&record, at, used, Layout::Compact) {
@@ -115,6 +116,7 @@ pub fn decode(
     let mut schema = [0u8; 2088];
     i = 0;
     while i < n
+        invariant i <= n
         decreases n - i
     {
         schema[40 + i] = image[args.start + i];
@@ -137,6 +139,7 @@ pub fn decode(
     actual[31] |= 1;
     i = 0;
     while i < 32
+        invariant i <= 32
         decreases 32 - i
     {
         if actual[i] != record[h.start + i] {
@@ -146,21 +149,11 @@ pub fn decode(
     }
     i = 0;
     while i < args.words
+        invariant i <= args.words && args.words <= 16
         decreases args.words - i
     {
         decoded[i] = local[i];
         i += 1;
     }
     true
-}
-
-#[test]
-fn preparation_charges_record_schema_and_one_table_allocation() {
-    let args = Arguments { start: 12, end: 76, words: 2 };
-    let price = charge(&args, 96);
-    assert price == Some(248);
-    let mut out = [9u64; 16];
-    let bad = b"";
-    let rejected = decode(&bad, &args, &bad, 0, &mut out);
-    assert !rejected && out[0] == 9;
 }

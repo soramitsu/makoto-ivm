@@ -1,17 +1,30 @@
-fn outcome(stage: Stage, stop: Stop) -> Outcome {
+use baseline_host::prepared;
+use baseline_run::advanced;
+use baseline_run::stored;
+use baseline_memory::windowed;
+fn outcome(stage: Stage, stop: Stop) -> Outcome
+    ensures result == (Outcome { binding: Binding::Accepted, stage: stage, stop: stop })
+{
     Outcome { binding: Binding::Accepted, stage: stage, stop: stop }
 }
 
 // Restrict this owner to one straight-line region with one protected return. No instruction
 // can replace the host-owned result allocation, link, or stack pointer. Other contracts are
 // deferred without touching state until their own call frames or ledger host are supplied.
-fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool, chain_bound: bool, deployed: bool) -> Stage {
+fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: bool, chain_bound: bool, deployed: bool) -> Stage
+    requires region.header + region.first <= used && words <= 16
+    ensures result == Stage::Execution ==> region.header + region.first + 4 <= used
+    ensures result == Stage::Execution || result == Stage::Bytecode || result == Stage::RequiresHost
+{
     let mut prefix = true;
     let mut at = region.header + region.first;
     if at == used {
         return Stage::Bytecode;
     }
     while at < used
+        invariant region.header + region.first <= at && at <= used
+        invariant at == region.header + region.first || region.header + region.first + 4 <= at
+        invariant region.header + region.first < used
         decreases used - at
     {
         let word = match byteorder::read_uint(&image, at, used, 4, Endian::Little) {
@@ -81,15 +94,13 @@ fn body(image: &[u8], used: usize, region: Segment, words: usize, authority: boo
     Stage::Execution
 }
 
-#[test]
-fn standalone_link_cannot_enter_a_protected_child_without_a_validated_frame() {
-    let image = [1u8, 0, 0, 75, 0, 1, 0, 72];
-    let region = Segment { header: 0, first: 0, cycles: 0 };
-    let stage = body(&image, image.len(), region, 0, false, false, false);
-    assert stage == Stage::Bytecode;
-}
-
-fn debit(machine: &mut Machine, cost: u64) -> bool {
+fn debit(machine: &mut Machine, cost: u64) -> bool
+    ensures result == (cost <= old(machine).gas)
+    ensures result ==> machine.gas + cost == old(machine).gas
+    ensures !result ==> machine == old(machine)
+    ensures machine == advanced(old(machine), old(machine).pc, machine.gas, old(machine).cycles, old(machine).halted)
+    ensures machine.gas <= old(machine).gas
+{
     if cost > machine.gas {
         return false;
     }
@@ -105,10 +116,20 @@ fn finish(
     initialized: bool,
     sentinel: u64,
     limit: u64,
-) -> Outcome {
+) -> Outcome
+    ensures result.binding == Binding::Accepted
+    ensures machine.gas <= old(machine).gas
+    ensures result.stage == Stage::Returned ==> result.stop == Stop::Halted && machine.halted && machine.pc == sentinel
+    ensures old(machine).registers[11] != 1 || old(machine).registers[1] != sentinel ==> result.stage != Stage::Returned
+    ensures result.stage != Stage::Returned
+        ==> machine.pc == old(machine).pc
+            && machine.cycles == old(machine).cycles
+            && machine.halted == old(machine).halted
+{
     if machine.cycles >= limit {
         return outcome(Stage::Execution, Stop::CycleLimit);
     }
+    let cycles = machine.cycles + 1;
     let price = match instruction_gas::cost(Profile::BaselineAbiV1, 0x48000100, 1) {
         Some(v) => v,
         None => {
@@ -143,13 +164,322 @@ fn finish(
     if word != Some(0) {
         return outcome(Stage::InvalidResult, Stop::HostFault);
     }
-    if machine.registers[31] != 0x300000 + space.stack_bytes as u64 {
+    // An accepted layout has at most four MiB of stack.
+    if space.stack_bytes > 0xffffffffffcfffff
+        || machine.registers[31] != 0x300000 + space.stack_bytes as u64 {
         return outcome(Stage::BadReturn, Stop::HostFault);
     }
     machine.pc = sentinel;
-    machine.cycles += 1;
+    machine.cycles = cycles;
     machine.halted = true;
     outcome(Stage::Returned, Stop::Halted)
+}
+
+// Physical offsets of the argument words and of the result word that follows them.
+fn locate_words(space: &Layout, next: u64, words: usize) -> Option<[usize; 17]>
+    requires words <= 16 && next <= 0x200000
+{
+    let mut offsets = [0usize; 17];
+    let mut i: usize = 0;
+    while i <= words
+        invariant i <= words + 1
+        decreases words + 1 - i
+    {
+        offsets[i] = match baseline_memory::offset(&space, next + (i * 8) as u64, 8) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        i += 1;
+    }
+    Some(offsets)
+}
+
+// Why a prepared invocation stopped before the guest ran.
+#[derive(Copy)]
+struct Refusal {
+    stage: Stage,
+    stop: Stop,
+}
+
+// Charge and decode a prepared record. A refusal leaves the machine unchanged.
+fn admit_record(
+    image: &[u8],
+    args: &Arguments,
+    record: &[u8],
+    record_size: usize,
+    machine: &mut Machine,
+    decoded: &mut [u64; 16],
+) -> Option<Refusal>
+    ensures machine.gas <= old(machine).gas
+    ensures result != None ==> machine == old(machine)
+    ensures match result {
+        Some(o) => o.stage != Stage::Returned,
+        None => true,
+    }
+{
+    let cost = match argument_record::charge(&args, record_size) {
+        Some(v) => v,
+        None => {
+            return Some(Refusal { stage: Stage::InvalidArguments, stop: Stop::HostFault });
+        }
+    };
+    // The Rust predecode upper bound includes one extra original-record-sized
+    // allowance even for scalar-only schemas. Only the exact charge is debited.
+    if cost + record_size as u64 > machine.gas {
+        return Some(Refusal { stage: Stage::Execution, stop: Stop::OutOfGas });
+    }
+    let valid = argument_record::decode(&image, &args, &record, record_size, &mut decoded);
+    if !valid {
+        return Some(Refusal { stage: Stage::InvalidArguments, stop: Stop::HostFault });
+    }
+    let fee = debit(&mut machine, cost);
+    None
+}
+
+// Allocate and write each argument word at its preflighted offset.
+fn write_words(
+    offsets: &[usize; 17],
+    decoded: &[u64; 16],
+    words: usize,
+    space: &Layout,
+    backing: &mut [u8],
+    host: &mut State,
+) -> Option<Refusal>
+    requires words <= 16
+    ensures match result {
+        Some(o) => o.stage != Stage::Returned,
+        None => true,
+    }
+{
+    let mut i: usize = 0;
+    while i < words
+        invariant i <= words
+        decreases words - i
+    {
+        let allocated = baseline_host::reserve_result_word(&mut host, &space);
+        if allocated == None {
+            return Some(Refusal { stage: Stage::Execution, stop: Stop::HostFault });
+        }
+        let n = backing.len();
+        let wrote = byteorder::write_uint(
+            &mut backing,
+            offsets[i],
+            n,
+            8,
+            Endian::Little,
+            decoded[i],
+        );
+        if !wrote {
+            return Some(Refusal { stage: Stage::Workspace, stop: Stop::MemoryFault });
+        }
+        i += 1;
+    }
+    None
+}
+
+// One unit for the frame, then one node and one word for each argument.
+fn charge_frame(machine: &mut Machine, words: usize) -> bool
+    ensures machine == advanced(old(machine), old(machine).pc, machine.gas, old(machine).cycles, old(machine).halted)
+    ensures machine.gas <= old(machine).gas
+{
+    let frame_fee = debit(&mut machine, 1);
+    if !frame_fee {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < words
+        invariant i <= words
+        invariant machine.gas <= old(machine).gas
+        invariant machine == advanced(old(machine), old(machine).pc, machine.gas, old(machine).cycles, old(machine).halted)
+        decreases words - i
+    {
+        let node = debit(&mut machine, 1);
+        if !node {
+            return false;
+        }
+        let word = debit(&mut machine, 8);
+        if !word {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Run the straight-line guest up to its protected return, then settle the result word.
+fn run_guest(
+    image: &[u8],
+    used: usize,
+    view: &View,
+    region: Segment,
+    result_base: u64,
+    limit: u64,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Outcome
+    requires region.header + region.first + 4 <= used && used <= image.len()
+    ensures result.binding == Binding::Accepted
+    ensures machine.gas <= old(machine).gas
+    ensures result.stage == Stage::Returned ==> result.stop == Stop::Halted && machine.halted
+{
+    let sentinel = (used - region.header) as u64;
+    let mut initialized = false;
+    // The program counter is the entry offset here.
+    let mut left = (sentinel - region.first as u64) / 4 - 1;
+    while left > 0
+        invariant machine.gas <= old(machine).gas
+        decreases left
+    {
+        // STORE64 in this entry writes through r12 with zero displacement. Guest code may
+        // reuse r12 for syscall arguments. Only a completed store to the original result
+        // allocation initializes the public result word. A counter outside the words stops
+        // the next step.
+        let writing = machine.pc < sentinel - 3
+            && image[region.header + machine.pc as usize + 3] == 0x31
+            && machine.registers[12] == result_base;
+        let stopped = baseline_run::admitted_step(
+            &view,
+            &image,
+            used,
+            &mut machine,
+            &mut space,
+            &mut backing,
+            &mut host,
+            &mut published,
+        );
+        if stopped != Stop::SliceComplete {
+            return outcome(Stage::Execution, stopped);
+        }
+        if writing {
+            initialized = true;
+        }
+        left -= 1;
+    }
+    finish(&mut machine, &space, &backing, result_base, initialized, sentinel, limit)
+}
+
+// Prepare and run an admitted entry on a fresh machine with a consistent host.
+fn launch(
+    image: &[u8],
+    used: usize,
+    view: &View,
+    region: Segment,
+    args: Arguments,
+    typed: bool,
+    deployed: bool,
+    selector: &[u8],
+    selector_size: usize,
+    record: &[u8],
+    record_size: usize,
+    limit: u64,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Outcome
+    requires region.header + region.first + 4 <= used && used <= image.len()
+    requires args.words <= 16
+    requires prepared(host, space.heap_bytes, published.len())
+    ensures result.binding == Binding::Accepted
+    ensures machine.gas <= old(machine).gas
+    ensures result.stage == Stage::Returned ==> result.stop == Stop::Halted && machine.halted
+{
+    let next = 0x100000 + baseline_host::heap_used(&host) as u64;
+    let table_bytes = 8 * args.words;
+    let available = space.heap_bytes - baseline_host::heap_used(&host);
+    let size = match baseline_memory::backing_size(&space) {
+        Some(n) => n,
+        None => {
+            return outcome(Stage::Workspace, Stop::MemoryFault);
+        }
+    };
+    if size > backing.len() {
+        return outcome(Stage::Workspace, Stop::MemoryFault);
+    }
+    if !typed
+        && available < 8
+        && space.heap_bytes >= 8
+        && baseline_memory::offset(&space, next, 8) == None {
+        return outcome(Stage::Workspace, Stop::MemoryFault);
+    }
+    // Preflight all resident words before either heap allocation. Stock checks the
+    // combined tables before materializing any part of a prepared argument record.
+    let mut offsets = [0usize; 17];
+    if available >= table_bytes + 8 {
+        offsets = match locate_words(&space, next, args.words) {
+            Some(v) => v,
+            None => {
+                return outcome(Stage::Workspace, Stop::MemoryFault);
+            }
+        };
+    }
+    let mut decoded = [0u64; 16];
+    if typed {
+        let refused = admit_record(&image, &args, &record, record_size, &mut machine, &mut decoded);
+        match refused {
+            Some(o) => {
+                return outcome(o.stage, o.stop);
+            }
+            None => {}
+        }
+    }
+    let sentinel = (used - region.header) as u64;
+    machine.pc = region.first as u64;
+    let allocation_fee = debit(&mut machine, 8);
+    if !allocation_fee {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    if available < table_bytes + 8 {
+        host.fault = Failure::OutOfMemory;
+        return outcome(Stage::Execution, Stop::HostFault);
+    }
+    let failed = write_words(&offsets, &decoded, args.words, &space, &mut backing, &mut host);
+    match failed {
+        Some(o) => {
+            return outcome(o.stage, o.stop);
+        }
+        None => {}
+    }
+    let reserved = baseline_host::reserve_result_word(&mut host, &space);
+    let result_base = match reserved {
+        Some(v) => v,
+        None => {
+            return outcome(Stage::Execution, Stop::HostFault);
+        }
+    };
+    machine.registers[10] = if typed { next } else { 0 };
+    machine.registers[11] = args.words as u64;
+    machine.registers[12] = result_base;
+    machine.registers[13] = 1;
+    machine.registers[31] = 0x300000 + space.stack_bytes as u64;
+    machine.registers[1] = sentinel;
+    let funded_frame = charge_frame(&mut machine, args.words);
+    if !funded_frame {
+        return outcome(Stage::Execution, Stop::OutOfGas);
+    }
+    if deployed {
+        let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, selector_size);
+        if !bound { return outcome(Stage::RequiresHost, Stop::HostFault); }
+    }
+    run_guest(
+        &image,
+        used,
+        &view,
+        region,
+        result_base,
+        limit,
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+    )
 }
 
 fn execute(
@@ -170,7 +500,20 @@ fn execute(
     backing: &mut [u8],
     host: &mut State,
     published: &mut [u8],
-) -> Outcome {
+) -> Outcome
+    ensures machine.gas <= old(machine).gas
+    ensures (used > image.len() || used < 97) ==> result.binding == Binding::BadImage
+    ensures result.binding != Binding::Accepted
+        ==> result.stage == Stage::Refused
+            && result.stop == Stop::FetchFault
+            && machine == old(machine)
+            && space == old(space)
+            && backing == old(backing)
+            && host == old(host)
+            && published == old(published)
+    ensures result.stage == Stage::Returned
+        ==> result.binding == Binding::Accepted && result.stop == Stop::Halted && machine.halted
+{
     let mut selected = Selected { after_interface: 0, cycles: 0 };
     let mut args = Arguments { start: 0, end: 0, words: 0 };
     let binding = if typed {
@@ -232,166 +575,25 @@ fn execute(
         || !baseline_host::ready(&host, &space, &published) {
         return outcome(Stage::Workspace, Stop::HostFault);
     }
-    let size = baseline_memory::backing_size(&space);
-    let next = 0x100000 + baseline_host::heap_used(&host) as u64;
-    let table_bytes = 8 * args.words;
-    let available = space.heap_bytes - baseline_host::heap_used(&host);
-    let mut offsets = [0usize; 17];
-    if (match size {
-        Some(n) => n > backing.len(),
-        None => true,
-    }) {
-        return outcome(Stage::Workspace, Stop::MemoryFault);
-    }
-    if !typed
-        && available < 8
-        && space.heap_bytes >= 8
-        && baseline_memory::offset(&space, next, 8) == None {
-        return outcome(Stage::Workspace, Stop::MemoryFault);
-    }
-    // Preflight all resident words before either heap allocation. Stock checks the
-    // combined tables before materializing any part of a prepared argument record.
-    if available >= table_bytes + 8 {
-        let mut i: usize = 0;
-        while i <= args.words
-            decreases args.words + 1 - i
-        {
-            offsets[i] = match baseline_memory::offset(&space, next + (i * 8) as u64, 8) {
-                Some(v) => v,
-                None => {
-                    return outcome(Stage::Workspace, Stop::MemoryFault);
-                }
-            };
-            i += 1;
-        }
-    }
-    let mut decoded = [0u64; 16];
-    if typed {
-        let cost = match argument_record::charge(&args, record_size) {
-            Some(v) => v,
-            None => {
-                return outcome(Stage::InvalidArguments, Stop::HostFault);
-            }
-        };
-        // The Rust predecode upper bound includes one extra original-record-sized
-        // allowance even for scalar-only schemas. Only the exact charge is debited.
-        if cost + record_size as u64 > machine.gas {
-            return outcome(Stage::Execution, Stop::OutOfGas);
-        }
-        let valid = argument_record::decode(&image, &args, &record, record_size, &mut decoded);
-        if !valid {
-            return outcome(Stage::InvalidArguments, Stop::HostFault);
-        }
-        let fee = debit(&mut machine, cost);
-    }
-    let sentinel = (used - region.header) as u64;
-    machine.pc = region.first as u64;
-    let allocation_fee = debit(&mut machine, 8);
-    if !allocation_fee {
-        return outcome(Stage::Execution, Stop::OutOfGas);
-    }
-    if available < table_bytes + 8 {
-        host.fault = Failure::OutOfMemory;
-        return outcome(Stage::Execution, Stop::HostFault);
-    }
-    let mut i: usize = 0;
-    while i < args.words
-        decreases args.words - i
-    {
-        let allocated = baseline_host::reserve_result_word(&mut host, &space);
-        if allocated == None {
-            return outcome(Stage::Execution, Stop::HostFault);
-        }
-        let n = backing.len();
-        let wrote = byteorder::write_uint(
-            &mut backing,
-            offsets[i],
-            n,
-            8,
-            Endian::Little,
-            decoded[i],
-        );
-        if !wrote {
-            return outcome(Stage::Workspace, Stop::MemoryFault);
-        }
-        i += 1;
-    }
-    let reserved = baseline_host::reserve_result_word(&mut host, &space);
-    let result_base = match reserved {
-        Some(v) => v,
-        None => {
-            return outcome(Stage::Execution, Stop::HostFault);
-        }
-    };
-    machine.registers[10] = if typed { next } else { 0 };
-    machine.registers[11] = args.words as u64;
-    machine.registers[12] = result_base;
-    machine.registers[13] = 1;
-    machine.registers[31] = 0x300000 + space.stack_bytes as u64;
-    machine.registers[1] = sentinel;
-    let frame_fee = debit(&mut machine, 1);
-    if !frame_fee {
-        return outcome(Stage::Execution, Stop::OutOfGas);
-    }
-    i = 0;
-    while i < args.words
-        decreases args.words - i
-    {
-        let node = debit(&mut machine, 1);
-        if !node {
-            return outcome(Stage::Execution, Stop::OutOfGas);
-        }
-        let word = debit(&mut machine, 8);
-        if !word {
-            return outcome(Stage::Execution, Stop::OutOfGas);
-        }
-        i += 1;
-    }
-    if deployed {
-        let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, selector_size);
-        if !bound { return outcome(Stage::RequiresHost, Stop::HostFault); }
-    }
-    let mut initialized = false;
-    let mut left = (sentinel - machine.pc) / 4 - 1;
-    while left > 0
-        decreases left
-    {
-        let at = region.header + machine.pc as usize;
-        // STORE64 in this entry writes through r12 with zero displacement. Guest code may
-        // reuse r12 for syscall arguments. Only a completed store to the original result
-        // allocation initializes the public result word.
-        let writing = image[at + 3] == 0x31 && machine.registers[12] == result_base;
-        let stopped = baseline_run::admitted_step(
-            &view,
-            &image,
-            used,
-            &mut machine,
-            &mut space,
-            &mut backing,
-            &mut host,
-            &mut published,
-        );
-        if stopped != Stop::SliceComplete {
-            return outcome(Stage::Execution, stopped);
-        }
-        if writing {
-            initialized = true;
-        }
-        left -= 1;
-    }
-    finish(&mut machine, &space, &backing, result_base, initialized, sentinel, selected.cycles)
-}
-
-#[test]
-fn return_pointer_must_name_the_initialized_owned_word() {
-    let mut space = baseline_memory::windowed_layout(100, 16, false);
-    let mapped = baseline_memory::add_window(&mut space, 0x100000, 16);
-    let mut vm = baseline_run::start_with_memory(100, &space);
-    vm.registers[1] = 7;
-    vm.registers[11] = 1;
-    let bytes = [0u8; 16];
-    let bad = finish(&mut vm, &space, &bytes, 0x100000, true, 7, 100);
-    assert mapped && bad.stage == Stage::BadReturn && !vm.halted;
+    launch(
+        &image,
+        used,
+        &view,
+        region,
+        args,
+        typed,
+        deployed,
+        &selector,
+        selector_size,
+        &record,
+        record_size,
+        selected.cycles,
+        &mut machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+    )
 }
 
 pub fn run(
@@ -470,39 +672,136 @@ pub fn run_with_arguments(
     )
 }
 
-#[test]
-fn initial_argument_loads_preserve_read_only_arguments_and_owned_results() {
-    let region = Segment { header: 0, first: 0, cycles: 20 };
-    let accepted = [8u8, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let beyond = [16u8, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let replaced = [0u8, 10, 12, 0x20, 0, 0, 12, 0x31, 0, 1, 0, 0x48];
-    let late = [0u8, 0, 5, 0x20, 0, 10, 5, 0x30, 0, 1, 0, 0x48];
-    let a = body(&accepted, accepted.len(), region, 2, false, false, false);
-    let b = body(&beyond, beyond.len(), region, 2, false, false, false);
-    let c = body(&replaced, replaced.len(), region, 2, false, false, false);
-    let d = body(&late, late.len(), region, 2, false, false, false);
-    assert a == Stage::Execution
-        && b == Stage::Bytecode
-        && c == Stage::Bytecode
-        && d == Stage::Bytecode;
-}
+// Only the final HALT of a signed entry may return. A linked standalone call cannot.
+const STANDALONE: Segment = Segment { header: 0, first: 0, cycles: 0 };
+example body(
+    [1u8, 0, 0, 75, 0, 1, 0, 72],
+    8,
+    STANDALONE,
+    0,
+    false,
+    false,
+    false,
+) == Stage::Bytecode;
+// Initial argument loads preserve read-only arguments and owned results.
+example body(
+    [8u8, 10, 5, 48, 0, 1, 0, 72],
+    8,
+    STANDALONE,
+    2,
+    false,
+    false,
+    false,
+) == Stage::Execution;
+example body(
+    [16u8, 10, 5, 48, 0, 1, 0, 72],
+    8,
+    STANDALONE,
+    2,
+    false,
+    false,
+    false,
+) == Stage::Bytecode;
+example body(
+    [0u8, 10, 12, 32, 0, 0, 12, 49, 0, 1, 0, 72],
+    12,
+    STANDALONE,
+    2,
+    false,
+    false,
+    false,
+) == Stage::Bytecode;
+example body(
+    [0u8, 0, 5, 32, 0, 10, 5, 48, 0, 1, 0, 72],
+    12,
+    STANDALONE,
+    2,
+    false,
+    false,
+    false,
+) == Stage::Bytecode;
+// A chain label read needs the label of the invoking ledger.
+example body(
+    [32u8, 0, 1, 98, 0, 1, 0, 72],
+    8,
+    STANDALONE,
+    0,
+    false,
+    false,
+    false,
+) == Stage::RequiresHost;
+example body(
+    [32u8, 0, 1, 98, 0, 1, 0, 72],
+    8,
+    STANDALONE,
+    0,
+    false,
+    true,
+    false,
+) == Stage::Execution;
+// Only a deployed contract can read its address and its entry name.
+example baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false) == false;
+example baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false) == false;
+example body(
+    [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 1, 0, 72],
+    12,
+    STANDALONE,
+    0,
+    false,
+    false,
+    false,
+) == Stage::RequiresHost;
+example body(
+    [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 1, 0, 72],
+    12,
+    STANDALONE,
+    0,
+    false,
+    false,
+    true,
+) == Stage::Execution;
+example body([0u8; 0], 0, STANDALONE, 0, false, false, false) != Stage::Execution;
 
-#[test]
-fn signed_chain_id_read_requires_the_invoking_ledgers_label() {
-    let image = [0x20u8, 0, 1, 0x62, 0, 1, 0, 0x48];
-    let region = Segment { header: 0, first: 0, cycles: 0 };
-    let missing = body(&image, image.len(), region, 0, false, false, false);
-    let supplied = body(&image, image.len(), region, 0, false, true, false);
-    assert missing == Stage::RequiresHost && supplied == Stage::Execution;
+// The return pointer must name the initialized owned word.
+spec fn result_window() -> Layout {
+    windowed(vacant(65536, 16, false), 0x100000, 16)
 }
-
-#[test]
-fn only_deployed_contracts_can_read_runtime_address_and_entrypoint() {
-    let region = Segment { header: 0, first: 0, cycles: 10 };
-    let code = [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 1, 0, 72];
-    let generic = body(&code, code.len(), region, 0, false, false, false);
-    let deployed = body(&code, code.len(), region, 0, false, false, true);
-    let separate = baseline_surface::allows(baseline_host::SYSVAR_CONTRACT_ADDRESS, false);
-    let also_separate = baseline_surface::allows(baseline_host::SYSVAR_ENTRYPOINT, false);
-    assert !separate && !also_separate && generic == Stage::RequiresHost && deployed == Stage::Execution;
+spec fn returning(gas: u64, base: u64) -> Machine {
+    stored(stored(stored(stored(initial(gas), 31, 0x310000), 1, 7), 11, 1), 10, base)
 }
+example finish(
+    returning(100, 0) => returning(89, 0),
+    result_window(),
+    [0u8; 16],
+    0x100000,
+    true,
+    7,
+    100,
+) == (Outcome { binding: Binding::Accepted, stage: Stage::BadReturn, stop: Stop::HostFault });
+example finish(
+    returning(100, 0x100000) => returning(89, 0x100000),
+    result_window(),
+    [0u8; 16],
+    0x100000,
+    false,
+    7,
+    100,
+) == (Outcome { binding: Binding::Accepted, stage: Stage::BadReturn, stop: Stop::HostFault });
+example finish(
+    returning(100, 0x100000) => advanced(returning(100, 0x100000), 7, 89, 1, true),
+    result_window(),
+    [0u8; 16],
+    0x100000,
+    true,
+    7,
+    100,
+) == (Outcome { binding: Binding::Accepted, stage: Stage::Returned, stop: Stop::Halted });
+example finish(
+    returning(100, 0x100000) => returning(89, 0x100000),
+    result_window(),
+    [0u8; 16],
+    0x100000,
+    true,
+    7,
+    100,
+) != (Outcome { binding: Binding::Accepted, stage: Stage::Returned, stop: Stop::Halted });

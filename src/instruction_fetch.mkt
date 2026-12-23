@@ -19,20 +19,3 @@ pub fn read_segment(code: &[u8], used: usize, header: usize, first: usize, pc: u
         None => Fetch { valid: false, word: 0, fault_address: pc as% u32 },
     }
 }
-
-#[test]
-fn fetch_preserves_little_endian_words_and_low_fault_addresses() {
-    let code = [1u8, 2, 3, 4, 5, 6, 7, 8];
-    let word = read(&code, 8, 4);
-    let short = read(&code, 7, 4);
-    let align = read(&code, 8, 1);
-    let high = read(&code, 8, 0x100000004u64);
-    let extent = read(&code, 9, 0);
-    assert word.valid && word.word == 0x08070605 && !short.valid && short.fault_address == 4;
-    assert !align.valid
-        && align.fault_address == 1
-        && !high.valid
-        && high.fault_address == 4
-        && !extent.valid
-        && extent.fault_address == 0;
-}

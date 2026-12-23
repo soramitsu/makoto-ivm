@@ -1,8 +1,22 @@
 use baseline_image::View;
+use baseline_image::HALTING;
+use baseline_image::HALTING_VIEW;
+use baseline_image::offset_of;
 use literal_admission::LiteralStatus;
 use program_header::Profile;
 use baseline_memory::Layout;
+use baseline_memory::accepted;
+use baseline_memory::faulted;
+use baseline_memory::filled;
+use baseline_memory::resident_bytes;
+use baseline_memory::vacant;
+use baseline_memory::windowed;
 use baseline_host::State;
+use baseline_host::addressed;
+use baseline_host::fresh;
+use baseline_host::funded;
+use baseline_host::moved;
+use baseline_host::selecting;
 use baseline_host::Failure;
 use baseline_memory::Fault;
 
@@ -39,8 +53,55 @@ pub enum Stop {
     InvalidVectorLength,
 }
 
+/// A new invocation: no register is set and the vector width is four lanes.
+pub spec fn initial(gas: u64) -> Machine {
+    Machine {
+        registers: [0u64; 256],
+        pc: 0,
+        gas: gas,
+        cycles: 0,
+        halted: false,
+        vector_length: 4,
+        fault_vector_length: 0,
+    }
+}
+
+/// The same machine with one register written. Register zero stays zero.
+pub spec fn stored(m: Machine, index: usize, value: u64) -> Machine
+    requires index < 256
+{
+    Machine {
+        registers: if index == 0 { m.registers } else { m.registers.update(index as int, value) },
+        pc: m.pc,
+        gas: m.gas,
+        cycles: m.cycles,
+        halted: m.halted,
+        vector_length: m.vector_length,
+        fault_vector_length: m.fault_vector_length,
+    }
+}
+
+/// The same registers and vector state at another instruction boundary.
+pub spec fn advanced(m: Machine, pc: u64, gas: u64, cycles: u64, halted: bool) -> Machine {
+    Machine {
+        registers: m.registers,
+        pc: pc,
+        gas: gas,
+        cycles: cycles,
+        halted: halted,
+        vector_length: m.vector_length,
+        fault_vector_length: m.fault_vector_length,
+    }
+}
+
+/// Whole executable words inside the code, at most one MiB of them.
+spec fn static_extent(length: int, used: int, first: int) -> bool {
+    first <= used && used <= length && used - first <= 1048576 && (used - first) % 4 == 0
+}
+
 /// Initialize a public standalone scalar invocation with a gas budget.
-pub fn start(gas: u64) -> Machine;
+pub fn start(gas: u64) -> Machine
+    ensures result == initial(gas);
 
 /// Run up to step_limit instructions of an already admitted standalone baseline code extent.
 /// A zero max_cycles selects the Rust standalone cycle policy without a limit. The caller owns admission,
@@ -52,10 +113,20 @@ pub fn run(
     machine: &mut Machine,
     max_cycles: u64,
     step_limit: usize,
-) -> Stop;
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures result == Stop::Halted ==> machine.halted
+    ensures step_limit == 0 ==> machine == old(machine)
+    ensures used > code.len() ==> result == Stop::FetchFault && machine == old(machine)
+    ensures used <= code.len() && step_limit == 0
+        ==> result == (if old(machine).halted { Stop::Halted } else { Stop::SliceComplete });
 
 /// Initialize a standalone VM including its guest-visible stack-top register.
-pub fn start_with_memory(gas: u64, space: &Layout) -> Machine;
+pub fn start_with_memory(gas: u64, space: &Layout) -> Machine
+    ensures space.stack_bytes > 4194304 ==> result == initial(gas)
+    ensures space.stack_bytes <= 4194304
+        ==> result == stored(initial(gas), 31, (0x300000 + space.stack_bytes) as u64);
 
 /// Execute public standalone baseline memory and scalar instructions on one invocation.
 /// The caller installs the admitted code, input and any initial RAM into the specified layout.
@@ -68,7 +139,25 @@ pub fn run_with_memory(
     backing: &mut [u8],
     max_cycles: u64,
     step_limit: usize,
-) -> Stop;
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures result == Stop::Halted ==> machine.halted
+    ensures used > 1048576
+        ==> result == Stop::MemoryFault
+            && machine == old(machine)
+            && backing == old(backing)
+            && space == faulted(old(space), Fault::InvalidLayout, 0)
+    ensures !accepted(old(space))
+        ==> result == Stop::MemoryFault
+            && machine == old(machine)
+            && backing == old(backing)
+            && space == faulted(old(space), Fault::InvalidLayout, 0)
+    ensures backing.len() < resident_bytes(old(space))
+        ==> result == Stop::MemoryFault
+            && machine == old(machine)
+            && backing == old(backing)
+            && space == faulted(old(space), Fault::InvalidLayout, 0);
 
 /// Run public standalone scalar, memory and supported DefaultHost SCALL/SYSTEM operations.
 /// Supply the executable words of a standalone image after artifact validation. This entry
@@ -85,7 +174,17 @@ pub fn run_with_host(
     published: &mut [u8],
     max_cycles: u64,
     step_limit: usize,
-) -> Stop;
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures result == Stop::Halted ==> machine.halted
+    ensures !static_extent(code.len(), used as int, 0)
+        ==> result == Stop::FetchFault
+            && machine == old(machine)
+            && space == old(space)
+            && backing == old(backing)
+            && host == old(host)
+            && published == old(published);
 
 /// Distinguish a refused loader stage from the element that stopped a successfully loaded invocation.
 pub struct ImageRun {
@@ -106,7 +205,17 @@ pub fn run_image(
     host: &mut State,
     published: &mut [u8],
     step_limit: usize,
-) -> ImageRun;
+) -> ImageRun
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures (used > image.len() || used < 48) ==> !result.loaded && result.literal == LiteralStatus::InvalidHeader
+    ensures !result.loaded
+        ==> machine == old(machine)
+            && space == old(space)
+            && backing == old(backing)
+            && host == old(host)
+            && published == old(published)
+    ensures result.loaded ==> result.literal == LiteralStatus::Checked;
 
 /// Execute one ordinary instruction of an already admitted immutable image.
 /// The invocation owner separately manages protected call-table entry and return instructions.
@@ -119,4 +228,293 @@ pub fn admitted_step(
     backing: &mut [u8],
     host: &mut State,
     published: &mut [u8],
-) -> Stop;
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures result == Stop::Halted ==> machine.halted
+    ensures result == Stop::SliceComplete ==> !machine.halted;
+
+example start(9) == initial(9);
+example start(9) != initial(10);
+example start_with_memory(9, vacant(65536, 0, false)) == stored(initial(9), 31, 0x310000);
+example start_with_memory(9, vacant(65536, 0, false)) != initial(9);
+example start_with_memory(9, vacant(4194320, 0, false)) == initial(9);
+
+// JALS +2, HALT, JALR r0,r1,0. The link is published only after the instruction is funded.
+const JUMPS: [u8; 12] = [
+    2u8, 0, 0, 75, 0, 0, 0, 73, 0, 1, 0, 72,
+];
+example run(
+    JUMPS,
+    12,
+    stored(initial(1), 1, 91) => stored(initial(1), 1, 91),
+    0,
+    1,
+) == Stop::OutOfGas;
+example run(
+    JUMPS,
+    12,
+    stored(initial(6), 1, 91) => advanced(stored(initial(6), 1, 4), 8, 4, 1, false),
+    0,
+    1,
+) == Stop::SliceComplete;
+example run(
+    JUMPS,
+    12,
+    advanced(stored(initial(6), 1, 4), 8, 4, 1, false) => advanced(stored(initial(6), 1, 4), 4, 2, 2, false),
+    0,
+    1,
+) == Stop::SliceComplete;
+example run(
+    JUMPS,
+    12,
+    advanced(stored(initial(6), 1, 4), 4, 2, 2, false) => advanced(stored(initial(6), 1, 4), 8, 2, 3, true),
+    0,
+    1,
+) == Stop::Halted;
+example run(
+    JUMPS,
+    12,
+    advanced(stored(initial(6), 1, 4), 8, 2, 3, true) => advanced(stored(initial(6), 1, 4), 8, 2, 3, true),
+    0,
+    9,
+) == Stop::Halted;
+example run(
+    JUMPS,
+    12,
+    advanced(stored(initial(6), 1, 4), 8, 2, 3, true) => advanced(stored(initial(6), 1, 4), 4, 2, 2, false),
+    0,
+    9,
+) != Stop::Halted;
+
+// The loop counts r1 to three and resumes at an instruction boundary.
+const COUNT: [u8; 16] = [
+    3u8, 0, 200, 32, 1, 1, 1, 32, 255, 200, 1, 66, 0, 0, 0, 73,
+];
+spec fn counted(value: u64, pc: u64, gas: u64, cycles: u64, halted: bool) -> Machine {
+    advanced(stored(stored(initial(100), 200, 3), 1, value), pc, gas, cycles, halted)
+}
+example run(COUNT, 16, initial(100) => counted(1, 8, 98, 2, false), 0, 2) == Stop::SliceComplete;
+example run(
+    COUNT,
+    16,
+    counted(1, 8, 98, 2, false) => counted(3, 16, 93, 8, true),
+    0,
+    8,
+) == Stop::Halted;
+example run(COUNT, 16, initial(100) => counted(1, 8, 101, 2, false), 0, 2) != Stop::SliceComplete;
+
+// An external call keeps its instruction. Unknown calls are priced and refused.
+example run([0u8, 0, 0, 96], 4, initial(20) => initial(20), 0, 1) == Stop::ExternalInstruction;
+example run([242u8, 0, 0, 96], 4, initial(20) => initial(15), 0, 1) == Stop::UnknownSyscall;
+example run([43u8, 2, 1, 98], 4, initial(0) => initial(0), 0, 1) == Stop::OutOfGas;
+
+// Invalid, external and out-of-range words leave the current cut intact.
+example run([239u8, 190, 191, 255], 4, initial(12) => initial(12), 0, 1) == Stop::InvalidOpcode;
+example run([0u8, 0, 0, 52], 4, initial(12) => initial(12), 0, 1) == Stop::ExternalInstruction;
+example run([0u8, 0, 0, 52], 5, initial(12) => initial(12), 0, 1) == Stop::FetchFault;
+example run([0u8, 0, 0, 52], 5, initial(12) => initial(12), 0, 1) != Stop::SliceComplete;
+
+// A missing window resumes with the same PC, gas and output cut.
+const WIDE: [u8; 12] = [
+    201u8, 2, 1, 51, 255, 1, 247, 50, 0, 0, 0, 73,
+];
+const BOTH_WORDS: [u8; 16] = [
+    136u8, 119, 102, 85, 68, 51, 34, 17, 2, 1, 255, 238, 221, 204, 187, 170,
+];
+spec fn wide(gas: u64) -> Machine {
+    stored(stored(stored(stored(initial(gas), 31, 0x310000), 1, 0x210010), 2, 1234605616436508552), 201, 12302652060662169858)
+}
+spec fn moved_wide() -> Machine {
+    advanced(stored(stored(wide(10), 247, 1234605616436508552), 255, 12302652060662169858), 12, 0, 3, true)
+}
+spec fn unmapped() -> Layout {
+    vacant(65536, 64, true)
+}
+spec fn suspended() -> Layout {
+    faulted(unmapped(), Fault::BackingUnavailable, 0x210010)
+}
+example run_with_memory(
+    WIDE,
+    12,
+    wide(10) => wide(10),
+    unmapped() => suspended(),
+    [0u8; 16] => [0u8; 16],
+    0,
+    3,
+) == Stop::MemoryFault;
+example run_with_memory(
+    WIDE,
+    12,
+    wide(10) => moved_wide(),
+    windowed(suspended(), 0x210010, 16) => filled(windowed(unmapped(), 0x210010, 16), 32),
+    [0u8; 16] => BOTH_WORDS,
+    0,
+    3,
+) == Stop::Halted;
+
+// A failed wide output store keeps both words and the append cursor.
+spec fn appending() -> Layout {
+    filled(windowed(unmapped(), 0x210000, 32), 24)
+}
+example run_with_memory(
+    [201u8, 2, 1, 51, 0, 0, 0, 73],
+    8,
+    wide(5) => wide(0),
+    appending() => faulted(appending(), Fault::WriteViolation, 0x210010),
+    [0xa5u8; 32] => [0xa5u8; 32],
+    0,
+    2,
+) == Stop::MemoryFault;
+example run_with_memory(
+    WIDE,
+    1048577,
+    wide(5) => wide(5),
+    unmapped() => faulted(unmapped(), Fault::InvalidLayout, 0),
+    [0u8; 1] => [0u8; 1],
+    0,
+    2,
+) != Stop::Halted;
+
+// A local SCALL leaves the previous publication visible on an unfunded retry.
+const COMMITS: [u8; 20] = [
+    0u8, 2, 1, 49, 254, 0, 0, 96, 8, 2, 1, 49, 254, 0, 0, 96,
+    0, 0, 0, 73,
+];
+const PUBLISHED: [u8; 16] = [
+    17u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const STORED: [u8; 16] = [
+    17u8, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0,
+];
+spec fn committing(gas: u64) -> Machine {
+    stored(stored(stored(initial(gas), 31, 0x310000), 1, 0x210000), 2, 17)
+}
+spec fn output16() -> Layout {
+    windowed(vacant(65536, 64, false), 0x210000, 16)
+}
+example run_with_host(
+    COMMITS,
+    20,
+    committing(41) => advanced(committing(41), 12, 1, 3, false),
+    output16() => filled(output16(), 16),
+    [0u8; 16] => STORED,
+    fresh(64) => moved(fresh(64), 0, 0, 8, Failure::OutOfGas),
+    [0u8; 16] => PUBLISHED,
+    0,
+    8,
+) == Stop::OutOfGas;
+
+// The static generic surface is checked before even an unreachable call can run.
+example run_with_host(
+    [254u8, 0, 0, 96, 0, 0, 0, 73, 49, 0, 1, 98],
+    12,
+    initial(21) => initial(21),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 1] => [0u8; 1],
+    fresh(0) => fresh(0),
+    [0x7fu8; 1] => [0x7fu8; 1],
+    0,
+    8,
+) == Stop::GenericSyscallNotAllowed;
+
+// A bound host cannot expose its deployed identity to a generic program.
+const ADDRESS: [u8; 60] = [
+    105u8, 114, 111, 104, 97, 99, 49, 113, 121, 113, 113, 113, 113, 113, 113, 113,
+    113, 113, 113, 113, 113, 57, 54, 106, 97, 108, 120, 109, 117, 107, 48, 104,
+    121, 119, 107, 118, 99, 115, 52, 116, 55, 117, 107, 102, 54, 55, 108, 103,
+    115, 110, 104, 121, 106, 103, 115, 56, 110, 106, 100, 113,
+];
+const SELECTOR: [u8; 64] = [
+    114u8, 117, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+spec fn deployed() -> State {
+    selecting(addressed(fresh(0), ADDRESS, true), SELECTOR, 3)
+}
+example run_with_host(
+    [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 0, 0, 73],
+    12,
+    initial(200) => initial(200),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 1] => [0u8; 1],
+    deployed() => deployed(),
+    [0u8; 1] => [0u8; 1],
+    0,
+    8,
+) == Stop::GenericSyscallNotAllowed;
+example run_with_host(
+    [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 0, 0, 73],
+    13,
+    initial(200) => initial(200),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 1] => [0u8; 1],
+    deployed() => deployed(),
+    [0u8; 1] => [0u8; 1],
+    0,
+    8,
+) != Stop::GenericSyscallNotAllowed;
+
+// One HALT word behind the 49-byte header.
+example run_image(
+    HALTING,
+    53,
+    initial(5) => advanced(initial(5), 4, 5, 1, true),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+    4,
+) == (ImageRun { loaded: true, literal: LiteralStatus::Checked, stop: Stop::Halted });
+example run_image(
+    HALTING,
+    47,
+    initial(5) => initial(5),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+    4,
+) == (ImageRun { loaded: false, literal: LiteralStatus::InvalidHeader, stop: Stop::FetchFault });
+example run_image(
+    HALTING,
+    54,
+    initial(5) => initial(5),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+    4,
+) != (ImageRun { loaded: true, literal: LiteralStatus::Checked, stop: Stop::Halted });
+example admitted_step(
+    HALTING_VIEW,
+    HALTING,
+    53,
+    initial(5) => advanced(initial(5), 4, 5, 1, true),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+) == Stop::Halted;
+example admitted_step(
+    HALTING_VIEW,
+    HALTING,
+    48,
+    initial(5) => initial(5),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+) == Stop::FetchFault;
+example admitted_step(
+    HALTING_VIEW,
+    HALTING,
+    48,
+    initial(5) => initial(5),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    fresh(0) => fresh(0),
+    [0u8; 0] => [0u8; 0],
+) != Stop::Halted;

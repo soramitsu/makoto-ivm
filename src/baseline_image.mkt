@@ -50,6 +50,10 @@ pub fn contract(
         &mut section,
     );
     if status == LiteralStatus::Checked {
+        // The typed literal stage already starts at or after the 49-byte header. Its contract does not say so.
+        if section.code_start < 49 {
+            return LiteralStatus::InvalidHeader;
+        }
         out.header = 49;
         out.directory = after_interface;
         out.first = section.code_start - 49;
@@ -82,6 +86,8 @@ pub fn assigned(image: &[u8], used: usize, view: &View) -> bool {
         return false;
     }
     while at < used
+        invariant view.header + view.first <= at && at <= used
+        invariant (used - at) % 4 == 0
         decreases used - at
     {
         // Frozen baseline::instruction::wide::is_valid_opcode permits ordinary full-width operands.
@@ -101,7 +107,16 @@ pub fn assigned(image: &[u8], used: usize, view: &View) -> bool {
     true
 }
 
-fn descriptor(image: &[u8], view: &View, index: usize) -> Option<u64> {
+fn descriptor(image: &[u8], view: &View, index: usize) -> Option<u64>
+    ensures match result {
+        Some(n) => index < view.count
+            && view.count <= 65536
+            && view.end <= image.len()
+            && view.directory + 24 + 8 * index <= view.end
+            && n == byteorder::unsigned(image, view.directory + 16 + 8 * index, 8, Endian::Little),
+        None => true,
+    }
+{
     if index >= view.count
         || view.count > 65536
         || view.directory > 1048625
@@ -137,7 +152,8 @@ pub fn entry(image: &[u8], view: &View, index: usize) -> Option<Literal> {
         }
         end = view.directory + limit as usize;
     }
-    if start >= end {
+    // A view of an admitted image keeps its directory at or after the header.
+    if start >= end || start < view.header {
         return None;
     }
     if raw >> 56 == 0 {
@@ -167,6 +183,7 @@ pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal> {
     let mut low: usize = 0;
     let mut high = view.count;
     while low < high
+        invariant low <= high && high <= view.count
         decreases high - low
     {
         let mid = low + (high - low) / 2;
@@ -187,22 +204,4 @@ pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal> {
         }
     }
     None
-}
-
-#[test]
-fn truncated_image_preserves_uninstalled_coordinates() {
-    let input = [0u8; 24];
-    let mut v = raw(17);
-    let status = inspect(&input, input.len(), &mut v);
-    let missing = entry(&input, &v, 0);
-    let rejected = pointer(&input, &v, 1);
-    assert status == LiteralStatus::InvalidHeader && v.end == 17 && v.count == 0;
-    assert match missing {
-        None => true,
-        Some(cell) => false,
-    };
-    assert match rejected {
-        None => true,
-        Some(cell) => false,
-    };
 }

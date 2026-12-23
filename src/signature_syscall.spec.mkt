@@ -1,6 +1,13 @@
 /// The stock baseline ABI number for VERIFY_SIGNATURE.
 pub const NUMBER: u32 = 0xfc;
 
+/// The key and signature lengths of one signature scheme.
+pub spec fn scheme_shape(scheme: u64, key_len: usize, sig_len: usize) -> bool {
+    (scheme == 1 && key_len == 32 && sig_len == 64)
+        || (scheme == 2 && key_len == 33 && sig_len == 64)
+        || (scheme == 3 && key_len == 1952 && sig_len == 3309)
+}
+
 /// Verify the three signature schemes selected by the baseline IVM. The message
 /// is the indicated initialized range of a checked Blob.
 pub fn verify(
@@ -12,7 +19,30 @@ pub fn verify(
     key_len: usize,
     sig: &[u8; 3309],
     sig_len: usize,
-) -> bool;
+) -> bool
+    ensures result ==> start <= end && end <= message.len() && scheme_shape(scheme, key_len, sig_len);
 
 /// Map a direct baseline single-signature instruction to its cryptographic scheme.
-pub fn instruction_scheme(op: u8) -> u64;
+pub fn instruction_scheme(op: u8) -> u64
+    ensures result
+        == (if op == 0x87 {
+            1u64
+        } else if op == 0x89 {
+            2u64
+        } else if op == 0x8a {
+            3u64
+        } else {
+            0u64
+        });
+
+// Unknown schemes, wrong widths and reversed ranges are false before any arithmetic.
+example verify(257, [42u8; 1], 0, 1, [0u8; 1952], 32, [0u8; 3309], 64) == false;
+example verify(2, [42u8; 1], 0, 1, [0u8; 1952], 65, [0u8; 3309], 64) == false;
+example verify(3, [42u8; 1], 1, 0, [0u8; 1952], 1952, [0u8; 3309], 3309) == false;
+example verify(2, [42u8; 1], 0, 1, [0u8; 1952], 65, [0u8; 3309], 64) != true;
+example instruction_scheme(0x87) == 1;
+example instruction_scheme(0x88) == 0;
+example instruction_scheme(0x89) == 2;
+example instruction_scheme(0x8a) == 3;
+example instruction_scheme(0xfc) == 0;
+example instruction_scheme(0x88) != 1;

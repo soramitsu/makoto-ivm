@@ -17,10 +17,34 @@ pub struct Value {
     pub length: usize,
 }
 
-pub fn handles(number: u32) -> bool;
+/// The seven-byte header and the payload of a value lie inside its own region.
+pub spec fn placed(v: Value, image: int, backing: int) -> bool {
+    v.first + 7 + v.length <= (if v.literal { image } else { backing })
+}
+
+/// Payload byte i of a value, read from the region that holds it.
+spec fn payload_byte(v: Value, image: Seq<u8>, backing: Seq<u8>, i: int) -> u8
+    requires 0 <= i < v.length && placed(v, image.len(), backing.len())
+{
+    if v.literal { image[v.first + 7 + i] } else { backing[v.first + 7 + i] }
+}
+
+pub fn handles(number: u32) -> bool
+    ensures result == (number == EQUAL || number == NORMALIZE || number == CONCAT || number == UTF8);
 /// Compare public type and payload bytes, including values in different memory regions.
-pub fn equal(a: Value, b: Value, image: &[u8], backing: &[u8]) -> bool;
-pub fn valid_utf8(a: Value, image: &[u8], backing: &[u8]) -> bool;
+pub fn equal(a: Value, b: Value, image: &[u8], backing: &[u8]) -> bool
+    ensures result ==> a.type_id == b.type_id && a.length == b.length
+    ensures result && a.length != 0
+        ==> placed(a, image.len(), backing.len())
+            && placed(b, image.len(), backing.len())
+            && (forall |i in 0..a.length| payload_byte(a, image, backing, i) == payload_byte(b, image, backing, i))
+    ensures a.type_id == b.type_id && a.length == 0 && b.length == 0 ==> result;
+pub fn valid_utf8(a: Value, image: &[u8], backing: &[u8]) -> bool
+    ensures !placed(a, image.len(), backing.len()) ==> !result
+    ensures placed(a, image.len(), backing.len()) && a.literal
+        ==> result == simdutf8::accepts(image, a.first + 7, a.first + 7 + a.length)
+    ensures placed(a, image.len(), backing.len()) && !a.literal
+        ==> result == simdutf8::accepts(backing, a.first + 7, a.first + 7 + a.length);
 /// Publish an envelope at a preflighted physical offset, preserving aliased input bytes.
 pub fn write_join(
     kind: Kind,
@@ -29,7 +53,58 @@ pub fn write_join(
     image: &[u8],
     backing: &mut [u8],
     dest: usize,
-) -> bool;
+) -> bool
+    ensures result
+        ==> (a.length == 0 || placed(a, image.len(), backing.len()))
+            && (b.length == 0 || placed(b, image.len(), backing.len()))
+            && a.length + b.length <= MAX_PAYLOAD
+            && dest + 39 + a.length + b.length <= backing.len()
+    ensures !result ==> backing == old(backing);
 
 /// Set the header and digest around an already initialized payload at dest + 7.
-pub fn finish_envelope(kind: Kind, backing: &mut [u8], dest: usize, length: usize) -> bool;
+pub fn finish_envelope(kind: Kind, backing: &mut [u8], dest: usize, length: usize) -> bool
+    ensures result == (dest + 39 + length <= backing.len() && length <= 4294967295)
+    ensures !result ==> backing == old(backing)
+    ensures result ==> backing[dest + 2] == 1
+    ensures result
+        ==> (forall |i in 0..backing.len()|
+            i < dest || (dest + 7 <= i && i < dest + 7 + length) || dest + 39 + length <= i
+                ==> backing[i] == old(backing)[i]);
+
+const LEFT: Value = Value { type_id: 6, literal: false, first: 10, length: 4 };
+const RIGHT: Value = Value { type_id: 6, literal: false, first: 6, length: 4 };
+const OUTSIDE: Value = Value { type_id: 6, literal: true, first: 18446744073709551615, length: 1 };
+// "abcdefgh" at 13. The joined envelope starts at 6 and overlaps both payloads.
+const PAYLOADS: [u8; 96] = [
+    165u8, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 97, 98, 99,
+    100, 101, 102, 103, 104, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+];
+const JOINED: [u8; 96] = [
+    165u8, 165, 165, 165, 165, 165, 0, 6, 1, 0, 0, 0, 8, 101, 102, 103,
+    104, 97, 98, 99, 100, 135, 121, 228, 20, 70, 86, 1, 143, 168, 23, 123,
+    147, 59, 159, 25, 143, 120, 27, 139, 58, 86, 201, 82, 248, 72, 205, 231,
+    139, 43, 157, 57, 227, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+    165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+];
+
+example handles(CONCAT) == true;
+example handles(0x10053) != true;
+example equal(LEFT, LEFT, [0u8; 1], PAYLOADS) == true;
+example equal(LEFT, RIGHT, [0u8; 1], PAYLOADS) == false;
+example equal(LEFT, Value { type_id: 9, literal: false, first: 10, length: 4 }, [0u8; 1], PAYLOADS) != true;
+example equal(OUTSIDE, OUTSIDE, [0u8; 1], [9u8; 48]) == false;
+example equal(OUTSIDE, OUTSIDE, [0u8; 1], [9u8; 48]) != true;
+example valid_utf8(LEFT, [0u8; 1], PAYLOADS) == true;
+example valid_utf8(OUTSIDE, [0u8; 1], [9u8; 48]) == false;
+example valid_utf8(OUTSIDE, [0u8; 1], [9u8; 48]) != true;
+example write_join(Kind::Blob, LEFT, RIGHT, [0u8; 1], PAYLOADS => JOINED, 6) == true;
+// Unrepresentable ranges preserve the workspace.
+example write_join(Kind::NoritoBytes, OUTSIDE, OUTSIDE, [0u8; 1], [9u8; 48] => [9u8; 48], 0) == false;
+example write_join(Kind::NoritoBytes, OUTSIDE, OUTSIDE, [0u8; 1], [9u8; 48] => [9u8; 48], 0) != true;
+example finish_envelope(Kind::Blob, [9u8; 38] => [9u8; 38], 0, 0) == false;
+example finish_envelope(Kind::Blob, [9u8; 38] => [9u8; 38], 0, 0) != true;

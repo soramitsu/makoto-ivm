@@ -1,13 +1,19 @@
 pub fn handles(op: u8) -> bool {
     op == 0x80 || op == 0x81 || op == 0x86
 }
-fn reg(registers: &[u64; 256], index: usize) -> u64 {
+fn reg(registers: &[u64; 256], index: usize) -> u64
+    requires index < 256
+    ensures result == (if index == 0 { 0u64 } else { registers[index as int] })
+{
     if index == 0 { 0 } else { registers[index] }
 }
-fn little(bytes: &[u8], at: usize) -> u64 {
+fn little(bytes: &[u8], at: usize) -> u64
+    requires at + 8 <= bytes.len()
+{
     let mut v = 0u64;
     let mut i: usize = 0;
     while i < 8
+        invariant i <= 8
         decreases 8 - i
     {
         v |= (bytes[at + i] as u64) <<% ((8 * i) as u32);
@@ -62,6 +68,7 @@ pub fn apply(
         let mut state = [0u64; 25];
         let mut i: usize = 0;
         while i < 25
+            invariant i <= 25
             decreases 25 - i
         {
             state[i] = little(&state_bytes, i * 8);
@@ -73,6 +80,7 @@ pub fn apply(
         keccak::f1600(&mut state);
         i = 0;
         while i < 200
+            invariant i <= 200
             decreases 200 - i
         {
             state_bytes[i] = (state[i / 8] >> (((i % 8) * 8) as u32)) as% u8;
@@ -137,6 +145,7 @@ pub fn apply(
     let mut state = [0u32; 8];
     let mut i: usize = 0;
     while i < live
+        invariant i <= live
         decreases live - i
     {
         state[i] = registers[first + i] as% u32;
@@ -146,6 +155,7 @@ pub fn apply(
     sha2::compress(&mut state, &input);
     i = 0;
     while i < live
+        invariant i <= live
         decreases live - i
     {
         registers[first + i] = state[i] as u64;

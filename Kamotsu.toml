@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2027"
 
 [toolchain]
-makoto = "0.1.0"
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
 
 [library]
 modules = ["instruction_fetch", "instruction_gas", "public_scalar", "baseline_run", "baseline_memory", "baseline_host", "baseline_image", "digest_syscall", "signature_syscall", "value_syscall", "contract_run", "argument_record", "vector_instructions", "crypto_instructions"]
@@ -27,3 +28,12 @@ ml_dsa = { path = "../ml_dsa" }
 simdutf8 = { path = "../simdutf8" }
 iroha_crypto = { path = "../iroha_crypto" }
 norito = { path = "../norito" }
+
+[verification]
+memory_safety = "required"
+arithmetic_safety = "required"
+functional_correctness = "required"
+concurrency_safety = "required"
+verified_dependencies = true
+verified_codegen = false
+allow_unproven_assumptions = false

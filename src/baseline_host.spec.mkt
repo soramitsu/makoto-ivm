@@ -1,6 +1,13 @@
 use baseline_image::View;
+use baseline_image::unindexed;
 use value_syscall::Value;
 use baseline_memory::Layout;
+use baseline_memory::Fault;
+use baseline_memory::filled;
+use baseline_memory::resized;
+use baseline_memory::stack_size;
+use baseline_memory::vacant;
+use baseline_memory::windowed;
 use program_header::Profile;
 use pointer_abi::Kind;
 
@@ -54,7 +61,8 @@ pub struct StagedGas {
 pub const INT_FROM_I64: u32 = 0x010100;
 pub const INT_FROM_U64: u32 = 0x010101;
 /// Return true for the baseline scalar-to-Int constructors that publish r10 and clear r11.
-pub fn int_constructor(number: u32) -> bool;
+pub fn int_constructor(number: u32) -> bool
+    ensures result == (number == INT_FROM_I64 || number == INT_FROM_U64);
 
 pub struct Effect {
     pub charge: u64,
@@ -62,43 +70,359 @@ pub struct Effect {
     pub value: u64,
 }
 
+spec fn unmetered() -> StagedGas {
+    StagedGas { number: 0, entry: 0, arithmetic: 0, output_serialization: 0, exhausted_phase: 255 }
+}
+
+/// A host without ledger bindings, allocations or output.
+pub spec fn fresh(heap_ceiling: usize) -> State {
+    State {
+        authority: [0u8; 32],
+        authority_bound: false,
+        block_height: 0,
+        block_time_ms: 0,
+        chain_id: [0u8; 128],
+        chain_id_len: 0,
+        contract_address: [0u8; 60],
+        address_bound: false,
+        selector: [0u8; 64],
+        selector_len: 0,
+        heap_ceiling: heap_ceiling,
+        heap_used: 0,
+        input_used: 0,
+        output_used: 0,
+        fault: Failure::Clear,
+        staged: unmetered(),
+        quoted: 0,
+        actual: 0,
+    }
+}
+
+/// The same bindings and quotes with other allocation cursors, output length and fault.
+pub spec fn moved(h: State, heap: usize, input: usize, output: usize, fault: Failure) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: heap,
+        input_used: input,
+        output_used: output,
+        fault: fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// The same host after one call set its fault.
+pub spec fn faulted(h: State, fault: Failure) -> State {
+    moved(h, h.heap_used, h.input_used, h.output_used, fault)
+}
+
+/// The same host after one staged numeric call recorded its debits.
+spec fn metered(h: State, staged: StagedGas) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// The same host after one dynamic call left the quoted and the actual fee.
+spec fn deferred(h: State, quoted: u64, actual: u64) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: quoted,
+        actual: actual,
+    }
+}
+
+pub spec fn timed(h: State, height: u64, time_ms: u64) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: height,
+        block_time_ms: time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+pub spec fn authorized(h: State, key: [u8; 32]) -> State {
+    State {
+        authority: key,
+        authority_bound: true,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// The same host with another chain label.
+spec fn labelled(h: State, label: [u8; 128], used: usize) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: label,
+        chain_id_len: used,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: h.selector,
+        selector_len: h.selector_len,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// The same host with another contract address and no selected entry.
+pub spec fn addressed(h: State, address: [u8; 60], bound: bool) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: address,
+        address_bound: bound,
+        selector: h.selector,
+        selector_len: 0,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// The same host with another selected entry.
+pub spec fn selecting(h: State, selector: [u8; 64], used: usize) -> State {
+    State {
+        authority: h.authority,
+        authority_bound: h.authority_bound,
+        block_height: h.block_height,
+        block_time_ms: h.block_time_ms,
+        chain_id: h.chain_id,
+        chain_id_len: h.chain_id_len,
+        contract_address: h.contract_address,
+        address_bound: h.address_bound,
+        selector: selector,
+        selector_len: used,
+        heap_ceiling: h.heap_ceiling,
+        heap_used: h.heap_used,
+        input_used: h.input_used,
+        output_used: h.output_used,
+        fault: h.fault,
+        staged: h.staged,
+        quoted: h.quoted,
+        actual: h.actual,
+    }
+}
+
+/// Every ledger binding and the allocation ceiling are the same.
+pub spec fn same_binding(a: State, b: State) -> bool {
+    a.authority == b.authority
+        && a.authority_bound == b.authority_bound
+        && a.block_height == b.block_height
+        && a.block_time_ms == b.block_time_ms
+        && a.chain_id == b.chain_id
+        && a.chain_id_len == b.chain_id_len
+        && a.contract_address == b.contract_address
+        && a.address_bound == b.address_bound
+        && a.selector == b.selector
+        && a.selector_len == b.selector_len
+        && a.heap_ceiling == b.heap_ceiling
+}
+
+/// A call never charges more than the gas the caller offered, and publishes no value without a write.
+pub spec fn funded(done: Effect, budget: u64) -> bool {
+    done.charge <= budget && (!done.write_register ==> done.value == 0)
+}
+
+/// A call that writes the result register may have advanced one allocation cursor. A call that
+/// does not write it leaves both cursors.
+pub spec fn published_word(done: Effect, before: State, after: State) -> bool {
+    same_binding(after, before)
+        && after.output_used == before.output_used
+        && before.heap_used <= after.heap_used
+        && before.input_used <= after.input_used
+        && (!done.write_register
+            ==> after.heap_used == before.heap_used && after.input_used == before.input_used)
+}
+
+/// Cursor and output bounds required before a host call touches the guest.
+pub spec fn prepared(h: State, heap_bytes: usize, published: int) -> bool {
+    h.heap_ceiling <= 1048576
+        && h.heap_used <= heap_bytes
+        && heap_bytes <= h.heap_ceiling
+        && h.output_used <= 32768
+        && h.output_used <= published
+}
+
+spec fn block_number(number: u32) -> bool {
+    number == 0xa8 || number == 0x010021 || number == 0x010022
+}
+
+spec fn host_number(number: u32) -> bool {
+    block_number(number)
+        || number == 0x77
+        || number == 0xe0
+        || number == 0xf0
+        || number == 0xf5
+        || number == 0xfe
+}
+
+/// Whole eight-byte words covering a request, saturating at the address limit.
+spec fn words(bytes: u64) -> int {
+    if bytes > 18446744073709551608 { 2305843009213693951 } else { (bytes + 7) / 8 }
+}
+
+/// Whole 4096-byte pages covering a request, saturating at the address limit.
+spec fn pages(bytes: u64) -> int {
+    if bytes > 18446744073709547520 { 4503599627370495 } else { (bytes + 4095) / 4096 }
+}
+
+/// Structural facts of a quoted envelope. A literal was admitted with its exact extent.
+spec fn quoted(v: Value, image: int) -> bool {
+    v.length <= 4294967295 && (v.literal ==> v.first + v.length + 39 <= image)
+}
+
+/// The complete envelope lies inside its own region.
+spec fn whole(v: Value, image: int, backing: int) -> bool {
+    v.length <= 4294967295 && v.first + v.length + 39 <= (if v.literal { image } else { backing })
+}
+
 /// Create the host with the stock per-instance allocation ceiling selected by the caller.
-pub fn start(heap_ceiling: usize) -> State;
+pub fn start(heap_ceiling: usize) -> State
+    ensures result == fresh(heap_ceiling);
 
 /// Baseline v1 SYSVAR_CHAIN_ID reads the display label bound by the ledger.
 pub const SYSVAR_CHAIN_ID: u32 = 0x010020;
 
 /// Bind the exact canonical ChainId bytes. A refused label clears the previous binding.
-pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool;
+pub fn set_chain_id(host: &mut State, label: &[u8], used: usize) -> bool
+    ensures !result ==> host == labelled(old(host), old(host).chain_id, 0)
+    ensures result
+        ==> 0 < used && used <= 128 && used <= label.len() && host == labelled(old(host), host.chain_id, used)
+    ensures result ==> (forall |i in 0..used| host.chain_id[i] == label[i]);
 /// True when a deployed invocation can authenticate its display chain label.
-pub fn has_chain_id(host: &State) -> bool;
+pub fn has_chain_id(host: &State) -> bool
+    ensures result == (host.chain_id_len != 0);
 
 /// Identity sysvars allowed in a deployed contract, under the original Rust v1 policy.
 pub const SYSVAR_CONTRACT_ADDRESS: u32 = 0x010024;
 pub const SYSVAR_ENTRYPOINT: u32 = 0x010025;
 
 /// Supply the canonical contract address already bound to this code by the invoking ledger.
-pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool;
-pub fn has_contract_address(host: &State) -> bool;
+pub fn set_contract_address(host: &mut State, address: &[u8; 60]) -> bool
+    ensures !result ==> host == addressed(old(host), old(host).contract_address, false)
+    ensures result ==> host == addressed(old(host), address, true);
+pub fn has_contract_address(host: &State) -> bool
+    ensures result == host.address_bound;
 /// Record the exact selector authenticated by the contract entry dispatcher.
-pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool;
-pub fn identity_sysvar(number: u32) -> bool;
+pub fn set_selected_entrypoint(host: &mut State, selector: &[u8], used: usize) -> bool
+    ensures result == (old(host).address_bound && 0 < used && used <= 64 && used <= selector.len())
+    ensures !result ==> host == selecting(old(host), old(host).selector, 0)
+    ensures result ==> host == selecting(old(host), host.selector, used)
+    ensures result ==> (forall |i in 0..used| host.selector[i] == selector[i]);
+pub fn identity_sysvar(number: u32) -> bool
+    ensures result == (number == SYSVAR_CONTRACT_ADDRESS || number == SYSVAR_ENTRYPOINT);
 
 /// Bind public block sysvars to the invoking ledger context. Each field defaults to zero.
-pub fn set_block_context(host: &mut State, height: u64, time_ms: u64);
+pub fn set_block_context(host: &mut State, height: u64, time_ms: u64)
+    ensures host == timed(old(host), height, time_ms);
 
 /// Bind a transaction-authenticated Ed25519 authority to this invocation. A newly
 /// created standalone host has no ledger authority.
-pub fn set_ed25519_authority(host: &mut State, key: [u8; 32]);
-pub fn has_authority(host: &State) -> bool;
+pub fn set_ed25519_authority(host: &mut State, key: [u8; 32])
+    ensures host == authorized(old(host), key);
+pub fn has_authority(host: &State) -> bool
+    ensures result == host.authority_bound;
 /// A standalone SYSVAR_AUTHORITY returns null. GET_AUTHORITY requires the ledger host.
-pub fn handles_authority(number: u32, bound: bool) -> bool;
+pub fn handles_authority(number: u32, bound: bool) -> bool
+    ensures result == (number == 0x010023 || (bound && number == 0xa4));
 
 /// Guest heap bytes owned by completed allocations.
-pub fn heap_used(host: &State) -> usize;
+pub fn heap_used(host: &State) -> usize
+    ensures result == host.heap_used;
 
 /// Number of host output bytes visible after the last successful COMMIT_OUTPUT.
-pub fn output_used(host: &State) -> usize;
+pub fn output_used(host: &State) -> usize
+    ensures result == host.output_used;
 
 /// Construct backing windows for the maximum heap and install its smaller initial active limit.
 pub fn memory(
@@ -106,12 +430,20 @@ pub fn memory(
     heap_initial: usize,
     heap_ceiling: usize,
     vector_enabled: bool,
-) -> Layout;
+) -> Layout
+    ensures result.heap_bytes == heap_initial
+        && result.stack_bytes == stack_size(construction_gas)
+        && result.vector_enabled == vector_enabled
+        && result.output_used == 0
+        && result.fault == Fault::Clear
+        && result.fault_address == 0;
 
-pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool;
+pub fn ready(host: &State, space: &Layout, published: &[u8]) -> bool
+    ensures result == prepared(host, space.heap_bytes, published.len());
 
 /// The closed subset of the original DefaultHost implemented by this execution owner.
-pub fn handles(number: u32) -> bool;
+pub fn handles(number: u32) -> bool
+    ensures result == host_number(number);
 
 /// Run one selected memory/output host call after the base instruction has been priced.
 /// Budget is the remaining gas after the base price. A workspace deferral preserves resumability.
@@ -123,12 +455,56 @@ pub fn invoke(
     space: &mut Layout,
     backing: &[u8],
     published: &mut [u8],
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures same_binding(host, old(host)) && host.input_used == old(host).input_used
+    ensures space == resized(old(space), space.heap_bytes)
+    ensures number != 0xf0 ==> host.heap_used == old(host).heap_used
+    ensures number != 0xf5 ==> space.heap_bytes == old(space).heap_bytes
+    ensures number != 0xfe ==> host.output_used == old(host).output_used && published == old(published)
+    ensures !host_number(number) ==> host == faulted(old(host), Failure::Unavailable) && result.charge == 0
+    ensures host_number(number) && !prepared(old(host), old(space).heap_bytes, published.len())
+        ==> host == faulted(old(host), Failure::Workspace) && result.charge == 0
+    ensures block_number(number) && prepared(old(host), old(space).heap_bytes, published.len())
+        && old(space).output_used <= 32768 && budget >= 16
+        ==> result == (Effect {
+            charge: 16,
+            write_register: true,
+            value: if number == 0x010021 { old(host).block_height } else { old(host).block_time_ms },
+        })
+    ensures number == 0xf0 && budget < 1 + words(argument) ==> !result.write_register && result.charge == 0
+    ensures number == 0xf0 && result.write_register
+        ==> result.charge == 1 + words(argument)
+            && result.value == 0x100000 + old(host).heap_used
+            && host.heap_used == old(host).heap_used + 8 * words(argument)
+            && host.heap_used <= space.heap_bytes
+    ensures number == 0xf0 && !result.write_register ==> host.heap_used == old(host).heap_used
+    ensures number == 0xf5 && budget < 16 + 16 * pages(argument) ==> !result.write_register && result.charge == 0
+    ensures number == 0xf5 && result.write_register
+        ==> result.charge == 16 + 16 * pages(argument)
+            && result.value == space.heap_bytes
+            && space.heap_bytes == old(space).heap_bytes + 8 * words(argument)
+            && space.heap_bytes <= host.heap_ceiling
+    ensures number == 0xf5 && !result.write_register ==> space.heap_bytes == old(space).heap_bytes
+    ensures number == 0xfe && host.fault == Failure::Clear
+        ==> result.charge == 16 + space.output_used && host.output_used == space.output_used
+    ensures number == 0xfe && host.fault != Failure::Clear
+        ==> result.charge == 0 && host.output_used == old(host).output_used && published == old(published);
 
 /// Number of INPUT bytes installed by the invocation's aligned host allocator.
-pub fn input_used(host: &State) -> usize;
+pub fn input_used(host: &State) -> usize
+    ensures result == host.input_used;
 /// Reserve the prefix previously allocated by the invocation owner before calling the guest.
-pub fn reserve_input(host: &mut State, used: usize) -> bool;
+pub fn reserve_input(host: &mut State, used: usize) -> bool
+    ensures result == (old(host).input_used <= used && used <= 65536)
+    ensures host
+        == moved(
+            old(host),
+            old(host).heap_used,
+            if result { used } else { old(host).input_used },
+            old(host).output_used,
+            old(host).fault,
+        );
 
 /// Handle a syscall on the original immutable image whose view was validated by the load entry.
 pub fn invoke_image(
@@ -141,10 +517,34 @@ pub fn invoke_image(
     published: &mut [u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures same_binding(host, old(host))
+    ensures space == resized(old(space), space.heap_bytes)
+    ensures number != 0xf5 ==> space.heap_bytes == old(space).heap_bytes
+    ensures number != 0xfe ==> host.output_used == old(host).output_used && published == old(published)
+    ensures old(host).heap_used <= host.heap_used && old(host).input_used <= host.input_used
+    ensures !result.write_register
+        ==> host.heap_used == old(host).heap_used
+            && host.input_used == old(host).input_used
+            && backing == old(backing);
 
 /// Allocate the protected root's aligned result word after its owner debits the call-table fee.
-pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64>;
+pub fn reserve_result_word(host: &mut State, space: &Layout) -> Option<u64>
+    ensures old(host).heap_used + 8 <= space.heap_bytes && space.heap_bytes <= 1048576 ==> result != None
+    ensures match result {
+        Some(address) => address == 0x100000 + old(host).heap_used
+            && host.heap_used == old(host).heap_used + 8
+            && host.heap_used <= space.heap_bytes
+            && host == moved(
+                old(host),
+                host.heap_used,
+                old(host).input_used,
+                old(host).output_used,
+                old(host).fault,
+            ),
+        None => host == faulted(old(host), Failure::OutOfMemory),
+    };
 
 /// Quote and execute stock VERIFY_SIGNATURE with the original four public registers.
 /// Callers must have validated the memory workspace and immutable program image.
@@ -156,7 +556,12 @@ pub fn signature(
     backing: &[u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures host == faulted(old(host), host.fault)
+    ensures result.write_register ==> result.value <= 1 && host.fault == Failure::Clear
+    ensures result.write_register ==> result.charge >= 64
+    ensures !(1 <= args[3] <= 3) ==> result.value == 0;
 
 /// Execute the four public byte-value calls after pricing the instruction.
 pub fn value_call(
@@ -169,7 +574,15 @@ pub fn value_call(
     backing: &mut [u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures published_word(result, old(host), host)
+    ensures !result.write_register ==> backing == old(backing) && host.fault != Failure::Clear
+    ensures !(number == value_syscall::EQUAL
+        || number == value_syscall::NORMALIZE
+        || number == value_syscall::CONCAT
+        || number == value_syscall::UTF8) ==> host.fault == Failure::Unavailable && result.charge == 0
+    ensures number == value_syscall::EQUAL && result.write_register ==> result.value <= 1 && backing == old(backing);
 
 /// Execute a direct public signature instruction after its fixed opcode price. A complete v1
 /// header earns its byte charge independently of the nominal TLV type or verification result.
@@ -182,10 +595,17 @@ pub fn signature_opcode(
     backing: &[u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures host == faulted(old(host), host.fault)
+    ensures result.write_register ==> result.value <= 1 && host.fault == Failure::Clear
+    ensures !result.write_register
+        ==> result.charge == 0 && (host.fault == Failure::OutOfGas || host.fault == Failure::Workspace)
+    ensures !(1 <= scheme <= 3) ==> result.value == 0;
 
 /// Identify the two baseline SM4-CCM host calls.
-pub fn handles_ccm(number: u32) -> bool;
+pub fn handles_ccm(number: u32) -> bool
+    ensures result == (number == 0x94 || number == 0x95);
 
 /// Quote, authenticate and execute SM4_CCM_SEAL or SM4_CCM_OPEN on r10..r14.
 pub fn sm4_ccm_call(
@@ -197,10 +617,19 @@ pub fn sm4_ccm_call(
     backing: &mut [u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures published_word(result, old(host), host)
+    ensures !(0x94 <= number && number <= 0x95)
+        ==> result == (Effect { charge: 0, write_register: false, value: 0 })
+            && host.fault == Failure::Unavailable
+            && backing == old(backing)
+    ensures !result.write_register && host.fault != Failure::Workspace ==> backing == old(backing)
+    ensures result.write_register ==> result.charge >= 64;
 
 /// Identify the four baseline SM4 authenticated encryption operations.
-pub fn handles_sm4_aead(number: u32) -> bool;
+pub fn handles_sm4_aead(number: u32) -> bool
+    ensures result == (0x92 <= number && number <= 0x95);
 
 /// Quote, authenticate and execute SM4-GCM or SM4-CCM with the ordinary guest registers.
 pub fn sm4_aead_call(
@@ -212,4 +641,715 @@ pub fn sm4_aead_call(
     backing: &mut [u8],
     image: &[u8],
     view: &View,
-) -> Effect;
+) -> Effect
+    ensures funded(result, budget)
+    ensures published_word(result, old(host), host)
+    ensures !(0x92 <= number && number <= 0x95)
+        ==> result == (Effect { charge: 0, write_register: false, value: 0 })
+            && host.fault == Failure::Unavailable
+            && backing == old(backing)
+    ensures !result.write_register && host.fault != Failure::Workspace ==> backing == old(backing)
+    ensures result.write_register ==> result.charge >= 64;
+
+// Bindings of a new host.
+example start(48) == fresh(48);
+example start(48) != fresh(49);
+example int_constructor(INT_FROM_U64) == true;
+example int_constructor(0x010102) == false;
+example int_constructor(0x010102) != true;
+example identity_sysvar(SYSVAR_ENTRYPOINT) == true;
+example identity_sysvar(SYSVAR_CHAIN_ID) != true;
+example handles(0xfe) == true;
+example handles(0xfd) == false;
+example handles(0xfd) != true;
+example handles_ccm(0x94) == true;
+example handles_ccm(0x93) != true;
+example handles_sm4_aead(0x93) == true;
+example handles_sm4_aead(0x96) != true;
+example handles_authority(0x010023, false) == true;
+example handles_authority(0xa4, false) == false;
+example handles_authority(0xa4, false) != true;
+example has_authority(fresh(0)) == false;
+example has_authority(authorized(fresh(0), [0x54u8; 32])) != false;
+example set_ed25519_authority(fresh(0) => authorized(fresh(0), [0x54u8; 32]), [0x54u8; 32]);
+example set_ed25519_authority(fresh(0) => fresh(0), [0x54u8; 32]) forbids ();
+example set_block_context(
+    fresh(64) => timed(fresh(64), 18446744073709551615, 12345678901),
+    18446744073709551615,
+    12345678901,
+);
+example set_block_context(fresh(64) => fresh(64), 1, 2) forbids ();
+
+const LABEL: [u8; 12] = [
+    83u8, 79, 82, 65, 46, 68, 101, 118, 95, 48, 58, 52,
+];
+const STORED_LABEL: [u8; 128] = [
+    83u8, 79, 82, 65, 46, 68, 101, 118, 95, 48, 58, 52, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+/// A host whose ledger bound the twelve-byte label.
+spec fn named() -> State {
+    labelled(fresh(256), STORED_LABEL, 12)
+}
+/// A refused label clears only its length.
+spec fn unnamed() -> State {
+    labelled(fresh(256), STORED_LABEL, 0)
+}
+example set_chain_id(fresh(256) => named(), LABEL, 12) == true;
+example set_chain_id(named() => unnamed(), [97u8, 47, 98], 3) == false;
+example set_chain_id(named() => named(), [97u8, 47, 98], 4) != true;
+example has_chain_id(named()) == true;
+example has_chain_id(unnamed()) == false;
+example has_chain_id(unnamed()) != true;
+
+// A deployed context requires a canonical address and a selected name.
+const ADDRESS: [u8; 60] = [
+    105u8, 114, 111, 104, 97, 99, 49, 113, 121, 113, 113, 113, 113, 113, 113, 113,
+    113, 113, 113, 113, 113, 122, 53, 99, 118, 122, 118, 52, 106, 108, 51, 114,
+    122, 57, 121, 56, 106, 53, 103, 119, 103, 106, 109, 104, 50, 55, 112, 55,
+    57, 99, 48, 100, 106, 103, 112, 115, 99, 101, 117, 116,
+];
+const MIXED_CASE: [u8; 60] = [
+    105u8, 114, 65, 104, 97, 99, 49, 113, 121, 113, 113, 113, 113, 113, 113, 113,
+    113, 113, 113, 113, 113, 122, 53, 99, 118, 122, 118, 52, 106, 108, 51, 114,
+    122, 57, 121, 56, 106, 53, 103, 119, 103, 106, 109, 104, 50, 55, 112, 55,
+    57, 99, 48, 100, 106, 103, 112, 115, 99, 101, 117, 116,
+];
+const SELECTOR: [u8; 64] = [
+    114u8, 117, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const RUN: [u8; 3] = [
+    114u8, 117, 110,
+];
+spec fn deployed() -> State {
+    addressed(fresh(32), ADDRESS, true)
+}
+example set_selected_entrypoint(fresh(32) => fresh(32), RUN, 3) == false;
+example set_contract_address(fresh(32) => deployed(), ADDRESS) == true;
+example set_contract_address(fresh(32) => fresh(32), ADDRESS) != true;
+example has_contract_address(deployed()) == true;
+example has_contract_address(deployed()) != false;
+example set_selected_entrypoint(deployed() => selecting(deployed(), SELECTOR, 3), RUN, 3) == true;
+example set_selected_entrypoint(
+    selecting(deployed(), SELECTOR, 3) => selecting(deployed(), SELECTOR, 0),
+    RUN,
+    4,
+) == false;
+example set_selected_entrypoint(deployed() => selecting(deployed(), SELECTOR, 4), RUN, 4) != true;
+example set_contract_address(
+    selecting(deployed(), SELECTOR, 0) => addressed(selecting(deployed(), SELECTOR, 0), ADDRESS, false),
+    MIXED_CASE,
+) == false;
+
+// Heap allocation and growth publish only funded extents.
+spec fn heap_window() -> Layout {
+    windowed(vacant(65536, 48, false), 0x100000, 48)
+}
+spec fn input_window() -> Layout {
+    windowed(heap_window(), 0x200000, 65536)
+}
+spec fn output_window() -> Layout {
+    windowed(input_window(), 0x210000, 32768)
+}
+spec fn stack_window() -> Layout {
+    windowed(output_window(), 0x300000, 65536)
+}
+/// All windows of a 48-byte heap with a smaller active limit.
+spec fn limited(heap: usize) -> Layout {
+    resized(stack_window(), heap)
+}
+example memory(100, 15, 48, false) == limited(15);
+example memory(100, 15, 48, false) != limited(48);
+example invoke(
+    0xf0,
+    0,
+    1,
+    fresh(48) => fresh(48),
+    limited(15) => limited(15),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 1, write_register: true, value: 0x100000 });
+example invoke(
+    0xf0,
+    9,
+    10,
+    fresh(48) => faulted(fresh(48), Failure::OutOfMemory),
+    limited(15) => limited(15),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 3, write_register: false, value: 0 });
+example invoke(
+    0xf5,
+    1,
+    31,
+    faulted(fresh(48), Failure::OutOfMemory) => faulted(fresh(48), Failure::OutOfGas),
+    limited(15) => limited(15),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0xf5,
+    1,
+    32,
+    faulted(fresh(48), Failure::OutOfGas) => fresh(48),
+    limited(15) => limited(23),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 32, write_register: true, value: 23 });
+example invoke(
+    0xf0,
+    9,
+    3,
+    fresh(48) => moved(fresh(48), 16, 0, 0, Failure::Clear),
+    limited(23) => limited(23),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 3, write_register: true, value: 0x100000 });
+example invoke(
+    0xf0,
+    9,
+    2,
+    fresh(48) => moved(fresh(48), 16, 0, 0, Failure::Clear),
+    limited(23) => limited(23),
+    [0u8; 1],
+    [0u8; 1] => [0u8; 1],
+) != (Effect { charge: 3, write_register: true, value: 0x100000 });
+example heap_used(moved(fresh(48), 16, 0, 0, Failure::Clear)) == 16usize;
+example heap_used(fresh(48)) != 1usize;
+example ready(fresh(48), limited(15), [0u8; 1]) == true;
+example ready(fresh(14), limited(15), [0u8; 1]) != true;
+
+// Output requires each resident byte and keeps the previous publication on failure.
+spec fn upper_half() -> Layout {
+    filled(windowed(vacant(65536, 32, false), 0x210010, 16), 32)
+}
+spec fn both_halves() -> Layout {
+    windowed(upper_half(), 0x210000, 16)
+}
+spec fn published_before(fault: Failure) -> State {
+    moved(fresh(32), 0, 0, 3, fault)
+}
+const RESIDENT: [u8; 32] = [
+    119u8, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171,
+    171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171,
+];
+const COMMITTED: [u8; 32] = [
+    171u8, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171,
+    119, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171, 171,
+];
+example invoke(
+    0xfe,
+    0,
+    48,
+    published_before(Failure::Clear) => published_before(Failure::Workspace),
+    upper_half() => upper_half(),
+    [0xabu8; 32],
+    [0x19u8; 32] => [0x19u8; 32],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0xfe,
+    0,
+    47,
+    published_before(Failure::Workspace) => published_before(Failure::OutOfGas),
+    both_halves() => both_halves(),
+    RESIDENT,
+    [0x19u8; 32] => [0x19u8; 32],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0xfe,
+    0,
+    48,
+    published_before(Failure::OutOfGas) => moved(fresh(32), 0, 0, 32, Failure::Clear),
+    both_halves() => both_halves(),
+    RESIDENT,
+    [0x19u8; 32] => COMMITTED,
+) == (Effect { charge: 48, write_register: false, value: 0 });
+example output_used(published_before(Failure::Clear)) == 3usize;
+example output_used(published_before(Failure::Clear)) != 0usize;
+
+// A pointer quote checks ownership before digest work and keeps the reserved fee on failure.
+spec fn heap64() -> Layout {
+    windowed(vacant(65536, 64, false), 0x100000, 64)
+}
+spec fn owning(heap: usize, fault: Failure) -> State {
+    moved(fresh(64), heap, 0, 0, fault)
+}
+const ENVELOPE: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 3, 3, 4, 5, 14, 98, 248, 49, 212, 247,
+    108, 97, 153, 34, 213, 68, 236, 251, 64, 41, 94, 236, 236, 245, 98, 135,
+    240, 104, 106, 81, 254, 5, 189, 59, 163, 141, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const BAD_DIGEST: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 3, 3, 4, 5, 14, 98, 248, 49, 212, 247,
+    108, 97, 153, 34, 213, 68, 236, 251, 64, 41, 94, 236, 236, 245, 98, 135,
+    240, 104, 106, 81, 254, 5, 189, 59, 163, 140, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+example invoke(
+    0x77,
+    0x100000,
+    0,
+    owning(0, Failure::Clear) => owning(0, Failure::NoritoInvalid),
+    heap64() => heap64(),
+    ENVELOPE,
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0xf0,
+    42,
+    7,
+    owning(0, Failure::NoritoInvalid) => owning(48, Failure::Clear),
+    heap64() => heap64(),
+    ENVELOPE,
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 7, write_register: true, value: 0x100000 });
+example invoke(
+    0x77,
+    0x100000,
+    19,
+    owning(48, Failure::Clear) => owning(48, Failure::Clear),
+    heap64() => heap64(),
+    ENVELOPE,
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 19, write_register: true, value: 3 });
+example invoke(
+    0xe0,
+    0x100000,
+    57,
+    owning(48, Failure::Clear) => owning(48, Failure::OutOfGas),
+    heap64() => heap64(),
+    BAD_DIGEST,
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0xe0,
+    0x100000,
+    58,
+    owning(48, Failure::OutOfGas) => owning(48, Failure::NoritoInvalid),
+    heap64() => heap64(),
+    BAD_DIGEST,
+    [0u8; 1] => [0u8; 1],
+) == (Effect { charge: 58, write_register: false, value: 0 });
+
+// The input prefix cannot shrink or exceed its region.
+example reserve_input(fresh(64) => moved(fresh(64), 0, 33, 0, Failure::Clear), 33) == true;
+example reserve_input(
+    moved(fresh(64), 0, 33, 0, Failure::Clear) => moved(fresh(64), 0, 33, 0, Failure::Clear),
+    32,
+) == false;
+example reserve_input(
+    moved(fresh(64), 0, 33, 0, Failure::Clear) => moved(fresh(64), 0, 33, 0, Failure::Clear),
+    65537,
+) == false;
+example reserve_input(
+    moved(fresh(64), 0, 33, 0, Failure::Clear) => moved(fresh(64), 0, 33, 0, Failure::Clear),
+    65537,
+) != true;
+example input_used(moved(fresh(64), 0, 33, 0, Failure::Clear)) == 33usize;
+example input_used(moved(fresh(64), 0, 33, 0, Failure::Clear)) != 32usize;
+example reserve_result_word(
+    owning(48, Failure::Clear) => owning(56, Failure::Clear),
+    heap64(),
+) == Some(0x100030u64);
+example reserve_result_word(
+    owning(57, Failure::Clear) => owning(57, Failure::OutOfMemory),
+    heap64(),
+) == None;
+example reserve_result_word(
+    owning(57, Failure::Clear) => owning(57, Failure::OutOfMemory),
+    heap64(),
+) != Some(0x100039u64);
+
+// The signature quote separates missing bytes from a corrupt guest blob.
+spec fn heap16() -> Layout {
+    windowed(vacant(65536, 64, false), 0x100000, 16)
+}
+const MESSAGE: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 1, 1, 238, 21, 90, 206, 156, 64, 41, 32,
+    116, 203, 106, 255, 140, 156, 205, 210, 115, 200, 22, 72, 255, 17, 73, 239,
+    54, 188, 234, 110, 187, 138, 62, 37, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const BAD_MESSAGE: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 1, 1, 238, 21, 90, 206, 156, 64, 41, 32,
+    116, 203, 106, 255, 140, 156, 205, 210, 115, 200, 22, 72, 255, 17, 73, 239,
+    54, 188, 234, 110, 187, 138, 62, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const OPERANDS: [u64; 4] = [0x100000, 0x100000, 0x100000, 0];
+example signature(
+    OPERANDS,
+    66,
+    owning(40, Failure::Clear) => owning(40, Failure::OutOfGas),
+    heap16(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example signature(
+    OPERANDS,
+    67,
+    owning(40, Failure::OutOfGas) => owning(40, Failure::Workspace),
+    heap16(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example signature(
+    OPERANDS,
+    67,
+    owning(40, Failure::Workspace) => owning(40, Failure::Clear),
+    heap64(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 67, write_register: true, value: 0 });
+example signature(
+    OPERANDS,
+    67,
+    owning(40, Failure::Clear) => owning(40, Failure::NoritoInvalid),
+    heap64(),
+    BAD_MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 67, write_register: false, value: 0 });
+example signature(
+    OPERANDS,
+    67,
+    owning(40, Failure::Clear) => owning(40, Failure::Clear),
+    heap64(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 67, write_register: true, value: 1 });
+example signature_opcode(
+    1,
+    [0x100000u64, 0x100000, 0x100000],
+    2,
+    owning(40, Failure::Clear) => owning(40, Failure::OutOfGas),
+    heap64(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example signature_opcode(
+    1,
+    [0x100000u64, 0x100000, 0x100000],
+    3,
+    owning(40, Failure::Clear) => owning(40, Failure::Clear),
+    heap64(),
+    BAD_MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 3, write_register: true, value: 0 });
+example signature_opcode(
+    1,
+    [0x100000u64, 0x100000, 0x100000],
+    2,
+    owning(40, Failure::Clear) => owning(40, Failure::Clear),
+    heap64(),
+    MESSAGE,
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 3, write_register: true, value: 0 });
+
+// Value quotes preserve corrupt envelopes and distinguish fixed from reserved gas.
+spec fn input64() -> Layout {
+    windowed(vacant(65536, 0, false), 0x200000, 64)
+}
+const CORRUPT: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 3, 97, 98, 99, 189, 221, 129, 60, 99, 66,
+    57, 114, 49, 113, 239, 63, 238, 152, 87, 155, 148, 150, 78, 59, 177, 203,
+    62, 66, 114, 98, 200, 192, 104, 213, 35, 24, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+example value_call(
+    value_syscall::EQUAL,
+    0x200000,
+    0x200000,
+    19,
+    fresh(0) => faulted(fresh(0), Failure::NoritoInvalid),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 19, write_register: false, value: 0 });
+example value_call(
+    value_syscall::NORMALIZE,
+    0x200000,
+    0,
+    18,
+    faulted(fresh(0), Failure::NoritoInvalid) => faulted(fresh(0), Failure::OutOfGas),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example value_call(
+    value_syscall::UTF8,
+    0x200000,
+    0,
+    18,
+    faulted(fresh(0), Failure::OutOfGas) => faulted(fresh(0), Failure::OutOfGas),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 18, write_register: false, value: 0 });
+example value_call(
+    value_syscall::UTF8,
+    0x200000,
+    0,
+    35,
+    faulted(fresh(0), Failure::OutOfGas) => faulted(fresh(0), Failure::NoritoInvalid),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 35, write_register: false, value: 0 });
+example value_call(
+    value_syscall::CONCAT,
+    0,
+    0,
+    7,
+    faulted(fresh(0), Failure::NoritoInvalid) => deferred(faulted(fresh(0), Failure::QuoteExceeded), 7, 32),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 7, write_register: false, value: 0 });
+example value_call(
+    value_syscall::EQUAL,
+    0x200000,
+    0x200000,
+    18,
+    fresh(0) => fresh(0),
+    input64(),
+    CORRUPT => CORRUPT,
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 19, write_register: true, value: 1 });
+
+// Block sysvars read the supplied context for the original fee.
+example invoke(
+    0x010021,
+    9,
+    16,
+    fresh(64) => fresh(64),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) == (Effect { charge: 16, write_register: true, value: 0 });
+example invoke(
+    0xa8,
+    99,
+    15,
+    timed(fresh(64), 18446744073709551615, 12345678901) => faulted(timed(fresh(64), 18446744073709551615, 12345678901), Failure::OutOfGas),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke(
+    0x010021,
+    0,
+    16,
+    timed(fresh(64), 18446744073709551615, 12345678901) => timed(fresh(64), 18446744073709551615, 12345678901),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) == (Effect { charge: 16, write_register: true, value: 18446744073709551615 });
+example invoke(
+    0x010022,
+    7,
+    16,
+    timed(fresh(64), 18446744073709551615, 12345678901) => timed(fresh(64), 18446744073709551615, 12345678901),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) == (Effect { charge: 16, write_register: true, value: 12345678901 });
+example invoke(
+    0xa8,
+    3,
+    16,
+    timed(fresh(64), 18446744073709551615, 12345678901) => timed(fresh(64), 18446744073709551615, 12345678901),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) == (Effect { charge: 16, write_register: true, value: 12345678901 });
+example invoke(
+    0xa8,
+    3,
+    16,
+    timed(fresh(64), 18446744073709551615, 12345678901) => timed(fresh(64), 18446744073709551615, 12345678901),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0],
+    [0u8; 0] => [0u8; 0],
+) != (Effect { charge: 16, write_register: true, value: 18446744073709551615 });
+
+// SM4-CCM checks mutable envelopes after the quote and before publishing any result.
+spec fn input512() -> Layout {
+    windowed(vacant(65536, 0, false), 0x200000, 512)
+}
+spec fn preloaded(fault: Failure) -> State {
+    moved(fresh(0), 0, 256, 0, fault)
+}
+const BAD_NONCE: [u8; 512] = [
+    0u8, 6, 1, 0, 0, 0, 16, 71, 71, 71, 71, 71, 71, 71, 71, 71,
+    71, 71, 71, 71, 71, 71, 71, 4, 18, 182, 214, 237, 200, 57, 242, 240,
+    93, 122, 41, 54, 163, 46, 222, 188, 67, 217, 139, 214, 106, 124, 154, 142,
+    247, 232, 72, 3, 132, 235, 121, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 6, 1, 0, 0, 0, 12, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 127, 62, 219, 210, 34, 255, 39, 240, 38, 213, 180, 158, 12,
+    19, 227, 198, 65, 156, 225, 203, 247, 105, 180, 220, 153, 134, 156, 212, 64,
+    203, 147, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const SEALING: [u64; 5] = [0x200000, 0x200040, 0, 0x200000, 4];
+example sm4_ccm_call(
+    0x94,
+    SEALING,
+    79,
+    preloaded(Failure::Clear) => preloaded(Failure::OutOfGas),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example sm4_ccm_call(
+    0x94,
+    SEALING,
+    80,
+    preloaded(Failure::OutOfGas) => preloaded(Failure::NoritoInvalid),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 80, write_register: false, value: 0 });
+example sm4_ccm_call(
+    0x92,
+    SEALING,
+    80,
+    preloaded(Failure::Clear) => preloaded(Failure::Unavailable),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 80, write_register: false, value: 0 });
+example sm4_aead_call(
+    0x92,
+    SEALING,
+    80,
+    preloaded(Failure::Clear) => preloaded(Failure::NoritoInvalid),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 80, write_register: false, value: 0 });
+example sm4_aead_call(
+    0x96,
+    SEALING,
+    80,
+    preloaded(Failure::Clear) => preloaded(Failure::Unavailable),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example sm4_aead_call(
+    0x92,
+    SEALING,
+    79,
+    preloaded(Failure::Clear) => preloaded(Failure::NoritoInvalid),
+    input512(),
+    BAD_NONCE => BAD_NONCE,
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 80, write_register: false, value: 0 });
+
+// The complete image call reads the bound label and prices it with its length.
+const LABEL_ENVELOPE: [u8; 64] = [
+    0u8, 6, 1, 0, 0, 0, 12, 83, 79, 82, 65, 46, 68, 101, 118, 95,
+    48, 58, 52, 2, 152, 150, 234, 188, 250, 179, 61, 138, 80, 234, 230, 232,
+    149, 222, 118, 5, 40, 55, 137, 107, 86, 233, 30, 209, 166, 16, 59, 32,
+    222, 24, 53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+spec fn read_label() -> State {
+    moved(named(), 0, 51, 0, Failure::Clear)
+}
+example invoke_image(
+    SYSVAR_CHAIN_ID,
+    0,
+    27,
+    named() => faulted(named(), Failure::OutOfGas),
+    windowed(vacant(65536, 256, false), 0x200000, 64) => windowed(vacant(65536, 256, false), 0x200000, 64),
+    [0u8; 64] => [0u8; 64],
+    [0u8; 0] => [0u8; 0],
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 0, write_register: false, value: 0 });
+example invoke_image(
+    SYSVAR_CHAIN_ID,
+    0,
+    28,
+    named() => read_label(),
+    windowed(vacant(65536, 256, false), 0x200000, 64) => windowed(vacant(65536, 256, false), 0x200000, 64),
+    [0u8; 64] => LABEL_ENVELOPE,
+    [0u8; 0] => [0u8; 0],
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 28, write_register: true, value: 0x200000 });
+example invoke_image(
+    SYSVAR_CHAIN_ID,
+    0,
+    16,
+    unnamed() => unnamed(),
+    windowed(vacant(65536, 256, false), 0x200000, 64) => windowed(vacant(65536, 256, false), 0x200000, 64),
+    [0u8; 64] => [0u8; 64],
+    [0u8; 0] => [0u8; 0],
+    [0u8; 0],
+    unindexed(0),
+) == (Effect { charge: 16, write_register: true, value: 0 });
+example invoke_image(
+    SYSVAR_CHAIN_ID,
+    0,
+    27,
+    named() => read_label(),
+    windowed(vacant(65536, 256, false), 0x200000, 64) => windowed(vacant(65536, 256, false), 0x200000, 64),
+    [0u8; 64] => LABEL_ENVELOPE,
+    [0u8; 0] => [0u8; 0],
+    [0u8; 0],
+    unindexed(0),
+) != (Effect { charge: 28, write_register: true, value: 0x200000 });

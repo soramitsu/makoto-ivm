@@ -255,7 +255,7 @@ fn test_one(
 }
 
 fn main() -> u8
-    uses io
+    uses io, alloc
 {
     let windowed = number() == 1;
     let mut cases: u64 = 0;

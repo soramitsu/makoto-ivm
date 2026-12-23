@@ -7,11 +7,46 @@ pub struct Fetch {
     pub word: u32,
     pub fault_address: u32,
 }
+
+/// The four bytes at pc lie inside the executable extent and on its word grid.
+pub spec fn readable(length: int, used: int, header: int, first: int, pc: int) -> bool {
+    header + used <= length && first <= pc && (pc - first) % 4 == 0 && pc + 4 <= used
+}
+
+spec fn fault(pc: u64) -> Fetch {
+    Fetch { valid: false, word: 0, fault_address: pc as% u32 }
+}
+
 /// The code extent is a caller-owned initialized prefix. A fault retains the low address word.
-pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch;
+pub fn read(code: &[u8], used: usize, pc: u64) -> Fetch
+    ensures result.valid == readable(code.len(), used as int, 0, 0, pc as int)
+    ensures result.valid ==> result.fault_address == 0
+        && result.word as int == byteorder::unsigned(code, 0 + pc as int, 4, Endian::Little)
+    ensures !result.valid ==> result == fault(pc);
 
 /// Read a guest PC relative to the fixed header in an immutable full image.
-pub fn read_image(code: &[u8], used: usize, header: usize, pc: u64) -> Fetch;
+pub fn read_image(code: &[u8], used: usize, header: usize, pc: u64) -> Fetch
+    ensures result.valid == readable(code.len(), used as int, header as int, 0, pc as int)
+    ensures result.valid ==> result.fault_address == 0
+        && result.word as int == byteorder::unsigned(code, header as int + pc as int, 4, Endian::Little)
+    ensures !result.valid ==> result == fault(pc);
 
 /// Contract code words align to the first executable PC after the original CNTR and literals.
-pub fn read_segment(code: &[u8], used: usize, header: usize, first: usize, pc: u64) -> Fetch;
+pub fn read_segment(code: &[u8], used: usize, header: usize, first: usize, pc: u64) -> Fetch
+    ensures result.valid == readable(code.len(), used as int, header as int, first as int, pc as int)
+    ensures result.valid ==> result.fault_address == 0
+        && result.word as int == byteorder::unsigned(code, header as int + pc as int, 4, Endian::Little)
+    ensures !result.valid ==> result == fault(pc);
+
+const WORDS: [u8; 8] = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+example read(WORDS, 8, 4) == Fetch { valid: true, word: 0x08070605, fault_address: 0 };
+example read(WORDS, 7, 4) == Fetch { valid: false, word: 0, fault_address: 4 };
+example read(WORDS, 8, 1) == Fetch { valid: false, word: 0, fault_address: 1 };
+example read(WORDS, 8, 0x100000004u64) == Fetch { valid: false, word: 0, fault_address: 4 };
+example read(WORDS, 9, 0) == Fetch { valid: false, word: 0, fault_address: 0 };
+example read(WORDS, 8, 4) != Fetch { valid: true, word: 0x05060708, fault_address: 0 };
+example read_image(WORDS, 4, 4, 0) == Fetch { valid: true, word: 0x08070605, fault_address: 0 };
+example read_image(WORDS, 5, 4, 0) != Fetch { valid: true, word: 0x08070605, fault_address: 0 };
+example read_segment(WORDS, 6, 2, 2, 2) == Fetch { valid: true, word: 0x08070605, fault_address: 0 };
+example read_segment(WORDS, 6, 2, 2, 0) != Fetch { valid: true, word: 0x06050403, fault_address: 0 };

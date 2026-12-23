@@ -2,6 +2,14 @@ use contract_binding::Arguments;
 use byteorder::Endian;
 use payload::Layout;
 
+/// One to sixteen words, an embedded schema of at most 2048 bytes and a record of at most one MiB.
+spec fn bounded(args: Arguments, record_size: int) -> bool {
+    1 <= args.words <= 16
+        && args.start <= args.end
+        && args.end - args.start <= 2048
+        && record_size <= 0x100000
+}
+
 /// Validate the original canonical schema-bound record and decode each Boolean argument into a guest table word.
 /// Coordinates come from contract_binding::select_arguments. Writes the destination only on complete success.
 pub fn decode(
@@ -10,7 +18,22 @@ pub fn decode(
     record: &[u8],
     used: usize,
     decoded: &mut [u64; 16],
-) -> bool;
+) -> bool
+    ensures result ==> bounded(args, used as int) && args.end <= image.len() && used <= record.len()
+    ensures !result ==> decoded == old(decoded);
 
 /// Exact stock prepared-record charge for the bounded Boolean schema, including materialization.
-pub fn charge(args: &Arguments, record_size: usize) -> Option<u64>;
+pub fn charge(args: &Arguments, record_size: usize) -> Option<u64>
+    ensures match result {
+        Some(v) => bounded(args, record_size as int)
+            && v == 72 + record_size + (args.end - args.start) + 8 * args.words,
+        None => !bounded(args, record_size as int),
+    };
+
+const TWO_WORDS: Arguments = Arguments { start: 12, end: 76, words: 2 };
+
+// Record, schema and one table allocation.
+example charge(TWO_WORDS, 96) == Some(248u64);
+example charge(TWO_WORDS, 96) != Some(247u64);
+example decode([0u8; 1], TWO_WORDS, [0u8; 1], 0, [9u64; 16] => [9u64; 16]) == false;
+example decode([0u8; 1], TWO_WORDS, [0u8; 1], 0, [9u64; 16] => [9u64; 16]) != true;

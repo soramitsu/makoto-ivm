@@ -139,12 +139,12 @@ fn one(length: usize, image: &mut [u8], bytes: &mut [u8]) -> bool
     true
 }
 fn large_case(length: usize) -> bool
-    uses io
+    uses io, alloc
 {
     one(length, &mut scratch_bytes(66000), &mut scratch_bytes(131080))
 }
 fn main() -> u8
-    uses io
+    uses io, alloc
 {
     let mut n: u64 = 0;
     while n < 10000

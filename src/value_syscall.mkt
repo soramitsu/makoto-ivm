@@ -2,12 +2,17 @@ pub fn handles(number: u32) -> bool {
     number == EQUAL || number == NORMALIZE || number == CONCAT || number == UTF8
 }
 
-fn fits(v: Value, image: &[u8], backing: &[u8]) -> bool {
+fn fits(v: Value, image: &[u8], backing: &[u8]) -> bool
+    ensures result == (v.length == 0 || placed(v, image.len(), backing.len()))
+{
     let size = if v.literal { image.len() } else { backing.len() };
     v.length == 0 || (v.first <= size && size - v.first >= 7 && v.length <= size - v.first - 7)
 }
 
-fn byte_at(value: Value, index: usize, image: &[u8], backing: &[u8]) -> u8 {
+fn byte_at(value: Value, index: usize, image: &[u8], backing: &[u8]) -> u8
+    requires index < value.length && placed(value, image.len(), backing.len())
+    ensures result == payload_byte(value, image, backing, index as int)
+{
     let at = value.first + 7 + index;
     if value.literal { image[at] } else { backing[at] }
 }
@@ -21,6 +26,8 @@ pub fn equal(a: Value, b: Value, image: &[u8], backing: &[u8]) -> bool {
     }
     let mut i: usize = 0;
     while i < a.length
+        invariant i <= a.length
+        invariant forall |j in 0..i| payload_byte(a, image, backing, j) == payload_byte(b, image, backing, j)
         decreases a.length - i
     {
         if byte_at(a, i, &image, &backing) != byte_at(b, i, &image, &backing) {
@@ -44,11 +51,19 @@ pub fn valid_utf8(a: Value, image: &[u8], backing: &[u8]) -> bool {
     }
 }
 
-fn overlaps(v: Value, out: usize, end: usize) -> bool {
+fn overlaps(v: Value, out: usize, end: usize) -> bool
+    requires v.literal || v.length == 0 || v.first + 7 + v.length <= 18446744073709551615
+    ensures result
+        == (!v.literal && v.length != 0 && v.first + 7 < end && out < v.first + 7 + v.length)
+{
     !v.literal && v.length != 0 && v.first + 7 < end && out < v.first + 7 + v.length
 }
 
-fn joined(a: Value, b: Value, i: usize, image: &[u8], backing: &[u8]) -> u8 {
+fn joined(a: Value, b: Value, i: usize, image: &[u8], backing: &[u8]) -> u8
+    requires i < a.length + b.length
+    requires a.length == 0 || placed(a, image.len(), backing.len())
+    requires b.length == 0 || placed(b, image.len(), backing.len())
+{
     if i < a.length {
         byte_at(a, i, &image, &backing)
     } else {
@@ -58,12 +73,18 @@ fn joined(a: Value, b: Value, i: usize, image: &[u8], backing: &[u8]) -> u8 {
 
 // Heap outputs always start beyond the allocated heap. Only the 64 KiB INPUT region
 // can contain caller-provided envelopes which overlap a prospective publication.
-fn copy_overlapping(a: Value, b: Value, image: &[u8], backing: &mut [u8], start: usize) {
+fn copy_overlapping(a: Value, b: Value, image: &[u8], backing: &mut [u8], start: usize)
+    requires a.length + b.length <= 65497
+    requires a.length == 0 || placed(a, image.len(), backing.len())
+    requires b.length == 0 || placed(b, image.len(), backing.len())
+    requires start + a.length + b.length <= backing.len()
+{
     let length = a.length + b.length;
     assert length <= 65497;
     let mut snapshot = [0u8; 65497];
     let mut i: usize = 0;
     while i < length
+        invariant i <= length
         decreases length - i
     {
         snapshot[i] = joined(a, b, i, &image, &backing);
@@ -71,6 +92,7 @@ fn copy_overlapping(a: Value, b: Value, image: &[u8], backing: &mut [u8], start:
     }
     i = 0;
     while i < length
+        invariant i <= length
         decreases length - i
     {
         backing[start + i] = snapshot[i];
@@ -105,6 +127,7 @@ pub fn write_join(
     } else {
         let mut i: usize = 0;
         while i < length
+            invariant i <= length
             decreases length - i
         {
             let byte = joined(a, b, i, &image, &backing);
@@ -145,64 +168,15 @@ pub fn finish_envelope(kind: Kind, backing: &mut [u8], dest: usize, length: usiz
     };
     let mut i: usize = 0;
     while i < 32
+        invariant i <= 32
+        invariant backing[dest + 2] == 1
+        invariant forall |j in 0..backing.len()|
+            j < dest || (dest + 7 <= j && j < dest + 7 + length) || dest + 39 + length <= j
+                ==> backing[j] == old(backing)[j]
         decreases 32 - i
     {
         backing[start + length + i] = digest[i];
         i += 1;
     }
     true
-}
-
-#[test]
-fn joins_snapshot_overlapping_guest_payloads_before_publishing() {
-    let mut bytes = [0xa5u8; 96];
-    let image = b"";
-    let a = Value {
-        type_id: pointer_abi::type_id(Kind::Blob),
-        literal: false,
-        first: 10,
-        length: 4,
-    };
-    let b = Value {
-        type_id: pointer_abi::type_id(Kind::Blob),
-        literal: false,
-        first: 6,
-        length: 4,
-    };
-    let sample = b"abcdefgh";
-    let mut i: usize = 0;
-    while i < 8
-        decreases 8 - i
-    {
-        bytes[13 + i] = sample[i];
-        i += 1;
-    }
-    let ok = write_join(Kind::Blob, a, b, &image, &mut bytes, 6);
-    let expected = b"efghabcd";
-    let valid = pointer_abi::open_range(&bytes, 6, 53);
-    assert ok && valid != None && bytes[5] == 0xa5 && bytes[53] == 0xa5;
-    i = 0;
-    while i < 8
-        decreases 8 - i
-    {
-        assert bytes[13 + i] == expected[i];
-        i += 1;
-    }
-}
-
-#[test]
-fn unrepresentable_ranges_preserve_the_workspace() {
-    let p = Value {
-        type_id: pointer_abi::type_id(Kind::Blob),
-        literal: true,
-        first: usize::MAX,
-        length: 1,
-    };
-    let image = b"";
-    let mut bytes = [9u8; 48];
-    let failed = write_join(Kind::NoritoBytes, p, p, &image, &mut bytes, 0);
-    assert !failed && bytes == [9u8; 48];
-    let invalid = valid_utf8(p, &image, &bytes);
-    let same = equal(p, p, &image, &bytes);
-    assert !invalid && !same;
 }

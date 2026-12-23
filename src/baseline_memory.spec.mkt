@@ -33,27 +33,193 @@ pub struct Pair {
     pub high: u64,
 }
 
+pub spec fn stack_size(construction_gas: u64) -> usize {
+    if construction_gas <= 16384 {
+        65536
+    } else if construction_gas >= 1048576 {
+        4194304
+    } else {
+        ((construction_gas *% 4) & !15u64) as usize
+    }
+}
+
+/// Guest geometry with no resident window, nothing written and no fault.
+pub spec fn vacant(stack: usize, heap: usize, vector: bool) -> Layout {
+    Layout {
+        starts: [0u64; 16],
+        lengths: [0usize; 16],
+        positions: [0usize; 16],
+        count: 0,
+        capacity: 0,
+        heap_bytes: heap,
+        stack_bytes: stack,
+        vector_enabled: vector,
+        output_used: 0,
+        fault: Fault::Clear,
+        fault_address: 0,
+    }
+}
+
+/// The same layout after a refused access.
+pub spec fn faulted(space: Layout, fault: Fault, address: u32) -> Layout {
+    Layout {
+        starts: space.starts,
+        lengths: space.lengths,
+        positions: space.positions,
+        count: space.count,
+        capacity: space.capacity,
+        heap_bytes: space.heap_bytes,
+        stack_bytes: space.stack_bytes,
+        vector_enabled: space.vector_enabled,
+        output_used: space.output_used,
+        fault: fault,
+        fault_address: address,
+    }
+}
+
+/// The same layout with another active heap limit.
+pub spec fn resized(space: Layout, heap_bytes: usize) -> Layout {
+    Layout {
+        starts: space.starts,
+        lengths: space.lengths,
+        positions: space.positions,
+        count: space.count,
+        capacity: space.capacity,
+        heap_bytes: heap_bytes,
+        stack_bytes: space.stack_bytes,
+        vector_enabled: space.vector_enabled,
+        output_used: space.output_used,
+        fault: space.fault,
+        fault_address: space.fault_address,
+    }
+}
+
+/// The same layout after an output prefix was written without a fault.
+pub spec fn filled(space: Layout, used: usize) -> Layout {
+    Layout {
+        starts: space.starts,
+        lengths: space.lengths,
+        positions: space.positions,
+        count: space.count,
+        capacity: space.capacity,
+        heap_bytes: space.heap_bytes,
+        stack_bytes: space.stack_bytes,
+        vector_enabled: space.vector_enabled,
+        output_used: used,
+        fault: Fault::Clear,
+        fault_address: 0,
+    }
+}
+
+/// The same layout with one more window at the end of the backing.
+pub spec fn windowed(space: Layout, start: u64, bytes: usize) -> Layout
+    requires space.count < 16
+{
+    Layout {
+        starts: space.starts.update(space.count as int, start),
+        lengths: space.lengths.update(space.count as int, bytes),
+        positions: space.positions.update(space.count as int, space.capacity),
+        count: space.count +% 1,
+        capacity: space.capacity +% bytes,
+        heap_bytes: space.heap_bytes,
+        stack_bytes: space.stack_bytes,
+        vector_enabled: space.vector_enabled,
+        output_used: space.output_used,
+        fault: space.fault,
+        fault_address: space.fault_address,
+    }
+}
+
+/// Both layouts describe the same guest regions and the same resident windows.
+pub spec fn same_guest(a: Layout, b: Layout) -> bool {
+    a.starts == b.starts
+        && a.lengths == b.lengths
+        && a.positions == b.positions
+        && a.count == b.count
+        && a.capacity == b.capacity
+        && a.heap_bytes == b.heap_bytes
+        && a.stack_bytes == b.stack_bytes
+        && a.vector_enabled == b.vector_enabled
+}
+
+/// The end of the guest region holding an address, or zero outside heap, input, output and stack.
+pub spec fn region_end(space: Layout, start: u64) -> int {
+    if 0x100000 <= start < 0x200000 && space.heap_bytes <= 1048576 {
+        0x100000 + space.heap_bytes
+    } else if 0x200000 <= start < 0x210000 {
+        0x210000
+    } else if 0x210000 <= start < 0x218000 {
+        0x218000
+    } else if start >= 0x300000 && space.stack_bytes <= 4194304 {
+        0x300000 + space.stack_bytes
+    } else {
+        0
+    }
+}
+
+/// Region sizes accepted by the instruction owner.
+pub spec fn accepted(space: Layout) -> bool {
+    space.heap_bytes <= 1048576
+        && 65536 <= space.stack_bytes <= 4194304
+        && space.stack_bytes % 16 == 0
+        && space.output_used <= 32768
+}
+
+/// Bytes of backing used by the installed windows.
+pub spec fn resident_bytes(space: Layout) -> usize {
+    space.capacity
+}
+
 /// Derive the stack from the VM's construction gas. The full heap ceiling is 1 MiB.
 /// A host may supply its smaller active heap limit before installing any bytes.
-pub fn layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout;
+pub fn layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout
+    ensures result.heap_bytes == heap_bytes
+        && result.stack_bytes == stack_size(construction_gas)
+        && result.vector_enabled == vector_enabled
+        && result.output_used == 0
+        && result.fault == Fault::Clear
+        && result.fault_address == 0
+    ensures heap_bytes > 1048576 ==> result == vacant(stack_size(construction_gas), heap_bytes, vector_enabled);
 
 /// Construct the same guest geometry with no resident windows. Add ranges of local
 /// backing explicitly. A legal access that needs another window suspends before any debit.
-pub fn windowed_layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout;
+pub fn windowed_layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout
+    ensures result == vacant(stack_size(construction_gas), heap_bytes, vector_enabled);
 
 /// Discard local mappings, preserving the guest geometry and append cursor. The caller
 /// may supply selected windows of its own retained image and handle missing resident ranges.
-pub fn clear_windows(space: &mut Layout);
+pub fn clear_windows(space: &mut Layout)
+    ensures space.count == 0 && space.capacity == 0
+    ensures space.heap_bytes == old(space).heap_bytes
+        && space.stack_bytes == old(space).stack_bytes
+        && space.vector_enabled == old(space).vector_enabled
+        && space.output_used == old(space).output_used
+        && space.fault == old(space).fault
+        && space.fault_address == old(space).fault_address;
 
 /// Append a nonoverlapping window of one guest region, starting at a 16-byte boundary.
 /// End at another 16-byte boundary or the region end. Windows are packed in insertion order.
-pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool;
+pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool
+    ensures result ==> old(space).count < 16 && bytes != 0 && start % 16 == 0
+    ensures result ==> start + bytes <= region_end(old(space), start)
+    ensures result ==> (start + bytes) % 16 == 0 || start + bytes == region_end(old(space), start)
+    ensures result ==> space == windowed(old(space), start, bytes)
+    ensures !result ==> space == old(space);
 
 /// Translate an entire already mapped guest span for the owner of the backing.
-pub fn offset(space: &Layout, address: u64, width: usize) -> Option<usize>;
+pub fn offset(space: &Layout, address: u64, width: usize) -> Option<usize>
+    ensures (width == 0 || space.count == 0) ==> result == None
+    ensures match result {
+        Some(at) => at + width <= space.capacity,
+        None => true,
+    };
 
 /// Size of the caller backing required by the current windows.
-pub fn backing_size(space: &Layout) -> Option<usize>;
+pub fn backing_size(space: &Layout) -> Option<usize>
+    ensures match result {
+        Some(n) => accepted(space) && n == space.capacity,
+        None => !accepted(space),
+    };
 
 /// Perform a single admitted LOAD64, STORE64, LOAD128 or STORE128 at its computed address.
 /// On failure both the guest-visible bytes and output cursor retain their previous values.
@@ -67,11 +233,24 @@ pub fn transfer(
     address: u64,
     low: u64,
     high: u64,
-) -> Pair;
+) -> Pair
+    ensures same_guest(space, old(space))
+    ensures space.fault != Fault::Clear
+        ==> result == (Pair { low: 0, high: 0 })
+            && backing == old(backing)
+            && space.output_used == old(space).output_used
+    ensures op % 2 == 0 ==> backing == old(backing) && space.output_used == old(space).output_used
+    ensures (op < 48 || op > 51 || !accepted(old(space)) || backing.len() < space.capacity)
+        ==> space.fault == Fault::InvalidLayout
+    ensures op >= 50 && !old(space).vector_enabled ==> space.fault != Fault::Clear
+    ensures old(space).output_used <= 32768 ==> space.output_used <= 32768;
 
 /// Publish the exact append prefix to a caller-owned destination. All resident spans and
 /// destination capacity are checked before publication, including holes before later stores.
-pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool;
+pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool
+    ensures result ==> space.output_used <= 32768 && space.output_used <= published.len()
+    ensures !result ==> published == old(published)
+    ensures forall |i in space.output_used..published.len()| published[i] == old(published)[i];
 
 /// Resolve guest code addresses against a fixed-header offset in an original image.
 pub fn transfer_image(
@@ -84,7 +263,17 @@ pub fn transfer_image(
     address: u64,
     low: u64,
     high: u64,
-) -> Pair;
+) -> Pair
+    ensures same_guest(space, old(space))
+    ensures space.fault != Fault::Clear
+        ==> result == (Pair { low: 0, high: 0 })
+            && backing == old(backing)
+            && space.output_used == old(space).output_used
+    ensures op % 2 == 0 ==> backing == old(backing) && space.output_used == old(space).output_used
+    ensures (op < 48 || op > 51 || !accepted(old(space)) || backing.len() < space.capacity)
+        ==> space.fault == Fault::InvalidLayout
+    ensures op >= 50 && !old(space).vector_enabled ==> space.fault != Fault::Clear
+    ensures old(space).output_used <= 32768 ==> space.output_used <= 32768;
 
 /// Read a complete unaligned guest region into owned bytes, including spans crossing backing windows.
 pub fn load_bytes(
@@ -95,6 +284,234 @@ pub fn load_bytes(
     header: usize,
     address: u64,
     out: &mut [u8],
-) -> bool;
+) -> bool
+    ensures same_guest(space, old(space)) && space.output_used == old(space).output_used
+    ensures (header + used > code.len() || used > 1048576)
+        ==> !result && space.fault == Fault::InvalidLayout && out == old(out)
+    ensures header + used <= code.len() && used <= 1048576 && out.len() == 0 ==> result
+    ensures header + used <= code.len() && used <= 1048576 && out.len() != 0 && address + out.len() <= used
+        ==> result
+            && space.fault == Fault::Clear
+            && (forall |i in 0..out.len()| out[i] == code[header + address + i]);
 /// Write the complete unaligned slice. Failed writes preserve the output cursor and guest bytes.
-pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool;
+pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: &[u8]) -> bool
+    ensures same_guest(space, old(space))
+    ensures !result ==> space.output_used == old(space).output_used
+    ensures bytes.len() == 0 ==> result && backing == old(backing)
+    ensures bytes.len() != 0 && address + bytes.len() > 18446744073709551615
+        ==> !result && space.fault == Fault::PrivacyViolation && backing == old(backing)
+    ensures bytes.len() != 0
+        && address + bytes.len() <= 18446744073709551615
+        && (address + bytes.len() > region_end(old(space), address) || 0x200000 <= address < 0x210000)
+        ==> !result && space.fault == Fault::WriteViolation && backing == old(backing)
+    ensures old(space).output_used <= 32768 ==> space.output_used <= 32768;
+
+// 0, 20003 and the greatest construction gas give the least, a rounded and the greatest stack.
+example windowed_layout(0, 0, false) == vacant(65536, 0, false);
+example windowed_layout(20003, 32, false) == vacant(80000, 32, false);
+example windowed_layout(u64::MAX, 1048576, true) == vacant(4194304, 1048576, true);
+example windowed_layout(20003, 32, false) != vacant(80012, 32, false);
+example layout(0, 0, false)
+    == windowed(
+        windowed(windowed(vacant(65536, 0, false), 0x200000, 65536), 0x210000, 32768),
+        0x300000,
+        65536,
+    );
+example layout(20003, 32, false)
+    == windowed(
+        windowed(
+            windowed(windowed(vacant(80000, 32, false), 0x100000, 32), 0x200000, 65536),
+            0x210000,
+            32768,
+        ),
+        0x300000,
+        80000,
+    );
+example layout(u64::MAX, 1048576, true)
+    == windowed(
+        windowed(
+            windowed(windowed(vacant(4194304, 1048576, true), 0x100000, 1048576), 0x200000, 65536),
+            0x210000,
+            32768,
+        ),
+        0x300000,
+        4194304,
+    );
+example layout(3, 1048577, true) == vacant(65536, 1048577, true);
+example layout(3, 1048577, true) != vacant(4194304, 1048577, true);
+example backing_size(vacant(65536, 1048577, true)) == None;
+example backing_size(vacant(65536, 1048577, true)) != Some(0usize);
+example backing_size(windowed(vacant(65536, 27, true), 0x100000, 16)) == Some(16usize);
+example clear_windows(windowed(vacant(65536, 27, true), 0x100000, 16) => cleared());
+example clear_windows(windowed(vacant(65536, 27, true), 0x100000, 16)
+    => windowed(vacant(65536, 27, true), 0x100000, 16)) forbids ();
+
+// A window fits one region, whole 16-byte rows and no earlier window.
+spec fn heap27() -> Layout {
+    vacant(65536, 27, true)
+}
+spec fn first_row() -> Layout {
+    windowed(heap27(), 0x100000, 16)
+}
+spec fn both_rows() -> Layout {
+    windowed(first_row(), 0x100010, 11)
+}
+/// Clearing keeps the unused coordinates of the earlier window.
+spec fn cleared() -> Layout {
+    Layout {
+        starts: [0u64; 16].update(0, 0x100000),
+        lengths: [0usize; 16].update(0, 16),
+        positions: [0usize; 16],
+        count: 0,
+        capacity: 0,
+        heap_bytes: 27,
+        stack_bytes: 65536,
+        vector_enabled: true,
+        output_used: 0,
+        fault: Fault::Clear,
+        fault_address: 0,
+    }
+}
+
+example add_window(heap27() => heap27(), 0x100000, 32) == false;
+example add_window(heap27() => first_row(), 0x100000, 16) == true;
+example add_window(first_row() => first_row(), 0x100000, 16) == false;
+example add_window(first_row() => both_rows(), 0x100010, 11) == true;
+example add_window(both_rows() => both_rows(), 0x300008, 16) == false;
+example add_window(both_rows() => both_rows(), 0x300000, 0) == false;
+example add_window(both_rows() => both_rows(), u64::MAX, 8) == false;
+example add_window(both_rows() => both_rows(), 0x300008, 16) != true;
+example offset(both_rows(), 0x100018, 8) == None;
+example offset(both_rows(), 0x100010, 8) == Some(16usize);
+example offset(both_rows(), 0x100010, 0) != Some(16usize);
+
+const NOTHING: Pair = Pair { low: 0, high: 0 };
+
+// A backing shorter than the layout is refused before any access.
+example transfer(
+    first_row() => faulted(first_row(), Fault::InvalidLayout, 0),
+    [0u8; 1] => [0u8; 1],
+    [0u8; 16],
+    16,
+    50,
+    0,
+    0,
+    0,
+) == NOTHING;
+example transfer(
+    first_row() => faulted(first_row(), Fault::InvalidLayout, 0),
+    [0u8; 1] => [0u8; 1],
+    [0u8; 16],
+    16,
+    50,
+    0,
+    0,
+    0,
+) != (Pair { low: 1, high: 0 });
+
+const FILE: [u8; 16] = [0u8, 1, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 2];
+
+// The eight-byte load at guest address zero reads after the artifact header.
+example transfer_image(
+    first_row() => first_row(),
+    [3u8; 16] => [3u8; 16],
+    FILE,
+    8,
+    8,
+    48,
+    0,
+    0,
+    0,
+) == (Pair { low: 0x0200000000000001, high: 0 });
+example transfer_image(
+    first_row() => first_row(),
+    [3u8; 16] => [3u8; 16],
+    FILE,
+    8,
+    8,
+    52,
+    0,
+    0,
+    0,
+) != NOTHING;
+
+// An unaligned span across two output windows.
+spec fn half_output() -> Layout {
+    windowed(vacant(65536, 128, false), 0x210000, 16)
+}
+spec fn whole_output() -> Layout {
+    windowed(half_output(), 0x210010, 16)
+}
+/// The two windows after the span at 0x210001 was written.
+spec fn written_output() -> Layout {
+    filled(whole_output(), 17)
+}
+const WRITTEN: [u8; 32] = [
+    3u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+];
+
+example add_window(vacant(65536, 128, false) => half_output(), 0x210000, 16) == true;
+// The missing second window is reported at its first byte and no prefix is written.
+example store_bytes(
+    half_output() => faulted(half_output(), Fault::BackingUnavailable, 0x210010),
+    [3u8; 32] => [3u8; 32],
+    0x210001,
+    [9u8; 16],
+) == false;
+example add_window(half_output() => whole_output(), 0x210010, 16) == true;
+example store_bytes(whole_output() => written_output(), [3u8; 32] => WRITTEN, 0x210001, [9u8; 16]) == true;
+example load_bytes(
+    written_output() => written_output(),
+    WRITTEN,
+    [0u8; 1],
+    1,
+    0,
+    0x210001,
+    [0u8; 16] => [9u8; 16],
+) == true;
+// The written prefix cannot be rewound.
+example store_bytes(
+    written_output() => faulted(written_output(), Fault::WriteViolation, 0x210000),
+    WRITTEN => WRITTEN,
+    0x210000,
+    [9u8; 16],
+) == false;
+example store_bytes(
+    written_output() => faulted(written_output(), Fault::WriteViolation, 0x200000),
+    WRITTEN => WRITTEN,
+    0x200000,
+    [9u8; 16],
+) != true;
+example store_bytes(
+    written_output() => faulted(written_output(), Fault::PrivacyViolation, 0),
+    WRITTEN => WRITTEN,
+    0xffffffffffffffff,
+    [9u8; 16],
+) == false;
+example load_bytes(
+    written_output() => written_output(),
+    WRITTEN,
+    FILE,
+    16,
+    0,
+    8,
+    [0u8; 4] => [1u8, 0, 0, 0],
+) == true;
+example load_bytes(
+    written_output() => faulted(written_output(), Fault::InvalidLayout, 0),
+    WRITTEN,
+    FILE,
+    16,
+    1,
+    8,
+    [0u8; 4] => [0u8; 4],
+) != true;
+
+example copy_output(
+    written_output(),
+    WRITTEN,
+    [7u8; 20] => [3u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7],
+) == true;
+example copy_output(written_output(), WRITTEN, [7u8; 16] => [7u8; 16]) == false;
+example copy_output(written_output(), WRITTEN, [7u8; 16] => [7u8; 16]) != true;

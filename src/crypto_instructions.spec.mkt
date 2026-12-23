@@ -1,3 +1,7 @@
+use baseline_memory::Layout;
+use baseline_memory::same_guest;
+use baseline_memory::vacant;
+
 /// Outcome of a public hash-block instruction. The runner owns gas, PC and cycles.
 pub enum Outcome {
     Done,
@@ -6,7 +10,8 @@ pub enum Outcome {
     Memory,
     Unsupported,
 }
-pub fn handles(op: u8) -> bool;
+pub fn handles(op: u8) -> bool
+    ensures result == (op == 0x80 || op == 0x81 || op == 0x86);
 /// Execute SHA256BLOCK, SHA3BLOCK or BLAKE2S using the original initialized image
 /// and guest memory. A failed guest memory operation reports its detailed fault in space.
 pub fn apply(
@@ -18,4 +23,89 @@ pub fn apply(
     code: &[u8],
     used: usize,
     header: usize,
-) -> Outcome;
+) -> Outcome
+    ensures same_guest(space, old(space))
+    ensures old(space).output_used <= 32768 ==> space.output_used <= 32768
+    ensures result != Outcome::Done ==> registers == old(registers)
+    ensures word >> 24 != 0x81
+        ==> backing == old(backing) && space.output_used == old(space).output_used
+    ensures word >> 24 == 0x81 ==> registers == old(registers)
+    ensures word >> 24 != 0x80 && word >> 24 != 0x81 && word >> 24 != 0x86
+        ==> result == Outcome::Unsupported && space == old(space)
+    ensures (word >> 24 == 0x81 || word >> 24 == 0x86 || old(space).vector_enabled) ==> result != Outcome::Disabled
+    ensures word >> 24 == 0x80 && !old(space).vector_enabled ==> result == Outcome::Disabled && space == old(space)
+    ensures word >> 24 == 0x80 && lanes > 64 && old(space).vector_enabled ==> result == Outcome::RegisterBounds
+    ensures word >> 24 == 0x86 && (word >> 16) & 255 == 255 ==> result == Outcome::RegisterBounds
+    ensures (word >> 24 == 0x80 || word >> 24 == 0x81 || word >> 24 == 0x86) ==> result != Outcome::Unsupported;
+
+/// The low half of the BLAKE2s-256 digest of 64 zero bytes, from Python's hashlib.
+spec fn hashed() -> [u64; 256] {
+    [0u64; 256].update(5, 12989032053631289774).update(6, 17733579652209438608)
+}
+
+/// The SHA-256 compression of a zero block from the zero state, four lanes from register 32.
+spec fn compressed() -> [u64; 256] {
+    [0u64; 256]
+        .update(32, 2091193876)
+        .update(33, 1113340840)
+        .update(34, 3461668143)
+        .update(35, 3254913767)
+        .update(36, 3068490961)
+        .update(37, 2551409935)
+        .update(38, 2927503052)
+        .update(39, 3205228454)
+}
+
+example handles(0x80) == true;
+example handles(0x82) == false;
+example handles(0x82) != true;
+example apply(
+    0x86050000,
+    0,
+    [0u64; 256] => hashed(),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    [0u8; 64],
+    64,
+    0,
+) == Outcome::Done;
+example apply(
+    0x80000000,
+    4,
+    [0u64; 256] => compressed(),
+    vacant(65536, 0, true) => vacant(65536, 0, true),
+    [0u8; 0] => [0u8; 0],
+    [0u8; 64],
+    64,
+    0,
+) == Outcome::Done;
+example apply(
+    0x80000000,
+    4,
+    [0u64; 256] => [0u64; 256],
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    [0u8; 64],
+    64,
+    0,
+) == Outcome::Disabled;
+example apply(
+    0x86ff0000,
+    0,
+    [0u64; 256] => [0u64; 256],
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    [0u8; 64],
+    64,
+    0,
+) == Outcome::RegisterBounds;
+example apply(
+    0x80000000,
+    4,
+    [0u64; 256] => compressed(),
+    vacant(65536, 0, false) => vacant(65536, 0, false),
+    [0u8; 0] => [0u8; 0],
+    [0u8; 64],
+    64,
+    0,
+) != Outcome::Done;

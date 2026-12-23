@@ -21,16 +21,27 @@ pub fn windowed_layout(construction_gas: u64, heap_bytes: usize, vector_enabled:
     }
 }
 
+fn install(space: &mut Layout, start: u64, bytes: usize)
+    ensures space.heap_bytes == old(space).heap_bytes
+        && space.stack_bytes == old(space).stack_bytes
+        && space.vector_enabled == old(space).vector_enabled
+        && space.output_used == old(space).output_used
+        && space.fault == old(space).fault
+        && space.fault_address == old(space).fault_address
+{
+    let installed = add_window(&mut space, start, bytes);
+}
+
 pub fn layout(construction_gas: u64, heap_bytes: usize, vector_enabled: bool) -> Layout {
     let mut space = windowed_layout(construction_gas, heap_bytes, vector_enabled);
     let stack = space.stack_bytes;
     if heap_bytes <= 1048576 {
         if heap_bytes != 0 {
-            let heap = add_window(&mut space, 0x100000, heap_bytes);
+            install(&mut space, 0x100000, heap_bytes);
         }
-        let input = add_window(&mut space, 0x200000, 65536);
-        let output = add_window(&mut space, 0x210000, 32768);
-        let stack_window = add_window(&mut space, 0x300000, stack as usize);
+        install(&mut space, 0x200000, 65536);
+        install(&mut space, 0x210000, 32768);
+        install(&mut space, 0x300000, stack as usize);
     }
     space
 }
@@ -40,7 +51,9 @@ pub fn clear_windows(space: &mut Layout) {
     space.capacity = 0;
 }
 
-fn limit(space: &Layout, start: u64) -> u64 {
+fn limit(space: &Layout, start: u64) -> u64
+    ensures result == region_end(space, start)
+{
     if start >= 0x100000 && start < 0x200000 && space.heap_bytes <= 1048576 {
         return 0x100000 + space.heap_bytes as u64;
     }
@@ -58,8 +71,10 @@ fn limit(space: &Layout, start: u64) -> u64 {
 
 pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool {
     let end = limit(&space, start);
+    // The capacity is a sum of at most sixteen region sizes and cannot reach the last bound.
     if bytes == 0
         || space.count >= 16
+        || bytes > 0xffffffffffffffff - space.capacity
         || start % 16 != 0
         || start >= end
         || bytes as u64 > end - start {
@@ -71,10 +86,11 @@ pub fn add_window(space: &mut Layout, start: u64, bytes: usize) -> bool {
     }
     let mut i: usize = 0;
     while i < space.count
+        invariant i <= space.count
         decreases space.count - i
     {
         let previous = space.starts[i];
-        if start < previous + space.lengths[i] as u64 && previous < last {
+        if (start < previous || start - previous < space.lengths[i] as u64) && previous < last {
             return false;
         }
         i += 1;
@@ -92,11 +108,17 @@ pub fn offset(space: &Layout, address: u64, width: usize) -> Option<usize> {
         return None;
     }
     let mut i: usize = 0;
-    while i < space.count
-        decreases space.count - i
+    while i < space.count && i < 16
+        invariant i <= 16
+        decreases 16 - i
     {
         let start = space.starts[i];
         if inside(address, width as u64, start, space.lengths[i] as u64) {
+            // Installed windows are packed inside the capacity.
+            if space.positions[i] > space.capacity
+                || space.lengths[i] > space.capacity - space.positions[i] {
+                return None;
+            }
             return Some(space.positions[i] + (address - start) as usize);
         }
         i += 1;
@@ -115,28 +137,42 @@ pub fn backing_size(space: &Layout) -> Option<usize> {
     Some(space.capacity)
 }
 
-fn zero() -> Pair {
+fn zero() -> Pair
+    ensures result == (Pair { low: 0, high: 0 })
+{
     Pair { low: 0, high: 0 }
 }
 
-fn fail(space: &mut Layout, fault: Fault, address: u64) -> Pair {
+fn fail(space: &mut Layout, fault: Fault, address: u64) -> Pair
+    ensures result == (Pair { low: 0, high: 0 })
+    ensures space == faulted(old(space), fault, address as% u32)
+{
     space.fault = fault;
     space.fault_address = address as% u32;
     zero()
 }
 
-fn little(data: &[u8], at: usize) -> u64 {
+fn little(data: &[u8], at: usize) -> u64
+    ensures at + 8 <= data.len() ==> result == byteorder::unsigned(data, at as int, 8, Endian::Little)
+{
     match byteorder::read_uint(&data, at, data.len(), 8, Endian::Little) {
         Some(n) => n,
         None => 0,
     }
 }
 
-fn read_pair(data: &[u8], at: usize, wide: bool) -> Pair {
+fn read_pair(data: &[u8], at: usize, wide: bool) -> Pair
+    requires at + (if wide { 16 } else { 8 }) <= data.len()
+    ensures result.low == byteorder::unsigned(data, at as int, 8, Endian::Little)
+    ensures wide ==> result.high == byteorder::unsigned(data, at + 8, 8, Endian::Little)
+    ensures !wide ==> result.high == 0
+{
     Pair { low: little(&data, at), high: if wide { little(&data, at + 8) } else { 0 } }
 }
 
-fn inside(address: u64, width: u64, start: u64, length: u64) -> bool {
+fn inside(address: u64, width: u64, start: u64, length: u64) -> bool
+    ensures result == (start <= address && address + width <= start + length)
+{
     address >= start && length >= width && address - start <= length - width
 }
 
@@ -153,31 +189,30 @@ pub fn transfer(
     transfer_image(&mut space, &mut backing, &code, used, 0, op, address, low, high)
 }
 
-pub fn transfer_image(
+// One access after its layout, backing, code extent and opcode were accepted.
+fn transfer_admitted(
     space: &mut Layout,
     backing: &mut [u8],
     code: &[u8],
     used: usize,
     header: usize,
+    size: usize,
     op: u8,
     address: u64,
     low: u64,
     high: u64,
-) -> Pair {
-    let size = match backing_size(&space) {
-        Some(n) => n,
-        None => {
-            return fail(&mut space, Fault::InvalidLayout, 0);
-        }
-    };
-    if backing.len() < size
-        || header > code.len()
-        || used > code.len() - header
-        || used > 1048576
-        || op < 48
-        || op > 51 {
-        return fail(&mut space, Fault::InvalidLayout, 0);
-    }
+) -> Pair
+    requires space.capacity == size && size <= backing.len()
+    requires header + used <= code.len()
+    ensures same_guest(space, old(space))
+    ensures space.fault != Fault::Clear
+        ==> result == (Pair { low: 0, high: 0 })
+            && backing == old(backing)
+            && space.output_used == old(space).output_used
+    ensures op % 2 == 0 ==> backing == old(backing) && space.output_used == old(space).output_used
+    ensures op >= 50 && !old(space).vector_enabled ==> space.fault != Fault::Clear
+    ensures old(space).output_used <= 32768 ==> space.output_used <= 32768
+{
     space.fault = Fault::Clear;
     space.fault_address = 0;
     let wide = op >= 50;
@@ -240,47 +275,56 @@ pub fn transfer_image(
     zero()
 }
 
-#[test]
-fn layout_derives_and_bounds_the_stack_and_rejects_short_caller_backing() {
-    let a = layout(0, 0, false);
-    let b = layout(20003, 32, false);
-    let c = layout(u64::MAX, 1048576, true);
-    let d = layout(3, 1048577, true);
-    assert a.stack_bytes == 65536 && b.stack_bytes == 80000 && c.stack_bytes == 4194304;
-    let invalid = backing_size(&d);
-    assert match invalid {
-        Some(n) => false,
-        None => true,
+pub fn transfer_image(
+    space: &mut Layout,
+    backing: &mut [u8],
+    code: &[u8],
+    used: usize,
+    header: usize,
+    op: u8,
+    address: u64,
+    low: u64,
+    high: u64,
+) -> Pair {
+    let size = match backing_size(&space) {
+        Some(n) => n,
+        None => {
+            return fail(&mut space, Fault::InvalidLayout, 0);
+        }
     };
-    let mut tiny = [0u8; 1];
-    let mut space = layout(0, 0, true);
-    let code = [0u8; 16];
-    let pair = transfer(&mut space, &mut tiny, &code, 16, 50, 0, 0, 0);
-    assert space.fault == Fault::InvalidLayout && space.output_used == 0 && pair.low == 0;
+    if backing.len() < size
+        || header > code.len()
+        || used > code.len() - header
+        || used > 1048576
+        || op < 48
+        || op > 51 {
+        return fail(&mut space, Fault::InvalidLayout, 0);
+    }
+    transfer_admitted(&mut space, &mut backing, &code, used, header, size, op, address, low, high)
 }
 
-#[test]
-fn a_window_fits_one_region_and_an_entire_aligned_operand() {
-    let mut space = layout(0, 27, true);
-    clear_windows(&mut space);
-    let overlap = add_window(&mut space, 0x100000, 32);
-    let first = add_window(&mut space, 0x100000, 16);
-    let again = add_window(&mut space, 0x100000, 16);
-    let last = add_window(&mut space, 0x100010, 11);
-    let misaligned = add_window(&mut space, 0x300008, 16);
-    let zero_len = add_window(&mut space, 0x300000, 0);
-    let top = add_window(&mut space, u64::MAX, 8);
-    let loc = offset(&space, 0x100018, 8);
-    let fit = offset(&space, 0x100010, 8);
-    assert !overlap && first && !again && last && !misaligned && !zero_len && !top;
-    assert match loc {
-        Some(v) => false,
-        None => true,
-    };
-    assert match fit {
-        Some(v) => v == 16,
-        None => false,
-    };
+// The part of one resident window inside the used output prefix.
+struct Part {
+    first: usize,
+    size: usize,
+}
+
+fn part(space: &Layout, i: usize, used: usize) -> Part
+    requires i < 16 && used <= 32768
+    ensures result.first + result.size <= used
+    ensures result.size != 0 ==> space.positions[i as int] + result.size <= space.capacity
+{
+    let start = space.starts[i];
+    if start >= 0x210000 && start < 0x210000 + used as u64 {
+        let first = (start - 0x210000) as usize;
+        let room = used - first;
+        let size = if space.lengths[i] < room { space.lengths[i] } else { room };
+        // Installed windows are packed inside the capacity.
+        if space.positions[i] <= space.capacity && size <= space.capacity - space.positions[i] {
+            return Part { first: first, size: size };
+        }
+    }
+    Part { first: 0, size: 0 }
 }
 
 pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool {
@@ -288,38 +332,35 @@ pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool
     if used > 32768 || used > published.len() || space.capacity > backing.len() {
         return false;
     }
-    let mut starts = [0usize; 16];
-    let mut sizes = [0usize; 16];
     let mut covered: usize = 0;
     let mut i: usize = 0;
     // Nonoverlapping resident windows may be in any order. Their intersections
     // with the prefix must cover every byte before the first external write.
-    while i < space.count
-        decreases space.count - i
+    while i < space.count && i < 16
+        invariant i <= 16 && covered <= 32768 * i
+        decreases 16 - i
     {
-        let addr = space.starts[i];
-        if addr >= 0x210000 && addr < 0x210000 + used as u64 {
-            let off = (addr - 0x210000) as usize;
-            let room = used - off;
-            let span = if space.lengths[i] < room { space.lengths[i] } else { room };
-            starts[i] = off;
-            sizes[i] = span;
-            covered += span;
-        }
+        let found = part(&space, i, used);
+        covered += found.size;
         i += 1;
     }
     if covered != used {
         return false;
     }
     i = 0;
-    while i < space.count
-        decreases space.count - i
+    while i < space.count && i < 16
+        invariant i <= 16
+        invariant forall |k in used..published.len()| published[k] == old(published)[k]
+        decreases 16 - i
     {
+        let found = part(&space, i, used);
         let mut j: usize = 0;
-        while j < sizes[i]
-            decreases sizes[i] - j
+        while j < found.size
+            invariant j <= found.size
+            invariant forall |k in used..published.len()| published[k] == old(published)[k]
+            decreases found.size - j
         {
-            published[starts[i] + j] = backing[space.positions[i] + j];
+            published[found.first + j] = backing[space.positions[i] + j];
             j += 1;
         }
         i += 1;
@@ -327,12 +368,20 @@ pub fn copy_output(space: &Layout, backing: &[u8], published: &mut [u8]) -> bool
     true
 }
 
-fn block_fault(space: &mut Layout, fault: Fault, address: u64) -> bool {
+fn block_fault(space: &mut Layout, fault: Fault, address: u64) -> bool
+    ensures !result
+    ensures space == faulted(old(space), fault, address as% u32)
+{
     space.fault = fault;
     space.fault_address = address as% u32;
     false
 }
-fn mapped(space: &mut Layout, address: u64, width: usize, capacity: usize) -> bool {
+fn mapped(space: &mut Layout, address: u64, width: usize, capacity: usize) -> bool
+    requires address + width <= 18446744073709551615
+    ensures result ==> space == old(space) && space.capacity <= capacity
+    ensures !result ==> space.fault != Fault::Clear
+    ensures same_guest(space, old(space)) && space.output_used == old(space).output_used
+{
     let size = match backing_size(&space) {
         Some(v) => v,
         None => {
@@ -344,6 +393,8 @@ fn mapped(space: &mut Layout, address: u64, width: usize, capacity: usize) -> bo
     }
     let mut i: usize = 0;
     while i < width
+        invariant i <= width
+        invariant space == old(space) && space.capacity <= capacity
         decreases width - i
     {
         let a = address + i as u64;
@@ -376,6 +427,8 @@ pub fn load_bytes(
     if inside(address, n as u64, 0, used as u64) {
         let first = header + address as usize;
         while i < n
+            invariant i <= n
+            invariant forall |k in 0..i| out[k] == code[first + k]
             decreases n - i
         {
             out[i] = code[first + i];
@@ -392,6 +445,7 @@ pub fn load_bytes(
         return false;
     }
     while i < n
+        invariant i <= n
         decreases n - i
     {
         let pos = match offset(&space, address + i as u64, 1) {
@@ -430,6 +484,7 @@ pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: 
     }
     let mut i: usize = 0;
     while i < n
+        invariant i <= n
         decreases n - i
     {
         let pos = match offset(&space, address + i as u64, 1) {
@@ -445,24 +500,4 @@ pub fn store_bytes(space: &mut Layout, backing: &mut [u8], address: u64, bytes: 
         space.output_used = (address - 0x210000) as usize + n;
     }
     true
-}
-
-#[test]
-fn unaligned_spans_across_windows_retry_without_publishing_a_prefix() {
-    let mut space = windowed_layout(100, 128, false);
-    let first = add_window(&mut space, 0x210000, 16);
-    let mut bytes = [3u8; 32];
-    let value = [9u8; 16];
-    let original = bytes;
-    let unavailable = store_bytes(&mut space, &mut bytes, 0x210001, &value);
-    assert first && !unavailable && space.fault == Fault::BackingUnavailable;
-    assert bytes == original && space.output_used == 0 && space.fault_address == 0x210010;
-    let last = add_window(&mut space, 0x210010, 16);
-    let accepted = store_bytes(&mut space, &mut bytes, 0x210001, &value);
-    let mut out = [0u8; 16];
-    let code = [0u8; 1];
-    let read = load_bytes(&mut space, &bytes, &code, 1, 0, 0x210001, &mut out);
-    assert last && accepted && read && out == value && space.output_used == 17;
-    let rewind = store_bytes(&mut space, &mut bytes, 0x210000, &value);
-    assert !rewind && space.fault == Fault::WriteViolation && space.output_used == 17;
 }

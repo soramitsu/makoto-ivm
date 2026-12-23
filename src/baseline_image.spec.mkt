@@ -22,7 +22,29 @@ pub struct Segment {
     pub cycles: u64,
 }
 
-pub fn segment(view: &View) -> Segment;
+/// The coordinates of a checked image: the 49-byte header, the literal section and the
+/// executable words follow each other inside the used prefix.
+pub spec fn laid_out(view: View, image: int, used: int) -> bool {
+    view.header == 49
+        && view.end <= 49 + view.first
+        && 49 + view.first <= used
+        && used <= image
+        && (used - 49 - view.first) % 4 == 0
+        && view.count <= 65536
+}
+
+/// Standalone code: no header, no literals and the executable extent up to used.
+pub spec fn unindexed(used: usize) -> View {
+    View { header: 0, directory: 0, first: 0, end: used, count: 0, cycles: 0 }
+}
+
+/// First byte after the encoded header of the image.
+pub spec fn offset_of(view: View) -> usize {
+    view.header
+}
+
+pub fn segment(view: &View) -> Segment
+    ensures result == (Segment { header: view.header, first: view.first, cycles: view.cycles });
 
 #[derive(Copy)]
 pub struct Literal {
@@ -33,19 +55,54 @@ pub struct Literal {
 }
 
 /// Adapt a caller-admitted raw executable extent to the same address space.
-pub fn raw(used: usize) -> View;
+pub fn raw(used: usize) -> View
+    ensures result == unindexed(used);
 /// Re-read the stock baseline fixed header, generic directory over the original bytes.
-pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus;
+pub fn inspect(image: &[u8], used: usize, out: &mut View) -> LiteralStatus
+    ensures (used > image.len() || used < 48) ==> result == LiteralStatus::InvalidHeader
+    ensures result != LiteralStatus::Checked ==> out == old(out)
+    ensures result == LiteralStatus::Checked
+        ==> laid_out(out, image.len(), used as int)
+            && out.directory == 49
+            && 49 <= out.end
+            && out.cycles == byteorder::unsigned(image, 8, 8, Endian::Little);
 /// Read a checked descriptor from the supplied view. The owner must keep the image unchanged.
-pub fn entry(image: &[u8], view: &View, index: usize) -> Option<Literal>;
+pub fn entry(image: &[u8], view: &View, index: usize) -> Option<Literal>
+    ensures (index >= view.count || view.end > image.len()) ==> result == None
+    ensures match result {
+        Some(v) => v.start < v.end
+            && v.end <= image.len()
+            && view.header <= v.start
+            && (v.pointer ==> v.bits == v.start - view.header)
+            && (!v.pointer ==> v.end == v.start + 8
+                && v.bits == byteorder::unsigned(image, v.start as int, 8, Endian::Little)),
+        None => true,
+    };
 /// Locate an exact pointer-envelope start in the ordered directory.
-pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal>;
+pub fn pointer(image: &[u8], view: &View, address: u64) -> Option<Literal>
+    ensures (view.count == 0 || address >= 1048576) ==> result == None
+    ensures match result {
+        Some(v) => v.pointer
+            && v.start < v.end
+            && v.end <= image.len()
+            && v.start == view.header + address
+            && v.bits == address,
+        None => true,
+    };
 
 /// Check every scalar or pointer load against its indexed descriptor.
-pub fn bindings(image: &[u8], used: usize, view: &View) -> bool;
+pub fn bindings(image: &[u8], used: usize, view: &View) -> bool
+    ensures result
+        ==> used <= image.len()
+            && view.header + view.first <= used
+            && (used - view.header - view.first) % 4 == 0;
 
 /// Return whether every executable byte has an assigned baseline opcode after reference binding.
-pub fn assigned(image: &[u8], used: usize, view: &View) -> bool;
+pub fn assigned(image: &[u8], used: usize, view: &View) -> bool
+    ensures result
+        ==> used <= image.len()
+            && view.header + view.first <= used
+            && (used - view.header - view.first) % 4 == 0;
 
 /// Install the strict typed literal stage following an authenticated, decoded CNTR section.
 pub fn contract(
@@ -54,4 +111,52 @@ pub fn contract(
     after_interface: usize,
     cycles: u64,
     out: &mut View,
-) -> LiteralStatus;
+) -> LiteralStatus
+    ensures (used > image.len() || used < 48) ==> result == LiteralStatus::InvalidHeader
+    ensures result != LiteralStatus::Checked ==> out == old(out)
+    ensures result == LiteralStatus::Checked
+        ==> laid_out(out, image.len(), used as int)
+            && out.directory == after_interface
+            && out.cycles == cycles;
+
+const EMPTY_VIEW: View = View { header: 0, directory: 0, first: 0, end: 17, count: 0, cycles: 0 };
+// An encoded baseline header and one HALT word.
+pub const HALTING: [u8; 53] = [
+    73u8, 86, 77, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 117, 49, 180, 93, 217, 215, 154, 171, 195, 160, 246, 74, 179, 10, 5,
+    58, 248, 71, 223, 226, 72, 7, 140, 255, 131, 154, 178, 225, 78, 50, 97,
+    167, 0, 0, 0, 73,
+];
+pub const HALTING_VIEW: View = View { header: 49, directory: 49, first: 0, end: 49, count: 0, cycles: 0 };
+// Two descriptors: a four-byte pointer cell at 32 and an eight-byte scalar cell at 36.
+const TABLE: [u8; 44] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    32, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 1,
+    9, 9, 9, 9, 5, 0, 0, 0, 0, 0, 0, 0,
+];
+const TABLE_VIEW: View = View { header: 0, directory: 0, first: 44, end: 44, count: 2, cycles: 0 };
+const POINTER_CELL: Literal = Literal { pointer: true, bits: 32, start: 32, end: 36 };
+const SCALAR_CELL: Literal = Literal { pointer: false, bits: 5, start: 36, end: 44 };
+
+example segment(HALTING_VIEW) == Segment { header: 49, first: 0, cycles: 0 };
+example segment(HALTING_VIEW) != Segment { header: 0, first: 0, cycles: 0 };
+example raw(17) == EMPTY_VIEW;
+example raw(17) != HALTING_VIEW;
+// A truncated image preserves the coordinates it was given.
+example inspect([0u8; 24], 24, EMPTY_VIEW => EMPTY_VIEW) == LiteralStatus::InvalidHeader;
+example inspect([0u8; 24], 24, EMPTY_VIEW => EMPTY_VIEW) != LiteralStatus::Checked;
+example inspect(HALTING, 53, EMPTY_VIEW => HALTING_VIEW) == LiteralStatus::Checked;
+example contract(HALTING, 53, 49, 0, EMPTY_VIEW => HALTING_VIEW) == LiteralStatus::Checked;
+example contract([0u8; 24], 24, 49, 0, EMPTY_VIEW => EMPTY_VIEW) != LiteralStatus::Checked;
+example entry([0u8; 24], EMPTY_VIEW, 0) == None;
+example entry([0u8; 24], EMPTY_VIEW, 0) != Some(POINTER_CELL);
+example entry(TABLE, TABLE_VIEW, 0) == Some(POINTER_CELL);
+example entry(TABLE, TABLE_VIEW, 1) == Some(SCALAR_CELL);
+example pointer([0u8; 24], EMPTY_VIEW, 1) == None;
+example pointer([0u8; 24], EMPTY_VIEW, 1) != Some(POINTER_CELL);
+example pointer(TABLE, TABLE_VIEW, 32) == Some(POINTER_CELL);
+example pointer(TABLE, TABLE_VIEW, 36) == None;
+example bindings(HALTING, 53, HALTING_VIEW) == true;
+example bindings(HALTING, 54, HALTING_VIEW) != true;
+example assigned(HALTING, 53, HALTING_VIEW) == true;
+example assigned(HALTING, 54, HALTING_VIEW) != true;

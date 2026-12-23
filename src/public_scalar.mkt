@@ -1,20 +1,32 @@
-pub fn operands(word: u32) -> Option<Operands> {
-    let op = (word >> 24) as u8;
-    let left = ((word >> 14) & 31) as usize;
-    if (op >= 1 && op <= 10)
+fn reads_two(op: u8) -> bool
+    ensures result == binary_opcode(op)
+{
+    (op >= 1 && op <= 10)
         || (op >= 14 && op <= 19)
         || op == 24
         || op == 25
         || op == 30
-        || op == 31 {
-        return Some(Operands { left: left, right: ((word >> 9) & 31) as usize, binary: true });
-    }
-    if op == 12
+        || op == 31
+}
+
+fn reads_one(op: u8) -> bool
+    ensures result == unary_opcode(op)
+{
+    op == 12
         || op == 13
         || (op >= 26 && op <= 28)
         || (op >= 32 && op <= 35)
         || op == 37
-        || op == 38 {
+        || op == 38
+}
+
+pub fn operands(word: u32) -> Option<Operands> {
+    let op = (word >> 24) as u8;
+    let left = ((word >> 14) & 31) as usize;
+    if reads_two(op) {
+        return Some(Operands { left: left, right: ((word >> 9) & 31) as usize, binary: true });
+    }
+    if reads_one(op) {
         return Some(Operands { left: left, right: 0, binary: false });
     }
     None
@@ -31,32 +43,65 @@ fn mul_high(x: u64, y: u64) -> u64 {
     b * d + (carry >> 32) + (middle >> 32)
 }
 
-fn rotate(x: u64, n: u32) -> u64 {
+fn rotate(x: u64, n: u32) -> u64
+    requires n < 64
+    ensures result == rotated(x, n)
+{
     (x <<% n) | (x >> ((64 - n) & 63))
 }
 
-fn count_bits(x: u64, op: u8) -> u64 {
+fn count_ones(x: u64) -> u64
+    ensures result <= 64 && result as int == ones(x, 64)
+{
     let mut count: u64 = 0;
     let mut i: u32 = 0;
     while i < 64
+        invariant i <= 64 && count <= i as u64
+        invariant count as int == ones(x, i as int)
         decreases 64 - i
     {
-        let pos = if op == 27 { 63 - i } else { i };
-        let bit = (x >> pos) & 1;
-        if op == 26 {
-            count += bit;
-        } else {
-            if bit != 0 {
-                return count;
-            }
-            count += 1;
-        }
+        count += (x >> i) & 1;
         i += 1;
     }
     count
 }
 
-fn value(op: u8, imm: u64, x: u64, y: u64) -> u64 {
+fn bit_at(x: u64, top: bool, i: u32) -> u64
+    requires i < 64
+    ensures result == tested(x, top, i as int)
+{
+    let pos = if top { 63 - i } else { i };
+    (x >> pos) & 1
+}
+
+// The number of zero bits before the first set bit, from the top or from the bottom.
+fn zero_run(x: u64, top: bool) -> u64
+    ensures leading_run(x, top, result as int)
+{
+    let mut i: u32 = 0;
+    while i < 64
+        invariant i <= 64
+        invariant forall |j in 0..i| tested(x, top, j) == 0
+        decreases 64 - i
+    {
+        if bit_at(x, top, i) != 0 {
+            return i as u64;
+        }
+        i += 1;
+    }
+    64
+}
+
+fn count_bits(x: u64, op: u8) -> u64
+    ensures op == 26 ==> result as int == ones(x, 64)
+    ensures op != 26 ==> leading_run(x, op == 27, result as int)
+{
+    if op == 26 { count_ones(x) } else { zero_run(x, op == 27) }
+}
+
+fn value(op: u8, imm: u64, x: u64, y: u64) -> u64
+    ensures computed(op, imm, x, y, result)
+{
     let shift = (y & 63) as u32;
     let signed_x = x as% i64;
     let signed_y = y as% i64;
@@ -99,10 +144,29 @@ fn value(op: u8, imm: u64, x: u64, y: u64) -> u64 {
 }
 
 pub fn calculate(op: u8, x: u64, y: u64, immediate: u64) -> Option<u64> {
-    match operands((op as u32) <<% 24) {
-        Some(_) => Some(value(op, immediate, x, y)),
-        None => None,
+    if reads_two(op) || reads_one(op) { Some(value(op, immediate, x, y)) } else { None }
+}
+
+fn source(registers: &[u64; 32], index: usize) -> u64
+    requires index < 32
+    ensures result == held(registers, index)
+{
+    if index == 0 { 0 } else { registers[index] }
+}
+
+// Write one destination, keeping r0 zero.
+fn publish(registers: &mut [u64; 32], dest: usize, value: u64)
+    requires dest < 32
+    ensures registers[0] == 0
+    ensures dest != 0 ==> registers[dest as int] == value
+    ensures forall |i in 1..32| i != dest ==> registers[i] == old(registers)[i]
+{
+    if dest != 0 {
+        registers[dest] = value;
+        registers[0] = 0;
+        return;
     }
+    registers[0] = 0;
 }
 
 pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool {
@@ -112,36 +176,19 @@ pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool {
             return false;
         }
     };
-    let x = if sources.left == 0 { 0 } else { registers[sources.left] };
-    let y = if sources.binary && sources.right != 0 { registers[sources.right] } else { 0u64 };
+    let x = source(&registers, sources.left);
+    let y = if sources.binary { source(&registers, sources.right) } else { 0u64 };
     let imm = (((word & 0x3fff) as u64 <<% 50) as% i64 >> 50) as% u64;
     let output = value((word >> 24) as u8, imm, x, y);
     let dest = ((word >> 19) & 31) as usize;
-    if dest != 0 {
-        registers[dest] = output;
-    }
-    registers[0] = 0;
+    publish(&mut registers, dest, output);
     true
 }
 
-#[test]
-fn scalar_word_preserves_aliases_and_refuses_unsupported_operations() {
-    let mut regs = [0u64; 32];
-    regs[1] = u64::MAX;
-    regs[2] = 2;
-    let used = apply(0x01084400, &mut regs);
-    assert used && regs[1] == 1;
-    let refused = apply(0xff000000, &mut regs);
-    let r0 = apply(0x01004400, &mut regs);
-    assert !refused && r0 && regs[0] == 0 && regs[1] == 1;
-    let high = mul_high(u64::MAX, u64::MAX);
-    let rotated = rotate(1, 63);
-    let leading = count_bits(1, 27);
-    let trailing = count_bits(0, 28);
-    let ones = count_bits(u64::MAX, 26);
-    assert high == u64::MAX - 1
-        && rotated == 0x8000000000000000u64
-        && leading == 63
-        && trailing == 64
-        && ones == 64;
-}
+example mul_high(u64::MAX, u64::MAX) == 18446744073709551614;
+example rotate(1, 63) == 0x8000000000000000u64;
+example rotate(1, 63) != 1;
+example count_bits(1, 27) == 63;
+example count_bits(0, 28) == 64;
+example count_bits(u64::MAX, 26) == 64;
+example count_bits(1, 27) != 62;

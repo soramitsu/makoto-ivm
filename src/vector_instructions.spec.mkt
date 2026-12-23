@@ -6,8 +6,22 @@ pub enum VectorFault {
     RegisterOutOfBounds,
     InvalidVectorLength,
 }
+
+/// The register-vector opcodes: ALU, SETVL, the PAR markers and the AES rounds.
+pub spec fn vector_opcode(op: u8) -> bool {
+    0x70 <= op <= 0x78 || op == 0x84 || op == 0x85
+}
+
+/// Byte i of the little-endian register pair at r[at], r[at + 1]. Register zero reads as zero.
+spec fn pair_byte(regs: [u64; 256], at: int, i: int) -> u8
+    requires 0 <= at < 255 && 0 <= i < 16
+{
+    if at + i / 8 == 0 { 0 } else { ((regs[at + i / 8] >> ((i % 8 * 8) as u32)) & 255) as u8 }
+}
+
 /// Recognize baseline register-vector ALU, SETVL, PAR markers, and AES round opcodes.
-pub fn handles(op: u8) -> bool;
+pub fn handles(op: u8) -> bool
+    ensures result == vector_opcode(op);
 /// Apply one decoded instruction to public registers and the invocation's current logical
 /// vector length. The owner charges using the old length and advances PC/cycles on success.
 /// On an invalid length, the dispatcher reports the SETVL immediate or the existing VADD64 width.
@@ -16,4 +30,30 @@ pub fn apply(
     enabled: bool,
     length: &mut usize,
     registers: &mut [u64; 256],
-) -> VectorFault;
+) -> VectorFault
+    ensures (result == VectorFault::Unsupported) == !vector_opcode((word >> 24) as u8)
+    ensures vector_opcode((word >> 24) as u8)
+        ==> (result == VectorFault::Disabled)
+            == (!enabled && (word >> 24) as u8 != 0x77 && (word >> 24) as u8 != 0x78)
+    ensures result != VectorFault::Clear || (word >> 24) as u8 == 0x77 || (word >> 24) as u8 == 0x78
+        ==> length == old(length) && registers == old(registers)
+    ensures (word >> 24) as u8 == 0x76 && enabled
+        ==> (result == VectorFault::Clear) == (word & 255 <= 64) && registers == old(registers)
+    ensures (word >> 24) as u8 == 0x76 && result == VectorFault::Clear
+        ==> length == (if word & 255 == 0 { 1usize } else { (word & 255) as usize })
+    ensures (word >> 24) as u8 != 0x76 ==> length == old(length)
+    ensures registers[0] == old(registers)[0];
+
+spec fn marked() -> [u64; 256] {
+    [0u64; 256].update(33, 9)
+}
+
+example handles(0x84) == true;
+example handles(0x80) != true;
+// Unsupported words leave the registers and the vector length alone.
+example apply(0x80010101, false, 3 => 3, marked() => marked()) == VectorFault::Unsupported;
+example apply(0x70000101, false, 1 => 1, marked() => marked()) == VectorFault::Disabled;
+example apply(0x70000101, true, 1 => 1, marked() => marked().update(32, 18)) == VectorFault::Clear;
+example apply(0x76000040, true, 3 => 64, marked() => marked()) == VectorFault::Clear;
+example apply(0x76000041, true, 3 => 3, marked() => marked()) == VectorFault::InvalidVectorLength;
+example apply(0x80010101, false, 3 => 3, marked() => marked()) != VectorFault::Clear;

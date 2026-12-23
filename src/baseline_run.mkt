@@ -1,3 +1,5 @@
+use baseline_host::Effect;
+use baseline_image::Segment;
 use vector_instructions::VectorFault;
 use crypto_instructions::Outcome;
 pub fn start(gas: u64) -> Machine {
@@ -12,11 +14,17 @@ pub fn start(gas: u64) -> Machine {
     }
 }
 
-fn reg(m: &Machine, index: usize) -> u64 {
+fn reg(m: &Machine, index: usize) -> u64
+    requires index < 256
+    ensures result == (if index == 0 { 0u64 } else { m.registers[index as int] })
+{
     if index == 0 { 0 } else { m.registers[index] }
 }
 
-fn store(m: &mut Machine, index: usize, value: u64) {
+fn store(m: &mut Machine, index: usize, value: u64)
+    requires index < 256
+    ensures m == stored(old(m), index, value)
+{
     if index != 0 {
         m.registers[index] = value;
     }
@@ -43,11 +51,13 @@ fn sqrt(x: u64) -> u64 {
     let mut value: u64 = 0;
     let mut bits: u32 = 32;
     while bits > 0
+        invariant bits <= 32
         decreases bits
     {
         bits -= 1;
         let candidate = value | (1u64 <<% bits);
-        if candidate <= x / candidate {
+        // The candidate always has the probed bit set.
+        if candidate != 0 && candidate <= x / candidate {
             value = candidate;
         }
     }
@@ -154,6 +164,16 @@ pub fn run(
     )
 }
 
+// An accepted layout whose resident windows fit in the supplied bytes.
+fn backed(space: &Layout, bytes: usize) -> bool
+    ensures result == (accepted(space) && resident_bytes(space) <= bytes)
+{
+    match baseline_memory::backing_size(&space) {
+        Some(n) => n <= bytes,
+        None => false,
+    }
+}
+
 pub fn run_with_memory(
     code: &[u8],
     used: usize,
@@ -163,10 +183,7 @@ pub fn run_with_memory(
     max_cycles: u64,
     step_limit: usize,
 ) -> Stop {
-    let good = match baseline_memory::backing_size(&space) {
-        Some(n) => n <= backing.len(),
-        None => false,
-    };
+    let good = backed(&space, backing.len());
     if !good || used > 1048576 {
         space.fault = Fault::InvalidLayout;
         space.fault_address = 0;
@@ -192,12 +209,17 @@ pub fn run_with_memory(
     )
 }
 
-fn standalone_calls(code: &[u8], used: usize, first: usize) -> Stop {
+fn standalone_calls(code: &[u8], used: usize, first: usize) -> Stop
+    ensures !static_extent(code.len(), used as int, first as int) ==> result == Stop::FetchFault
+    ensures result != Stop::Halted
+{
     if first > used || used > code.len() || used - first > 1048576 || (used - first) % 4 != 0 {
         return Stop::FetchFault;
     }
     let mut at: usize = first;
     while at < used
+        invariant first <= at && at <= used && used <= code.len()
+        invariant (used - at) % 4 == 0
         decreases used - at
     {
         let op = code[at + 3];
@@ -233,10 +255,7 @@ pub fn run_with_host(
     if admitted != Stop::SliceComplete {
         return admitted;
     }
-    let fits = match baseline_memory::backing_size(&space) {
-        Some(n) => n <= backing.len(),
-        None => false,
-    };
+    let fits = backed(&space, backing.len());
     if !fits || !baseline_host::ready(&host, &space, &published) {
         host.fault = Failure::Workspace;
         return Stop::HostFault;
@@ -292,10 +311,7 @@ pub fn run_image(
     if !baseline_image::assigned(&image, used, &view) {
         return ImageRun { loaded: false, literal: literal, stop: Stop::InvalidOpcode };
     }
-    let fits = match baseline_memory::backing_size(&space) {
-        Some(n) => n <= backing.len(),
-        None => false,
-    };
+    let fits = backed(&space, backing.len());
     if !fits || !baseline_host::ready(&host, &space, &published) {
         host.fault = Failure::Workspace;
         return ImageRun { loaded: true, literal: literal, stop: Stop::HostFault };
@@ -354,6 +370,559 @@ pub fn admitted_step(
     )
 }
 
+// Move one completed instruction to its successor.
+fn retire(machine: &mut Machine, cycles: u64)
+    ensures machine == advanced(
+        old(machine),
+        old(machine).pc +% 4,
+        old(machine).gas,
+        old(machine).cycles +% cycles,
+        old(machine).halted,
+    )
+{
+    machine.pc = machine.pc +% 4;
+    machine.cycles = machine.cycles +% cycles;
+}
+
+// Publish r10 if the call returned a value, and move to the next instruction. The Int
+// constructors also clear r11.
+fn complete_call(machine: &mut Machine, number: u32, change: Effect)
+    ensures machine.gas == old(machine).gas
+{
+    if change.write_register {
+        store(&mut machine, 10, change.value);
+        if baseline_host::int_constructor(number) {
+            store(&mut machine, 11, 0);
+        }
+    }
+    retire(&mut machine, 1);
+}
+
+// The operation of one admitted host call on the public argument registers.
+fn host_operation(
+    view: &View,
+    code: &[u8],
+    number: u32,
+    budget: u64,
+    machine: &Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+) -> Effect
+    ensures funded(result, budget)
+{
+    let argument = reg(&machine, 10);
+    if value_syscall::handles(number) {
+        let value = baseline_host::value_call(
+            number,
+            argument,
+            reg(&machine, 11),
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &code,
+            &view,
+        );
+        value
+    } else if baseline_host::handles_sm4_aead(number) {
+        let args = [
+            argument,
+            reg(&machine, 11),
+            reg(&machine, 12),
+            reg(&machine, 13),
+            reg(&machine, 14),
+        ];
+        baseline_host::sm4_aead_call(
+            number,
+            args,
+            budget,
+            &mut host,
+            &space,
+            &mut backing,
+            &code,
+            &view,
+        )
+    } else if number == signature_syscall::NUMBER {
+        let args = [argument, reg(&machine, 11), reg(&machine, 12), reg(&machine, 13)];
+        let verified = baseline_host::signature(
+            args,
+            budget,
+            &mut host,
+            &space,
+            &backing,
+            &code,
+            &view,
+        );
+        verified
+    } else {
+        let invoked = baseline_host::invoke_image(
+            number,
+            argument,
+            budget,
+            &mut host,
+            &mut space,
+            &mut backing,
+            &mut published,
+            &code,
+            &view,
+        );
+        invoked
+    }
+}
+
+// Price one SCALL or SYSTEM word, run its host operation and publish its result register.
+fn system_call(
+    view: &View,
+    code: &[u8],
+    word: u32,
+    op: u8,
+    price: u64,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+    host: &mut State,
+    published: &mut [u8],
+    host_enabled: bool,
+    deployed_entry: bool,
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures result != Stop::Halted
+{
+    if machine.gas < price {
+        return Stop::OutOfGas;
+    }
+    let number = if op == 96 { word & 255 } else { word & 0xffffff };
+    let deployed_identity = deployed_entry && baseline_host::has_contract_address(&host)
+        && baseline_host::identity_sysvar(number) && baseline_surface::allows(number, true);
+    if !baseline_surface::allows(number, false) && !deployed_identity {
+        machine.gas -= price;
+        if baseline_surface::allows(number, true) {
+            return Stop::GenericSyscallNotAllowed;
+        }
+        return Stop::UnknownSyscall;
+    }
+    if !host_enabled
+        || (number != signature_syscall::NUMBER
+            && !deployed_identity
+            && number != baseline_host::SYSVAR_CHAIN_ID
+            && !baseline_host::int_constructor(number)
+            && !baseline_host::handles_sm4_aead(number)
+            && !value_syscall::handles(number)
+            && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
+            && !baseline_host::handles(number)
+            && !digest_syscall::handles(number)) {
+        return Stop::ExternalInstruction;
+    }
+    let change = host_operation(
+        &view,
+        &code,
+        number,
+        machine.gas - price,
+        &machine,
+        &mut space,
+        &mut backing,
+        &mut host,
+        &mut published,
+    );
+    if host.fault == Failure::Workspace {
+        return Stop::HostFault;
+    }
+    machine.gas -= price;
+    machine.gas -= change.charge;
+    if host.fault == Failure::OutOfGas {
+        return Stop::OutOfGas;
+    }
+    if host.fault != Failure::Clear {
+        return Stop::HostFault;
+    }
+    complete_call(&mut machine, number, change);
+    Stop::SliceComplete
+}
+
+// A direct signature instruction. Its opcode price is already debited and is returned
+// when the workspace has to be completed first.
+fn signature_step(
+    view: &View,
+    code: &[u8],
+    word: u32,
+    signing: u64,
+    price: u64,
+    machine: &mut Machine,
+    space: &Layout,
+    backing: &[u8],
+    host: &mut State,
+) -> Stop
+    requires machine.gas + price <= 18446744073709551615
+    ensures machine.gas <= old(machine).gas + price
+    ensures result != Stop::Halted
+{
+    let rd = ((word >> 16) & 255) as usize;
+    let rs = ((word >> 8) & 255) as usize;
+    let rt = (word & 255) as usize;
+    let args = [reg(&machine, rs), reg(&machine, rt), reg(&machine, rd)];
+    let change = baseline_host::signature_opcode(
+        signing,
+        args,
+        machine.gas,
+        &mut host,
+        &space,
+        &backing,
+        &code,
+        &view,
+    );
+    if host.fault == Failure::Workspace {
+        machine.gas += price;
+        return Stop::HostFault;
+    }
+    if host.fault == Failure::OutOfGas {
+        return Stop::OutOfGas;
+    }
+    machine.gas -= change.charge;
+    store(&mut machine, rd, change.value);
+    retire(&mut machine, 1);
+    Stop::SliceComplete
+}
+
+fn vector_step(word: u32, op: u8, machine: &mut Machine, space: &Layout) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures result != Stop::Halted
+{
+    let rt = (word & 255) as usize;
+    let mut length = machine.vector_length;
+    let status = vector_instructions::apply(
+        word,
+        space.vector_enabled,
+        &mut length,
+        &mut machine.registers,
+    );
+    if status == VectorFault::Disabled {
+        return Stop::VectorDisabled;
+    }
+    if status == VectorFault::RegisterOutOfBounds {
+        return Stop::RegisterOutOfBounds;
+    }
+    if status == VectorFault::InvalidVectorLength {
+        machine.fault_vector_length = if op == 0x76 { rt } else { length };
+        return Stop::InvalidVectorLength;
+    }
+    if status != VectorFault::Clear {
+        return Stop::InvalidOpcode;
+    }
+    machine.vector_length = length;
+    retire(&mut machine, 1);
+    Stop::SliceComplete
+}
+
+fn hash_step(
+    code: &[u8],
+    used: usize,
+    header: usize,
+    word: u32,
+    price: u64,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+) -> Stop
+    requires machine.gas + price <= 18446744073709551615
+    ensures machine.gas <= old(machine).gas + price
+    ensures result != Stop::Halted
+{
+    let length = machine.vector_length;
+    let status = crypto_instructions::apply(
+        word,
+        length,
+        &mut machine.registers,
+        &mut space,
+        &mut backing,
+        &code,
+        used,
+        header,
+    );
+    if status == Outcome::Disabled {
+        return Stop::VectorDisabled;
+    }
+    if status == Outcome::RegisterBounds {
+        return Stop::RegisterOutOfBounds;
+    }
+    if status == Outcome::Memory {
+        if space.fault == Fault::BackingUnavailable {
+            machine.gas += price;
+        }
+        return Stop::MemoryFault;
+    }
+    if status != Outcome::Done {
+        return Stop::InvalidOpcode;
+    }
+    retire(&mut machine, 1);
+    Stop::SliceComplete
+}
+
+fn literal_step(view: &View, code: &[u8], word: u32, op: u8, machine: &mut Machine) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures result != Stop::Halted
+{
+    let rd = ((word >> 16) & 255) as usize;
+    let index = (word & 65535) as usize;
+    let cell = match baseline_image::entry(&code, &view, index) {
+        Some(v) => v,
+        None => {
+            return Stop::FetchFault;
+        }
+    };
+    if cell.pointer != (op == 52) {
+        return Stop::FetchFault;
+    }
+    store(&mut machine, rd, cell.bits);
+    retire(&mut machine, 1);
+    Stop::SliceComplete
+}
+
+fn memory_step(
+    code: &[u8],
+    used: usize,
+    header: usize,
+    word: u32,
+    op: u8,
+    price: u64,
+    machine: &mut Machine,
+    space: &mut Layout,
+    backing: &mut [u8],
+) -> Stop
+    requires machine.gas + price <= 18446744073709551615
+    ensures machine.gas <= old(machine).gas + price
+    ensures result != Stop::Halted
+{
+    let rd = ((word >> 16) & 255) as usize;
+    let rs = ((word >> 8) & 255) as usize;
+    let rt = (word & 255) as usize;
+    let imm = ((word as% u8) as% i8 as i64) as% u64;
+    let write = (op & 1) != 0;
+    let base = reg(&machine, if write { rd } else { rs });
+    let addr = if op < 50 { base +% imm } else { base };
+    let low = reg(&machine, rs);
+    let high = reg(&machine, rt);
+    let pair = baseline_memory::transfer_image(
+        &mut space,
+        &mut backing,
+        &code,
+        used,
+        header,
+        op,
+        addr,
+        low,
+        high,
+    );
+    if space.fault == Fault::BackingUnavailable {
+        machine.gas += price;
+        return Stop::MemoryFault;
+    }
+    if space.fault != Fault::Clear {
+        return Stop::MemoryFault;
+    }
+    if !write {
+        store(&mut machine, rd, pair.low);
+        if op == 50 {
+            store(&mut machine, rt, pair.high);
+        }
+    }
+    retire(&mut machine, 1);
+    Stop::SliceComplete
+}
+
+fn arithmetic_step(word: u32, op: u8, machine: &mut Machine) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures result != Stop::Halted
+{
+    let rd = ((word >> 16) & 255) as usize;
+    let rs = ((word >> 8) & 255) as usize;
+    let rt = (word & 255) as usize;
+    let imm = ((word as% u8) as% i8 as i64) as% u64;
+    let x = reg(&machine, rs);
+    let y = reg(&machine, rt);
+    let previous = reg(&machine, rd);
+    let output = match scalar(op, x, y, previous, imm) {
+        Some(v) => v,
+        None => {
+            return Stop::ArithmeticTrap;
+        }
+    };
+    store(&mut machine, rd, output);
+    let mut cycles: u64 = 1;
+    if op == 29 {
+        cycles = 6;
+    }
+    if op == 40 || op == 41 {
+        cycles = 12;
+    }
+    if op == 42 {
+        cycles = 3;
+    }
+    retire(&mut machine, cycles);
+    Stop::SliceComplete
+}
+
+// Branches, calls, HALT and the gas query always complete.
+fn control_step(word: u32, op: u8, machine: &mut Machine)
+    ensures machine.gas == old(machine).gas
+{
+    let rd = ((word >> 16) & 255) as usize;
+    let rs = ((word >> 8) & 255) as usize;
+    let imm = ((word as% u8) as% i8 as i64) as% u64;
+    let pc = machine.pc;
+    let next = pc +% 4;
+    let mut target = next;
+    if op >= 64 && op <= 69 {
+        let a = reg(&machine, rd);
+        let b = reg(&machine, rs);
+        if taken(op, a, b) {
+            target = pc +% (imm *% 4);
+        }
+    } else {
+        if op == 70 {
+            let offset = ((word as% u16) as% i16 as i64) as% u64;
+            target = pc +% (offset *% 4);
+            store(&mut machine, rd, next);
+        }
+        if op == 71 {
+            target = reg(&machine, rd);
+        }
+        if op == 72 {
+            let base = reg(&machine, rs);
+            target = (base +% imm) & !3u64;
+            store(&mut machine, rd, next);
+        }
+        if op == 73 {
+            machine.halted = true;
+        }
+        if op == 74 || op == 75 {
+            let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
+            target = pc +% (offset *% 4);
+            if op == 75 { store(&mut machine, 1, next); }
+        }
+        if op == 97 {
+            let gas = machine.gas;
+            store(&mut machine, rd, gas);
+        }
+    }
+    machine.pc = target;
+    machine.cycles = machine.cycles +% 1;
+}
+
+// Execute at most one instruction. SliceComplete means that it completed.
+fn step(
+    view: &View,
+    region: Segment,
+    code: &[u8],
+    used: usize,
+    machine: &mut Machine,
+    max_cycles: u64,
+    space: &mut Layout,
+    backing: &mut [u8],
+    memory_enabled: bool,
+    host: &mut State,
+    published: &mut [u8],
+    host_enabled: bool,
+    deployed_entry: bool,
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures old(machine).halted ==> machine == old(machine)
+    ensures (result == Stop::Halted) == old(machine).halted
+{
+    if machine.halted {
+        return Stop::Halted;
+    }
+    if machine.pc == used as u64 {
+        return Stop::MissingHalt;
+    }
+    if max_cycles != 0 && machine.cycles >= max_cycles {
+        return Stop::CycleLimit;
+    }
+    if machine.pc < region.first as u64 {
+        return Stop::FetchFault;
+    }
+    let fetched = instruction_fetch::read_segment(
+        &code,
+        used,
+        region.header,
+        region.first,
+        machine.pc,
+    );
+    if !fetched.valid {
+        return Stop::FetchFault;
+    }
+    let word = fetched.word;
+    let op = (word >> 24) as u8;
+    let price = match instruction_gas::cost(
+        Profile::BaselineAbiV1,
+        word,
+        machine.vector_length as u64,
+    ) {
+        Some(v) => v,
+        None => {
+            return Stop::InvalidOpcode;
+        }
+    };
+    if op == 96 || op == 98 {
+        return system_call(
+            &view,
+            &code,
+            word,
+            op,
+            price,
+            &mut machine,
+            &mut space,
+            &mut backing,
+            &mut host,
+            &mut published,
+            host_enabled,
+            deployed_entry,
+        );
+    }
+    let arithmetic = op >= 1 && op <= 42;
+    let control = op >= 64 && op <= 75;
+    let memory = memory_enabled && op >= 48 && op <= 51;
+    let literal = region.header != 0 && (op == 52 || op == 53);
+    let vector = vector_instructions::handles(op);
+    let hashing = memory_enabled && crypto_instructions::handles(op);
+    let signing = if memory_enabled { signature_syscall::instruction_scheme(op) } else { 0 };
+    if !arithmetic
+        && !control
+        && !memory
+        && !literal
+        && !vector
+        && !hashing
+        && signing == 0
+        && op != 97 {
+        return Stop::ExternalInstruction;
+    }
+    if machine.gas < price {
+        return Stop::OutOfGas;
+    }
+    machine.gas -= price;
+    if signing != 0 {
+        return signature_step(&view, &code, word, signing, price, &mut machine, &space, &backing, &mut host);
+    }
+    if vector {
+        return vector_step(word, op, &mut machine, &space);
+    }
+    if hashing {
+        return hash_step(&code, used, region.header, word, price, &mut machine, &mut space, &mut backing);
+    }
+    if literal {
+        return literal_step(&view, &code, word, op, &mut machine);
+    }
+    if memory {
+        return memory_step(&code, used, region.header, word, op, price, &mut machine, &mut space, &mut backing);
+    }
+    if arithmetic {
+        return arithmetic_step(word, op, &mut machine);
+    }
+    control_step(word, op, &mut machine);
+    Stop::SliceComplete
+}
+
 fn execute(
     view: &View,
     code: &[u8],
@@ -368,531 +937,48 @@ fn execute(
     published: &mut [u8],
     host_enabled: bool,
     deployed_entry: bool,
-) -> Stop {
+) -> Stop
+    ensures machine.gas <= old(machine).gas
+    ensures result == Stop::Halted ==> machine.halted
+    ensures result == Stop::SliceComplete ==> !machine.halted
+    ensures old(machine).halted
+        ==> machine == old(machine) && (result == Stop::Halted || result == Stop::FetchFault)
+    ensures step_limit == 0 ==> machine == old(machine)
+    ensures offset_of(view) + used > code.len() ==> result == Stop::FetchFault && machine == old(machine)
+    ensures offset_of(view) + used <= code.len() && step_limit == 0
+        ==> result == (if old(machine).halted { Stop::Halted } else { Stop::SliceComplete })
+{
     let region = baseline_image::segment(&view);
     if region.header > code.len() || used > code.len() - region.header {
         return Stop::FetchFault;
     }
     let mut left = step_limit;
     while left > 0
+        invariant left <= step_limit
+        invariant machine.gas <= old(machine).gas
+        invariant left == step_limit ==> machine == old(machine)
+        invariant old(machine).halted ==> left == step_limit
         decreases left
     {
-        if machine.halted {
-            return Stop::Halted;
-        }
-        if machine.pc == used as u64 {
-            return Stop::MissingHalt;
-        }
-        if max_cycles != 0 && machine.cycles >= max_cycles {
-            return Stop::CycleLimit;
-        }
-        if machine.pc < region.first as u64 {
-            return Stop::FetchFault;
-        }
-        let fetched = instruction_fetch::read_segment(
+        let stopped = step(
+            &view,
+            region,
             &code,
             used,
-            region.header,
-            region.first,
-            machine.pc,
+            &mut machine,
+            max_cycles,
+            &mut space,
+            &mut backing,
+            memory_enabled,
+            &mut host,
+            &mut published,
+            host_enabled,
+            deployed_entry,
         );
-        if !fetched.valid {
-            return Stop::FetchFault;
+        if stopped != Stop::SliceComplete {
+            return stopped;
         }
-        let word = fetched.word;
-        let op = (word >> 24) as u8;
-        let price = match instruction_gas::cost(
-            Profile::BaselineAbiV1,
-            word,
-            machine.vector_length as u64,
-        ) {
-            Some(v) => v,
-            None => {
-                return Stop::InvalidOpcode;
-            }
-        };
-        let arithmetic = op >= 1 && op <= 42;
-        let control = op >= 64 && op <= 75;
-        let syscall = op == 96 || op == 98;
-        if syscall {
-            if machine.gas < price {
-                return Stop::OutOfGas;
-            }
-            let number = if op == 96 { word & 255 } else { word & 0xffffff };
-            let deployed_identity = deployed_entry && baseline_host::has_contract_address(&host)
-                && baseline_host::identity_sysvar(number) && baseline_surface::allows(number, true);
-            if !baseline_surface::allows(number, false) && !deployed_identity {
-                machine.gas -= price;
-                if baseline_surface::allows(number, true) {
-                    return Stop::GenericSyscallNotAllowed;
-                }
-                return Stop::UnknownSyscall;
-            }
-            if !host_enabled
-                || (number != signature_syscall::NUMBER
-                    && !deployed_identity
-                    && number != baseline_host::SYSVAR_CHAIN_ID
-                    && !baseline_host::int_constructor(number)
-                    && !baseline_host::handles_sm4_aead(number)
-                    && !value_syscall::handles(number)
-                    && !baseline_host::handles_authority(number, baseline_host::has_authority(&host))
-                    && !baseline_host::handles(number)
-                    && !digest_syscall::handles(number)) {
-                return Stop::ExternalInstruction;
-            }
-            let argument = reg(&machine, 10);
-            let change = if value_syscall::handles(number) {
-                let value = baseline_host::value_call(
-                    number,
-                    argument,
-                    reg(&machine, 11),
-                    machine.gas - price,
-                    &mut host,
-                    &space,
-                    &mut backing,
-                    &code,
-                    &view,
-                );
-                value
-            } else if baseline_host::handles_sm4_aead(number) {
-                let args = [
-                    argument,
-                    reg(&machine, 11),
-                    reg(&machine, 12),
-                    reg(&machine, 13),
-                    reg(&machine, 14),
-                ];
-                baseline_host::sm4_aead_call(
-                    number,
-                    args,
-                    machine.gas - price,
-                    &mut host,
-                    &space,
-                    &mut backing,
-                    &code,
-                    &view,
-                )
-            } else if number == signature_syscall::NUMBER {
-                let args = [argument, reg(&machine, 11), reg(&machine, 12), reg(&machine, 13)];
-                let verified = baseline_host::signature(
-                    args,
-                    machine.gas - price,
-                    &mut host,
-                    &space,
-                    &backing,
-                    &code,
-                    &view,
-                );
-                verified
-            } else {
-                let invoked = baseline_host::invoke_image(
-                    number,
-                    argument,
-                    machine.gas - price,
-                    &mut host,
-                    &mut space,
-                    &mut backing,
-                    &mut published,
-                    &code,
-                    &view,
-                );
-                invoked
-            };
-            if host.fault == Failure::Workspace {
-                return Stop::HostFault;
-            }
-            machine.gas -= price;
-            machine.gas -= change.charge;
-            if host.fault == Failure::OutOfGas {
-                return Stop::OutOfGas;
-            }
-            if host.fault != Failure::Clear {
-                return Stop::HostFault;
-            }
-            if change.write_register {
-                store(&mut machine, 10, change.value);
-                if baseline_host::int_constructor(number) { store(&mut machine, 11, 0); }
-            }
-        }
-        let memory = memory_enabled && op >= 48 && op <= 51;
-        let literal = region.header != 0 && (op == 52 || op == 53);
-        let vector = vector_instructions::handles(op);
-        let hashing = memory_enabled && crypto_instructions::handles(op);
-        let signing = if memory_enabled { signature_syscall::instruction_scheme(op) } else { 0 };
-        if !arithmetic
-            && !control
-            && !memory
-            && !syscall
-            && !literal
-            && !vector
-            && !hashing
-            && signing == 0
-            && op != 97 {
-            return Stop::ExternalInstruction;
-        }
-        if !syscall {
-            if machine.gas < price {
-                return Stop::OutOfGas;
-            }
-            machine.gas -= price;
-        }
-        let rd = ((word >> 16) & 255) as usize;
-        let rs = ((word >> 8) & 255) as usize;
-        let rt = (word & 255) as usize;
-        let imm = ((word as% u8) as% i8 as i64) as% u64;
-        let pc = machine.pc;
-        let next = pc +% 4;
-        let mut target = next;
-        let mut cycles: u64 = 1;
-        if signing != 0 {
-            let args = [reg(&machine, rs), reg(&machine, rt), reg(&machine, rd)];
-            let change = baseline_host::signature_opcode(
-                signing,
-                args,
-                machine.gas,
-                &mut host,
-                &space,
-                &backing,
-                &code,
-                &view,
-            );
-            if host.fault == Failure::Workspace {
-                machine.gas += price;
-                return Stop::HostFault;
-            }
-            if host.fault == Failure::OutOfGas {
-                return Stop::OutOfGas;
-            }
-            machine.gas -= change.charge;
-            store(&mut machine, rd, change.value);
-        } else if vector {
-            let mut length = machine.vector_length;
-            let status = vector_instructions::apply(
-                word,
-                space.vector_enabled,
-                &mut length,
-                &mut machine.registers,
-            );
-            if status == VectorFault::Disabled {
-                return Stop::VectorDisabled;
-            }
-            if status == VectorFault::RegisterOutOfBounds {
-                return Stop::RegisterOutOfBounds;
-            }
-            if status == VectorFault::InvalidVectorLength {
-                machine.fault_vector_length = if op == 0x76 { rt } else { length };
-                return Stop::InvalidVectorLength;
-            }
-            if status != VectorFault::Clear {
-                return Stop::InvalidOpcode;
-            }
-            machine.vector_length = length;
-        } else if hashing {
-            let length = machine.vector_length;
-            let status = crypto_instructions::apply(
-                word,
-                length,
-                &mut machine.registers,
-                &mut space,
-                &mut backing,
-                &code,
-                used,
-                region.header,
-            );
-            if status == Outcome::Disabled {
-                return Stop::VectorDisabled;
-            }
-            if status == Outcome::RegisterBounds {
-                return Stop::RegisterOutOfBounds;
-            }
-            if status == Outcome::Memory {
-                if space.fault == Fault::BackingUnavailable {
-                    machine.gas += price;
-                }
-                return Stop::MemoryFault;
-            }
-            if status != Outcome::Done {
-                return Stop::InvalidOpcode;
-            }
-        } else if literal {
-            let index = (word & 65535) as usize;
-            let cell = match baseline_image::entry(&code, &view, index) {
-                Some(v) => v,
-                None => {
-                    return Stop::FetchFault;
-                }
-            };
-            if cell.pointer != (op == 52) {
-                return Stop::FetchFault;
-            }
-            store(&mut machine, rd, cell.bits);
-        } else if memory {
-            let write = (op & 1) != 0;
-            let base = reg(&machine, if write { rd } else { rs });
-            let addr = if op < 50 { base +% imm } else { base };
-            let low = reg(&machine, rs);
-            let high = reg(&machine, rt);
-            let pair = baseline_memory::transfer_image(
-                &mut space,
-                &mut backing,
-                &code,
-                used,
-                region.header,
-                op,
-                addr,
-                low,
-                high,
-            );
-            if space.fault == Fault::BackingUnavailable {
-                machine.gas += price;
-                return Stop::MemoryFault;
-            }
-            if space.fault != Fault::Clear {
-                return Stop::MemoryFault;
-            }
-            if !write {
-                store(&mut machine, rd, pair.low);
-                if op == 50 {
-                    store(&mut machine, rt, pair.high);
-                }
-            }
-        } else if arithmetic {
-            let x = reg(&machine, rs);
-            let y = reg(&machine, rt);
-            let previous = reg(&machine, rd);
-            let output = match scalar(op, x, y, previous, imm) {
-                Some(v) => v,
-                None => {
-                    return Stop::ArithmeticTrap;
-                }
-            };
-            store(&mut machine, rd, output);
-            if op == 29 {
-                cycles = 6;
-            }
-            if op == 40 || op == 41 {
-                cycles = 12;
-            }
-            if op == 42 {
-                cycles = 3;
-            }
-        } else {
-            if op >= 64 && op <= 69 {
-                let a = reg(&machine, rd);
-                let b = reg(&machine, rs);
-                if taken(op, a, b) {
-                    target = pc +% (imm *% 4);
-                }
-            } else {
-                if op == 70 {
-                    let offset = ((word as% u16) as% i16 as i64) as% u64;
-                    target = pc +% (offset *% 4);
-                    store(&mut machine, rd, next);
-                }
-                if op == 71 {
-                    target = reg(&machine, rd);
-                }
-                if op == 72 {
-                    let base = reg(&machine, rs);
-                    target = (base +% imm) & !3u64;
-                    store(&mut machine, rd, next);
-                }
-                if op == 73 {
-                    machine.halted = true;
-                }
-                if op == 74 || op == 75 {
-                    let offset = (((word <<% 8) as% i32 >> 8) as i64) as% u64;
-                    target = pc +% (offset *% 4);
-                    if op == 75 { store(&mut machine, 1, next); }
-                }
-                if op == 97 {
-                    let gas = machine.gas;
-                    store(&mut machine, rd, gas);
-                }
-            }
-        }
-        machine.pc = target;
-        machine.cycles = machine.cycles +% cycles;
         left -= 1;
     }
     if machine.halted { Stop::Halted } else { Stop::SliceComplete }
-}
-
-#[test]
-fn standalone_jals_publishes_the_link_only_after_the_instruction_is_funded() {
-    // JALS +2, HALT, JALR r0,r1,0.
-    let code = [2u8, 0, 0, 75, 0, 0, 0, 73, 0, 1, 0, 72];
-    let mut machine = start(1);
-    machine.registers[1] = 91;
-    let refused = run(&code, code.len(), &mut machine, 0, 1);
-    assert refused == Stop::OutOfGas && machine.pc == 0 && machine.cycles == 0
-        && machine.gas == 1 && machine.registers[1] == 91;
-    machine.gas = 6;
-    let called = run(&code, code.len(), &mut machine, 0, 1);
-    assert called == Stop::SliceComplete && machine.pc == 8 && machine.registers[1] == 4
-        && machine.gas == 4 && machine.cycles == 1;
-    let returned = run(&code, code.len(), &mut machine, 0, 1);
-    assert returned == Stop::SliceComplete && machine.pc == 4 && machine.registers[1] == 4;
-    let finished = run(&code, code.len(), &mut machine, 0, 1);
-    assert finished == Stop::Halted && machine.cycles == 3;
-}
-
-#[test]
-fn baseline_loop_resumes_at_an_instruction_boundary() {
-    let body = [3u8, 0, 200, 32, 1, 1, 1, 32, 255, 200, 1, 66, 0, 0, 0, 73];
-    let mut m = start(100);
-    let first = run(&body, body.len(), &mut m, 0, 2);
-    assert first == Stop::SliceComplete && m.pc == 8 && m.registers[1] == 1;
-    let final_step = run(&body, body.len(), &mut m, 0, 8);
-    assert final_step == Stop::Halted && m.pc == 16 && m.cycles == 8 && m.registers[1] == 3;
-}
-
-#[test]
-fn standalone_host_handoff_preserves_instruction_and_prices_unknown_syscalls() {
-    let alloc = [0u8, 0, 0, 96];
-    let denied = [0xf2u8, 0, 0, 96];
-    let absent = [0x2bu8, 2, 1, 98];
-    let mut m = start(20);
-    let delegated = run(&alloc, 4, &mut m, 0, 1);
-    assert delegated == Stop::ExternalInstruction && m.pc == 0 && m.gas == 20;
-    let refused = run(&denied, 4, &mut m, 0, 1);
-    assert refused == Stop::UnknownSyscall && m.pc == 0 && m.cycles == 0 && m.gas < 20;
-    let mut empty = start(0);
-    let exhaustion = run(&absent, 4, &mut empty, 0, 1);
-    assert exhaustion == Stop::OutOfGas && empty.cycles == 0;
-}
-
-#[test]
-fn standalone_invalid_and_external_words_leave_the_current_cut_intact() {
-    let invalid = [0xefu8, 0xbe, 0xbf, 0xff];
-    let indexed = [0u8, 0, 0, 0x34];
-    let mut m = start(12);
-    let bad = run(&invalid, 4, &mut m, 0, 1);
-    let memory = run(&indexed, 4, &mut m, 0, 1);
-    let unavailable = run(&indexed, 5, &mut m, 0, 1);
-    assert bad == Stop::InvalidOpcode
-        && memory == Stop::ExternalInstruction
-        && unavailable == Stop::FetchFault
-        && m.pc == 0
-        && m.gas == 12
-        && m.cycles == 0;
-}
-
-#[test]
-fn a_missing_window_resumes_with_the_same_pc_gas_and_output_cut() {
-    let words = [201u8, 2, 1, 51, 255, 1, 247, 50, 0, 0, 0, 73];
-    let mut space = baseline_memory::layout(100, 64, true);
-    baseline_memory::clear_windows(&mut space);
-    let mut bytes = [0u8; 16];
-    let mut m = start_with_memory(10, &space);
-    m.registers[1] = 0x210010;
-    m.registers[2] = 0x1122334455667788;
-    m.registers[201] = 0xaabbccddeeff0102;
-    let missing = run_with_memory(&words, 12, &mut m, &mut space, &mut bytes, 0, 3);
-    assert missing == Stop::MemoryFault
-        && space.fault == Fault::BackingUnavailable
-        && space.fault_address == 0x210010
-        && m.gas == 10
-        && m.pc == 0
-        && m.cycles == 0
-        && space.output_used == 0;
-    let mapped = baseline_memory::add_window(&mut space, 0x210010, 16);
-    let completed = run_with_memory(&words, 12, &mut m, &mut space, &mut bytes, 0, 3);
-    assert mapped
-        && completed == Stop::Halted
-        && m.gas == 0
-        && m.cycles == 3
-        && space.output_used == 32;
-    assert bytes[0] == 0x88
-        && bytes[15] == 0xaa
-        && m.registers[247] == m.registers[2]
-        && m.registers[255] == m.registers[201];
-}
-
-#[test]
-fn failed_wide_output_store_keeps_both_words_and_the_append_cursor() {
-    let words = [201u8, 2, 1, 51, 0, 0, 0, 73];
-    let mut space = baseline_memory::layout(100, 64, true);
-    baseline_memory::clear_windows(&mut space);
-    let mapped = baseline_memory::add_window(&mut space, 0x210000, 32);
-    let mut bytes = [0xa5u8; 32];
-    space.output_used = 24;
-    let mut m = start_with_memory(5, &space);
-    m.registers[1] = 0x210010;
-    let denied = run_with_memory(&words, 8, &mut m, &mut space, &mut bytes, 0, 2);
-    assert mapped
-        && denied == Stop::MemoryFault
-        && space.fault == Fault::WriteViolation
-        && space.fault_address == 0x210010;
-    assert bytes[16] == 0xa5
-        && bytes[31] == 0xa5
-        && space.output_used == 24
-        && m.gas == 0
-        && m.cycles == 0
-        && m.pc == 0;
-}
-
-#[test]
-fn stock_local_scall_leaves_the_previous_publication_visible_on_an_unfunded_retry() {
-    let code = [0u8, 2, 1, 49, 254, 0, 0, 96, 8, 2, 1, 49, 254, 0, 0, 96, 0, 0, 0, 73];
-    let mut space = baseline_memory::windowed_layout(100, 64, false);
-    let mapped = baseline_memory::add_window(&mut space, 0x210000, 16);
-    let mut backing = [0u8; 16];
-    let mut published = [0u8; 16];
-    let mut host = baseline_host::start(64);
-    let mut m = start_with_memory(41, &space);
-    m.registers[1] = 0x210000;
-    m.registers[2] = 17;
-    let outcome = run_with_host(
-        &code,
-        20,
-        &mut m,
-        &mut space,
-        &mut backing,
-        &mut host,
-        &mut published,
-        0,
-        8,
-    );
-    assert mapped && outcome == Stop::OutOfGas && m.pc == 12 && m.cycles == 3 && m.gas == 1;
-    let visible = baseline_host::output_used(&host);
-    assert visible == 8
-        && space.output_used == 16
-        && published[0] == 17
-        && published[8] == 0
-        && backing[8] == 17;
-}
-
-#[test]
-fn static_generic_authority_precedes_even_an_unreachable_host_call() {
-    let code = [254u8, 0, 0, 96, 0, 0, 0, 73, 0x31, 0, 1, 98];
-    let mut space = baseline_memory::windowed_layout(100, 0, false);
-    let mut h = baseline_host::start(0);
-    let mut b = [0u8; 1];
-    let mut p = [0x7fu8; 1];
-    let mut m = start_with_memory(21, &space);
-    let outcome = run_with_host(&code, 12, &mut m, &mut space, &mut b, &mut h, &mut p, 0, 8);
-    let visible = baseline_host::output_used(&h);
-    assert outcome == Stop::GenericSyscallNotAllowed
-        && m.gas == 21
-        && m.cycles == 0
-        && m.pc == 0
-        && visible == 0
-        && p[0] == 0x7f;
-}
-
-#[test]
-fn a_bound_host_cannot_expose_deployed_identity_to_a_generic_program() {
-    let address = b"irohac1qyqqqqqqqqqqqq96jalxmuk0hywkvcs4t7ukf67lgsnhyjgs8njdq";
-    let selector = b"run";
-    let code = [36u8, 0, 1, 98, 37, 0, 1, 98, 0, 0, 0, 73];
-    let mut host = baseline_host::start(0);
-    let valid = baseline_host::set_contract_address(&mut host, &address);
-    let bound = baseline_host::set_selected_entrypoint(&mut host, &selector, 3);
-    let mut space = baseline_memory::windowed_layout(200, 0, false);
-    let mut machine = start_with_memory(200, &space);
-    let mut backing = [0u8; 1];
-    let mut published = [0u8; 1];
-    let stopped = run_with_host(&code, code.len(), &mut machine, &mut space, &mut backing, &mut host, &mut published, 0, 8);
-    assert valid && bound && stopped == Stop::GenericSyscallNotAllowed && machine.gas == 200 && machine.pc == 0;
 }

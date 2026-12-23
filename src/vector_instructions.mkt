@@ -1,28 +1,43 @@
 pub fn handles(op: u8) -> bool {
     (op >= 0x70 && op <= 0x78) || op == 0x84 || op == 0x85
 }
-fn pair(regs: &[u64; 256], at: usize) -> [u8; 16] {
+fn pair_at(regs: &[u64; 256], at: usize, i: usize) -> u8
+    requires at < 255 && i < 16
+    ensures result == pair_byte(regs, at as int, i as int)
+{
+    let reg = at + i / 8;
+    if reg == 0 { 0 } else { ((regs[reg] >> ((i % 8 * 8) as u32)) & 255) as u8 }
+}
+fn pair(regs: &[u64; 256], at: usize) -> [u8; 16]
+    requires at < 255
+    ensures forall |i in 0..16| result[i] == pair_byte(regs, at as int, i)
+{
     let mut out = [0u8; 16];
     let mut i: usize = 0;
     while i < 16
+        invariant i <= 16
+        invariant forall |j in 0..i| out[j] == pair_byte(regs, at as int, j)
         decreases 16 - i
     {
-        let reg = at + i / 8;
-        if reg != 0 {
-            out[i] = ((regs[reg] >> ((i % 8 * 8) as u32)) & 255) as u8;
-        }
+        out[i] = pair_at(&regs, at, i);
         i += 1;
     }
     out
 }
-fn store_pair(regs: &mut [u64; 256], at: usize, data: &[u8; 16]) {
+fn store_pair(regs: &mut [u64; 256], at: usize, data: &[u8; 16])
+    requires at < 255
+    ensures forall |i in 0..256| i == 0 || i < at || i > at + 1 ==> regs[i] == old(regs)[i]
+{
     let mut half: usize = 0;
     while half < 2
+        invariant half <= 2
+        invariant forall |j in 0..256| j == 0 || j < at || j > at + 1 ==> regs[j] == old(regs)[j]
         decreases 2 - half
     {
         let mut value = 0u64;
         let mut i: usize = 0;
         while i < 8
+            invariant i <= 8
             decreases 8 - i
         {
             value |= (data[half * 8 + i] as u64) << ((i * 8) as u32);
@@ -34,6 +49,28 @@ fn store_pair(regs: &mut [u64; 256], at: usize, data: &[u8; 16]) {
         half += 1;
     }
 }
+// VADD64 joins two 32-bit lanes into each addend, lane 2k below lane 2k + 1.
+fn add_pairs(d: usize, a: usize, b: usize, pairs: usize, r: &mut [u64; 256])
+    requires 32 <= d && d <= 256 && a <= 256 && b <= 256 && pairs <= 32
+    requires d + 2 * pairs <= 256 && a + 2 * pairs <= 256 && b + 2 * pairs <= 256
+    ensures forall |j in 0..32| r[j] == old(r)[j]
+{
+    let mut k: usize = 0;
+    while k < pairs
+        invariant k <= pairs
+        invariant forall |j in 0..32| r[j] == old(r)[j]
+        decreases pairs - k
+    {
+        let i = 2 * k;
+        let x = r[a + i] as% u32;
+        let x64 = ((r[a + i + 1] & 0xffffffff) << 32) | (x as u64);
+        let y64 = ((r[b + i + 1] & 0xffffffff) << 32) | (r[b + i] & 0xffffffff);
+        let sum = x64 +% y64;
+        r[d + i] = sum & 0xffffffff;
+        r[d + i + 1] = sum >> 32;
+        k += 1;
+    }
+}
 fn vector_alu(
     op: u8,
     dest: usize,
@@ -41,7 +78,13 @@ fn vector_alu(
     rhs: usize,
     width: usize,
     r: &mut [u64; 256],
-) -> VectorFault {
+) -> VectorFault
+    requires dest <= 255 && lhs <= 255 && rhs <= 255
+    requires 1 <= width && width <= 64
+    ensures result != VectorFault::Unsupported && result != VectorFault::Disabled
+    ensures result != VectorFault::Clear ==> r == old(r)
+    ensures forall |j in 0..32| r[j] == old(r)[j]
+{
     let d = 32 + dest * width;
     let a = 32 + lhs * width;
     let b = 32 + rhs * width;
@@ -51,21 +94,20 @@ fn vector_alu(
     if op == 0x71 && width % 2 != 0 {
         return VectorFault::InvalidVectorLength;
     }
+    if op == 0x71 {
+        add_pairs(d, a, b, width / 2, &mut r);
+        return VectorFault::Clear;
+    }
     let mut i: usize = 0;
     while i < width
+        invariant i <= width
+        invariant forall |j in 0..32| r[j] == old(r)[j]
         decreases width - i
     {
         let x = r[a + i] as% u32;
         if op == 0x75 {
             let shift = (rhs & 31) as u32;
             r[d + i] = ((x <<% shift) | (x >> ((32 - shift) & 31))) as u64;
-        } else if op == 0x71 {
-            let x64 = ((r[a + i + 1] & 0xffffffff) << 32) | (x as u64);
-            let y64 = ((r[b + i + 1] & 0xffffffff) << 32) | (r[b + i] & 0xffffffff);
-            let sum = x64 +% y64;
-            r[d + i] = sum & 0xffffffff;
-            r[d + i + 1] = sum >> 32;
-            i += 1;
         } else {
             let y = r[b + i] as% u32;
             let value = match op {
@@ -113,14 +155,16 @@ pub fn apply(
         if dest == 255 || lhs == 255 || rhs == 255 {
             return VectorFault::RegisterOutOfBounds;
         }
-        let state = pair(&registers, lhs);
+        let mut state = pair(&registers, lhs);
         let key = pair(&registers, rhs);
-        let applied = if op == 0x85 {
-            aes_block::undo_cipher_round(&state, &key)
+        if op == 0x85 {
+            let undone = aes_block::undo_cipher_round_at(&mut state, 0, &key);
+            assert undone;
         } else {
-            aes_block::cipher_round(&state, &key)
-        };
-        store_pair(&mut registers, dest, &applied);
+            let rounded = aes_block::cipher_round_at(&mut state, 0, &key);
+            assert rounded;
+        }
+        store_pair(&mut registers, dest, &state);
         return VectorFault::Clear;
     }
     let mut effective = length;
@@ -132,16 +176,4 @@ pub fn apply(
     }
     let applied = vector_alu(op, dest, lhs, rhs, effective, &mut registers);
     applied
-}
-
-#[test]
-fn unsupported_words_preserve_vector_state() {
-    let mut regs = [0u64; 256];
-    regs[33] = 9;
-    let mut width: usize = 3;
-    let external = handles(0x80);
-    let aes = handles(0x84);
-    assert !external && aes;
-    let code = apply(0x80010101, false, &mut width, &mut regs);
-    assert code == VectorFault::Unsupported && regs[33] == 9 && width == 3;
 }

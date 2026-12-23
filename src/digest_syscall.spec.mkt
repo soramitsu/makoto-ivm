@@ -1,5 +1,55 @@
 use sha3::Algorithm;
+
+pub spec fn digest_number(number: u32) -> bool {
+    number == 0x90 || 0x96 <= number <= 0x9a
+}
+
 /// Original DefaultHost Blob digest syscalls with a 32-byte Blob result.
-pub fn handles(number: u32) -> bool;
+pub fn handles(number: u32) -> bool
+    ensures result == digest_number(number);
 /// Hash the exact payload range according to the selected stock syscall.
-pub fn apply(number: u32, data: &[u8], start: usize, end: usize) -> Option<[u8; 32]>;
+/// SM3 (0x90) refuses a message of 2^61 bytes or more.
+pub fn apply(number: u32, data: &[u8], start: usize, end: usize) -> Option<[u8; 32]>
+    ensures (!digest_number(number) || start > end || end > data.len()) ==> result == None
+    ensures digest_number(number) && start <= end && end <= data.len()
+        && (number != 0x90 || end - start <= 2305843009213693951)
+        ==> result != None;
+
+const WINDOW: [u8; 5] = [120u8, 97, 98, 99, 33];
+const ABC_SHA256: [u8; 32] = [
+    186u8, 120, 22, 191, 143, 1, 207, 234, 65, 65, 64, 222, 93, 174, 34, 35,
+    176, 3, 97, 163, 150, 23, 122, 156, 180, 16, 255, 97, 242, 0, 21, 173,
+];
+const ABC_SM3: [u8; 32] = [
+    102u8, 199, 240, 244, 98, 238, 237, 217, 209, 242, 212, 107, 220, 16, 228, 226,
+    65, 103, 196, 135, 92, 242, 247, 162, 41, 125, 160, 43, 143, 75, 168, 224,
+];
+const ABC_SHA3: [u8; 32] = [
+    58u8, 152, 93, 167, 79, 226, 37, 178, 4, 92, 23, 45, 107, 211, 144, 189,
+    133, 95, 8, 110, 62, 157, 82, 91, 70, 191, 226, 69, 17, 67, 21, 50,
+];
+const ABC_KECCAK: [u8; 32] = [
+    78u8, 3, 101, 122, 234, 69, 169, 79, 199, 212, 123, 168, 38, 200, 214, 103,
+    192, 209, 230, 227, 58, 100, 160, 54, 236, 68, 245, 143, 161, 45, 108, 69,
+];
+const ABC_BLAKE2: [u8; 32] = [
+    189u8, 221, 129, 60, 99, 66, 57, 114, 49, 113, 239, 63, 238, 152, 87, 155,
+    148, 150, 78, 59, 177, 203, 62, 66, 114, 98, 200, 192, 104, 213, 35, 25,
+];
+const ABC_IROHA: [u8; 32] = [
+    189u8, 221, 129, 60, 99, 66, 57, 114, 49, 113, 239, 63, 238, 152, 87, 155,
+    148, 150, 78, 59, 177, 203, 62, 66, 114, 98, 200, 192, 104, 213, 35, 25,
+];
+
+example handles(0x96) == true;
+example handles(0x95) != true;
+// Only "abc" inside the window is hashed.
+example apply(0x90, WINDOW, 1, 4) == Some(ABC_SM3);
+example apply(0x96, WINDOW, 1, 4) == Some(ABC_SHA256);
+example apply(0x97, WINDOW, 1, 4) == Some(ABC_SHA3);
+example apply(0x98, WINDOW, 1, 4) == Some(ABC_BLAKE2);
+example apply(0x99, WINDOW, 1, 4) == Some(ABC_KECCAK);
+example apply(0x9a, WINDOW, 1, 4) == Some(ABC_IROHA);
+example apply(0x96, WINDOW, 4, 1) == None;
+example apply(0x95, WINDOW, 1, 4) == None;
+example apply(0x96, WINDOW, 4, 1) != Some(ABC_SHA256);

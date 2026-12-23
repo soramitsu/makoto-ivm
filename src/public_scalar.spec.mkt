@@ -5,12 +5,141 @@ pub struct Operands {
     pub right: usize,
     pub binary: bool,
 }
+
+/// Scalar opcodes reading two registers.
+pub spec fn binary_opcode(op: u8) -> bool {
+    1 <= op <= 10 || 14 <= op <= 19 || op == 24 || op == 25 || op == 30 || op == 31
+}
+
+/// Scalar opcodes reading one register, with or without an immediate.
+pub spec fn unary_opcode(op: u8) -> bool {
+    op == 12 || op == 13 || 26 <= op <= 28 || 32 <= op <= 35 || op == 37 || op == 38
+}
+
+spec fn rotated(x: u64, n: u32) -> u64
+    requires n < 64
+{
+    (x <<% n) | (x >> ((64u32 -% n) & 63))
+}
+
+/// Bit j of the word, counted from the top or from the bottom.
+spec fn tested(x: u64, top: bool, j: int) -> u64
+    requires 0 <= j < 64
+{
+    (x >> (if top { (63 - j) as u32 } else { j as u32 })) & 1
+}
+
+/// The number of set bits below position n.
+spec fn ones(x: u64, n: int) -> int
+    requires 0 <= n <= 64
+    decreases n
+{
+    if n == 0 { 0 } else { ones(x, n - 1) + tested(x, false, n - 1) as int }
+}
+
+/// The run of zero bits from one end has exactly this length.
+spec fn leading_run(x: u64, top: bool, length: int) -> bool {
+    0 <= length <= 64
+        && (forall |j in 0..length| tested(x, top, j) == 0)
+        && (length < 64 ==> tested(x, top, length) != 0)
+}
+
+/// The published result of the opcodes with a direct word definition. The wide
+/// multiplications (17, 18 and 19) and signed comparisons state no value here.
+spec fn computed(op: u8, imm: u64, x: u64, y: u64, out: u64) -> bool {
+    (op == 1 ==> out == x +% y)
+        && (op == 2 ==> out == x -% y)
+        && (op == 3 ==> out == x & y)
+        && (op == 4 ==> out == x | y)
+        && (op == 5 ==> out == x ^ y)
+        && (op == 10 ==> out == (if x < y { 1u64 } else { 0u64 }))
+        && (op == 12 ==> out == !x)
+        && (op == 13 ==> out == 0u64 -% x)
+        && (op == 14 ==> out == (if x == y { 1u64 } else { 0u64 }))
+        && (op == 15 ==> out == (if x != y { 1u64 } else { 0u64 }))
+        && (op == 16 ==> out == x *% y)
+        && (op == 26 ==> out as int == ones(x, 64))
+        && (op == 27 ==> leading_run(x, true, out as int))
+        && (op == 28 ==> leading_run(x, false, out as int))
+        && (op == 32 ==> out == x +% imm)
+        && (op == 33 ==> out == x & imm)
+        && (op == 34 ==> out == x | imm)
+        && (op == 35 ==> out == x ^ imm)
+}
+
+/// The register a C10 scalar word names as its destination.
+spec fn destination(word: u32) -> usize {
+    ((word >> 19) & 31) as usize
+}
+
+/// The value a source register supplies. Register zero reads as zero.
+spec fn held(registers: [u64; 32], index: usize) -> u64
+    requires index < 32
+{
+    if index == 0 { 0 } else { registers[index as int] }
+}
+
+spec fn second(registers: [u64; 32], word: u32) -> u64 {
+    if binary_opcode((word >> 24) as u8) { held(registers, ((word >> 9) & 31) as usize) } else { 0 }
+}
+
+/// The sign-extended low fourteen bits of a C10 scalar word.
+spec fn immediate(word: u32) -> u64 {
+    (((word & 0x3fff) as u64 <<% 50) as% i64 >> 50) as% u64
+}
+
 /// Recognise the public scalar component of the C10 wide instruction set.
-pub fn operands(word: u32) -> Option<Operands>;
+pub fn operands(word: u32) -> Option<Operands>
+    ensures match result {
+        Some(v) => v.left == ((word >> 14) & 31) as usize
+            && v.left < 32
+            && v.right < 32
+            && v.binary == binary_opcode((word >> 24) as u8)
+            && v.right == (if v.binary { ((word >> 9) & 31) as usize } else { 0usize })
+            && (v.binary || unary_opcode((word >> 24) as u8)),
+        None => !binary_opcode((word >> 24) as u8) && !unary_opcode((word >> 24) as u8),
+    };
 /// Compute and publish the public destination value, preserving r0. Other words leave all registers untouched.
 /// Artifact admission, privacy tags, gas, the program counter and fault handling belong to the caller.
-pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool;
+pub fn apply(word: u32, registers: &mut [u64; 32]) -> bool
+    ensures result == (binary_opcode((word >> 24) as u8) || unary_opcode((word >> 24) as u8))
+    ensures !result ==> registers == old(registers)
+    ensures result ==> registers[0] == 0
+    ensures result ==> (forall |i in 1..32| i != destination(word) ==> registers[i] == old(registers)[i])
+    ensures result && destination(word) != 0
+        ==> computed(
+            (word >> 24) as u8,
+            immediate(word),
+            held(old(registers), ((word >> 14) & 31) as usize),
+            second(old(registers), word),
+            registers[destination(word) as int],
+        );
 
 /// Evaluate a shared public scalar opcode with decoded operands and a sign-extended immediate.
 /// The caller decodes the profile-specific register and immediate fields.
-pub fn calculate(op: u8, x: u64, y: u64, immediate: u64) -> Option<u64>;
+pub fn calculate(op: u8, x: u64, y: u64, immediate: u64) -> Option<u64>
+    ensures match result {
+        Some(v) => (binary_opcode(op) || unary_opcode(op)) && computed(op, immediate, x, y, v),
+        None => !binary_opcode(op) && !unary_opcode(op),
+    };
+
+const BEFORE: [u64; 32] = [
+    0, 18446744073709551615, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const AFTER: [u64; 32] = [
+    0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+example operands(0x01084400) == Some(Operands { left: 1, right: 2, binary: true });
+example operands(0xff000000) != Some(Operands { left: 0, right: 0, binary: false });
+// ADD r1, r1, r2 wraps. An unknown word changes nothing, and r0 stays zero as a destination.
+example apply(0x01084400, BEFORE => AFTER) == true;
+example apply(0xff000000, AFTER => AFTER) == false;
+example apply(0x01004400, AFTER => AFTER) == true;
+example apply(0x01084400, BEFORE => BEFORE) != true;
+example calculate(1, u64::MAX, 2, 0) == Some(1u64);
+example calculate(18, u64::MAX, u64::MAX, 0) == Some(18446744073709551614u64);
+example calculate(24, 1, 63, 0) == Some(9223372036854775808u64);
+example calculate(1, u64::MAX, 2, 0) != Some(2u64);

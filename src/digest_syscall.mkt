@@ -1,11 +1,15 @@
-fn sha256_range(s: &mut sha2::Sha256, data: &[u8], start: usize, end: usize) {
+fn sha256_range(s: &mut sha2::Sha256, data: &[u8], start: usize, end: usize)
+    requires start <= end && end <= data.len()
+{
     let mut at = start;
     while end - at >= 64
+        invariant start <= at && at <= end
         decreases end - at
     {
         let mut part = [0u8; 64];
         let mut i: usize = 0;
         while i < 64
+            invariant i <= 64
             decreases 64 - i
         {
             part[i] = data[at + i];
@@ -15,6 +19,7 @@ fn sha256_range(s: &mut sha2::Sha256, data: &[u8], start: usize, end: usize) {
         at += 64;
     }
     while at < end
+        invariant at <= end
         decreases end - at
     {
         let one = [data[at]];
@@ -58,15 +63,4 @@ pub fn apply(number: u32, data: &[u8], start: usize, end: usize) -> Option<[u8; 
         raw[31] |= 1;
     }
     Some(raw)
-}
-
-#[test]
-fn hash_only_the_initialized_guest_range() {
-    let window = b"xabc!";
-    let ref_bytes = b"abc";
-    let trimmed = apply(0x96, &window, 1, 4);
-    let expected = sha2::digest(&ref_bytes);
-    let reversed = apply(0x96, &window, 4, 1);
-    let unknown = apply(0x95, &window, 1, 4);
-    assert trimmed == Some(expected) && reversed == None && unknown == None;
 }
