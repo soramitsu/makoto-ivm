@@ -1,11 +1,11 @@
 use literal_admission::LiteralStatus;
 use baseline_run::Stop;
 use baseline_host::Failure;
-fn read_number() -> Option<u64>
+fn finish_number(first: u8) -> Option<u64>
     uses io
 {
-    let mut num: u64 = 0;
-    let mut i: u32 = 0;
+    let mut num = first as u64;
+    let mut i: u32 = 1;
     while i < 8
         decreases 8 - i
     {
@@ -20,14 +20,11 @@ fn read_number() -> Option<u64>
     }
     Some(num)
 }
-
-fn number() -> u64
+fn read_number() -> Option<u64>
     uses io
 {
-    match read_number() {
-        Some(v) => v,
-        None => u64::MAX,
-    }
+    let first = match read_byte() { Some(v) => v, None => { return None; } };
+    finish_number(first)
 }
 
 fn status(s: Stop, host_fault: Failure) -> u64 {
@@ -91,9 +88,11 @@ fn check_machine(image: &[u8], length: usize, fields: &[u64; 16], bytes: &mut [u
         stop = rest.stop;
     }
     let observed = if first.literal == LiteralStatus::Checked { status(stop, host.fault) } else if first.literal == LiteralStatus::InvalidCodeLength { 14u64 } else { 21u64 };
+    let input = baseline_host::input_used(&host);
+    if input > usize::MAX - 7 { return false; }
     let actual = [observed, vm.pc, vm.gas, vm.cycles, vm.registers[5], vm.registers[8],
         vm.registers[10], vm.registers[11], vm.registers[12], baseline_host::heap_used(&host) as u64,
-        ((baseline_host::input_used(&host) + 7) & !7usize) as u64, if first.loaded { 1u64 } else { 0u64 }];
+        ((input + 7) & !7usize) as u64, if first.loaded { 1u64 } else { 0u64 }];
     let mut k: usize = 0;
     while k < 12
         decreases 12 - k
@@ -113,7 +112,10 @@ fn one(length: usize, image: &mut [u8], bytes: &mut [u8]) -> bool
     let mut k: usize = 1;
     while k < 16
         decreases 16 - k
-    { fields[k] = number(); k += 1; }
+    {
+        fields[k] = match read_number() { Some(v) => v, None => { return false; } };
+        k += 1;
+    }
     if length > image.len() { return false; }
     let mut i: usize = 0;
     while i < length
@@ -122,11 +124,13 @@ fn one(length: usize, image: &mut [u8], bytes: &mut [u8]) -> bool
         image[i] = match read_byte() { Some(v) => v, None => { return false; } };
         i += 1;
     }
+    let prefix = if length > 512 { 65536usize } else { 288usize };
+    let heap = fields[3] as usize;
+    if prefix > bytes.len() || heap > bytes.len() - prefix { return false; }
+    let used = prefix + heap;
+    if used > usize::MAX - 15 { return false; }
     let matched = check_machine(&image, length, &fields, &mut bytes);
     if !matched { return false; }
-    let full = length > 512;
-    let used = (if full { 65536usize } else { 288usize }) + fields[3] as usize;
-    if used > bytes.len() { return false; }
     i = 0;
     while i < used
         decreases used - i
@@ -150,7 +154,16 @@ fn main() -> u8
     while n < 10000
         decreases 10000 - n
     {
-        let size = match read_number() { Some(v) => v, None => { print_uint(n); println(); return 0; } };
+        // EOF is valid only between complete records.
+        let first = match read_byte() {
+            Some(v) => v,
+            None => {
+                print_uint(n);
+                println();
+                return 0;
+            }
+        };
+        let size = match finish_number(first) { Some(v) => v, None => { return 2; } };
         let mut image = [0u8; 512];
         let mut bytes = [0u8; 544];
         let ok = if size > 512 { large_case(size as usize) } else { one(size as usize, &mut image, &mut bytes) };

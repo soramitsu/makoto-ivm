@@ -4,6 +4,7 @@ use baseline_host::Failure;
 fn field(value: u64) uses io { print_str(" "); print_uint(value); }
 
 fn one(label: &[u8], n: usize, reserved: usize, heap: usize, gas: u64) -> bool uses io {
+    if heap > 192 { return false; }
     let mut host = baseline_host::start(256);
     if n != 0 {
         let set = baseline_host::set_chain_id(&mut host, &label, n);
@@ -22,9 +23,11 @@ fn one(label: &[u8], n: usize, reserved: usize, heap: usize, gas: u64) -> bool u
     let stop = baseline_run::run_with_host(&words, 8, &mut vm, &mut layout, &mut memory, &mut host, &mut stdout, 0, 8);
     let status = if stop == Stop::Halted { 0u64 } else if stop == Stop::OutOfGas { 1u64 }
         else if stop == Stop::HostFault && host.fault == Failure::OutOfMemory { 2u64 } else { return false; };
+    let input = baseline_host::input_used(&host);
+    if input > usize::MAX - 7 { return false; }
     print_uint(status); field(vm.pc); field(vm.gas); field(vm.cycles); field(vm.registers[10]);
     field(baseline_host::heap_used(&host) as u64);
-    field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
+    field(((input + 7) & !7usize) as u64);
     let mut i: usize = 0;
     while i < 192 + heap decreases 192 + heap - i {
         field(memory[i] as u64); i += 1;
@@ -34,6 +37,7 @@ fn one(label: &[u8], n: usize, reserved: usize, heap: usize, gas: u64) -> bool u
 }
 
 fn cases(label: &[u8], n: usize) -> bool uses io {
+    if n > 128 { return false; }
     let reserves = [0usize, 5, 65536, 65536];
     let heaps = [192usize, 192, 192, 0];
     let gas = [0u64, 16, 23 + n as u64, 24 + n as u64, 200];

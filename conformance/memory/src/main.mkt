@@ -1,11 +1,11 @@
 use baseline_memory::Fault;
 use baseline_run::Stop;
 
-fn read_number() -> Option<u64>
+fn finish_number(first: u8) -> Option<u64>
     uses io
 {
-    let mut num: u64 = 0;
-    let mut i: u32 = 0;
+    let mut num = first as u64;
+    let mut i: u32 = 1;
     while i < 8
         decreases 8 - i
     {
@@ -20,14 +20,11 @@ fn read_number() -> Option<u64>
     }
     Some(num)
 }
-
-fn number() -> u64
+fn read_number() -> Option<u64>
     uses io
 {
-    match read_number() {
-        Some(v) => v,
-        None => u64::MAX,
-    }
+    let first = match read_byte() { Some(v) => v, None => { return None; } };
+    finish_number(first)
 }
 
 fn code(outcome: Stop) -> u64 {
@@ -64,7 +61,8 @@ fn fault_code(f: Fault) -> u64 {
     }
 }
 
-fn raw_word(bytes: &[u8], at: usize) -> u64 {
+fn raw_word(bytes: &[u8], at: usize) -> Option<u64> {
+    if bytes.len() < 8 || at > bytes.len() - 8 { return None; }
     let mut value: u64 = 0;
     let mut i: usize = 0;
     while i < 8
@@ -73,7 +71,7 @@ fn raw_word(bytes: &[u8], at: usize) -> u64 {
         value |= (bytes[at + i] as u64) <<% ((8 * i) as u32);
         i += 1;
     }
-    value
+    Some(value)
 }
 
 fn test_one(
@@ -97,7 +95,8 @@ fn test_one(
     while i < count
         decreases count - i
     {
-        let w = number();
+        let w = match read_number() { Some(v) => v, None => { return false; } };
+        if w > u32::MAX as u64 { return false; }
         let off = 4 * i;
         words[off] = w as% u8;
         words[off + 1] = (w >> 8) as% u8;
@@ -154,6 +153,9 @@ fn test_one(
             return false;
         }
     };
+    if bytes.len() < 16 || input_first > bytes.len() - 16 || input_last > bytes.len() - 8 {
+        return false;
+    }
     i = 0;
     while i < 16
         decreases 16 - i
@@ -193,7 +195,7 @@ fn test_one(
     while i < values.len()
         decreases values.len() - i
     {
-        let expected = number();
+        let expected = match read_number() { Some(v) => v, None => { return false; } };
         if expected != values[i] {
             print_str("register or status field ");
             print_uint(i as u64);
@@ -224,15 +226,20 @@ fn test_one(
     while i < probes.len()
         decreases probes.len() - i
     {
-        let valid = number() == 1;
-        let expected = number();
+        let flag = match read_number() { Some(v) => v, None => { return false; } };
+        if flag > 1 { return false; }
+        let valid = flag == 1;
+        let expected = match read_number() { Some(v) => v, None => { return false; } };
         let address = probes[i];
         let mut resident = true;
-        let actual = if count * 4 >= 8 && address <= (count * 4 - 8) as u64 {
-            raw_word(&words, address as usize)
+        let actual: u64 = if count * 4 >= 8 && address <= (count * 4 - 8) as u64 {
+            match raw_word(&words, address as usize) { Some(v) => v, None => { return false; } }
         } else {
             match baseline_memory::offset(&space, address, 8) {
-                Some(at) => raw_word(&bytes, at),
+                Some(at) => match raw_word(&bytes, at) {
+                    Some(v) => v,
+                    None => { return false; }
+                },
                 None => {
                     resident = false;
                     0
@@ -257,12 +264,15 @@ fn test_one(
 fn main() -> u8
     uses io, alloc
 {
-    let windowed = number() == 1;
+    let mode = match read_number() { Some(v) => v, None => { return 1; } };
+    if mode > 1 { return 1; }
+    let windowed = mode == 1;
     let mut cases: u64 = 0;
     while cases < 10000
         decreases 10000 - cases
     {
-        let count = match read_number() {
+        // EOF is valid only between complete records.
+        let first = match read_byte() {
             Some(v) => v,
             None => {
                 print_uint(cases);
@@ -270,15 +280,18 @@ fn main() -> u8
                 return 0;
             }
         };
+        let count = match finish_number(first) { Some(v) => v, None => { return 1; } };
         if count > 12 {
             return 1;
         }
-        let base = number();
-        let vector = number() != 0;
-        let gas = number();
-        let limit = number();
-        let heap = number();
-        let initial_gas = number();
+        let base = match read_number() { Some(v) => v, None => { return 1; } };
+        let flag = match read_number() { Some(v) => v, None => { return 1; } };
+        if flag > 1 { return 1; }
+        let vector = flag != 0;
+        let gas = match read_number() { Some(v) => v, None => { return 1; } };
+        let limit = match read_number() { Some(v) => v, None => { return 1; } };
+        let heap = match read_number() { Some(v) => v, None => { return 1; } };
+        let initial_gas = match read_number() { Some(v) => v, None => { return 1; } };
         let space = baseline_memory::layout(initial_gas, heap as usize, vector);
         let total = match baseline_memory::backing_size(&space) {
             Some(n) => n,

@@ -96,6 +96,7 @@ fn check_machine(
     } else if invocation.stage == Stage::Execution && invocation.stop == Stop::HostFault && host.fault == Failure::NoritoInvalid {
         11
     } else if invocation.stage == Stage::Execution && invocation.stop == Stop::HostFault && host.fault == Failure::QuoteExceeded && host.actual == 32 {
+        if host.quoted > u64::MAX - 12 { return false; }
         12 + host.quoted
     } else if invocation.stage == Stage::InvalidResult {
         10
@@ -114,6 +115,8 @@ fn check_machine(
     } else {
         255
     };
+    let used_input = baseline_host::input_used(&host);
+    if used_input > usize::MAX - 7 { return false; }
     let vals = [
         status,
         vm.pc,
@@ -126,7 +129,7 @@ fn check_machine(
         vm.registers[12],
         vm.registers[13],
         baseline_host::heap_used(&host) as u64,
-        ((baseline_host::input_used(&host) + 7) & !7usize) as u64,
+        ((used_input + 7) & !7usize) as u64,
     ];
     let mut i: usize = 0;
     while i < 12

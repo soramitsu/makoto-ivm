@@ -30,6 +30,7 @@ fn read_word() -> Option<u64>
 fn one(id: u64, value: u64, gas: u64, reserved: usize, heap: usize) -> bool
     uses io
 {
+    if heap > 112 { return false; }
     let mut host = baseline_host::start(256);
     let ready = baseline_host::reserve_input(&mut host, reserved);
     let mut layout = baseline_memory::windowed_layout(100, heap, false);
@@ -70,6 +71,8 @@ fn one(id: u64, value: u64, gas: u64, reserved: usize, heap: usize) -> bool
     } else {
         return false;
     };
+    let input = baseline_host::input_used(&host);
+    if input > usize::MAX - 7 { return false; }
     print_uint(status);
     field(vm.pc);
     field(vm.gas);
@@ -77,7 +80,7 @@ fn one(id: u64, value: u64, gas: u64, reserved: usize, heap: usize) -> bool
     field(vm.registers[10]);
     field(vm.registers[11]);
     field(baseline_host::heap_used(&host) as u64);
-    field(((baseline_host::input_used(&host) + 7) & !7usize) as u64);
+    field(((input + 7) & !7usize) as u64);
     field(host.staged.number as u64);
     field(host.staged.entry);
     field(host.staged.arithmetic);

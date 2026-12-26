@@ -1,10 +1,10 @@
 use baseline_run::Stop;
 use baseline_host::Failure;
-fn read_number() -> Option<u64>
+fn finish_number(first: u8) -> Option<u64>
     uses io
 {
-    let mut num: u64 = 0;
-    let mut i: u32 = 0;
+    let mut num = first as u64;
+    let mut i: u32 = 1;
     while i < 8
         decreases 8 - i
     {
@@ -19,14 +19,11 @@ fn read_number() -> Option<u64>
     }
     Some(num)
 }
-
-fn number() -> u64
+fn read_number() -> Option<u64>
     uses io
 {
-    match read_number() {
-        Some(v) => v,
-        None => u64::MAX,
-    }
+    let first = match read_byte() { Some(v) => v, None => { return None; } };
+    finish_number(first)
 }
 
 fn status(s: Stop, host_fault: Failure) -> u64 {
@@ -79,7 +76,8 @@ fn one(
     while i < count
         decreases count - i
     {
-        let val = number();
+        let val = match read_number() { Some(v) => v, None => { return false; } };
+        if val > u32::MAX as u64 { return false; }
         if (val >> 24 == 0x60 || val >> 24 == 0x62)
             && ((val & 0xffffff) == 0x77 || (val & 0xffffff) == 0xe0) {
             typed = true;
@@ -168,7 +166,13 @@ fn one(
         if base == 4 {
             envelope[3] = 0xff;
         }
+        // The layout packs the heap and guest output before two input windows.
+        if heap_resident < envelope.len() || heap_resident > backing.len()
+            || published.len() > backing.len() - heap_resident {
+            return false;
+        }
         let input = heap_resident + published.len();
+        if backing.len() - input < 64 { return false; }
         let mut j: usize = 0;
         while j < envelope.len()
             decreases envelope.len() - j
@@ -220,7 +224,7 @@ fn one(
     while i < observed.len()
         decreases observed.len() - i
     {
-        let expected = number();
+        let expected = match read_number() { Some(v) => v, None => { return false; } };
         if observed[i] != expected {
             print_str("field ");
             print_uint(i as u64);
@@ -232,6 +236,9 @@ fn one(
             return false;
         }
         i += 1;
+    }
+    if heap_resident > backing.len() || space.output_used > backing.len() - heap_resident {
+        return false;
     }
     i = 0;
     while i < space.output_used
@@ -251,6 +258,7 @@ fn one(
         }
         i += 1;
     }
+    if visible > published.len() { return false; }
     i = 0;
     while i < visible
         decreases visible - i
@@ -293,7 +301,8 @@ fn main() -> u8
     while n < 10000
         decreases 10000 - n
     {
-        let count = match read_number() {
+        // EOF is valid only between complete records.
+        let first = match read_byte() {
             Some(v) => v,
             None => {
                 print_uint(n);
@@ -301,12 +310,13 @@ fn main() -> u8
                 return 0;
             }
         };
-        let arg = number();
-        let base = number();
-        let gas = number();
-        let active = number();
-        let ceiling = number();
-        let limit = number();
+        let count = match finish_number(first) { Some(v) => v, None => { return 1; } };
+        let arg = match read_number() { Some(v) => v, None => { return 1; } };
+        let base = match read_number() { Some(v) => v, None => { return 1; } };
+        let gas = match read_number() { Some(v) => v, None => { return 1; } };
+        let active = match read_number() { Some(v) => v, None => { return 1; } };
+        let ceiling = match read_number() { Some(v) => v, None => { return 1; } };
+        let limit = match read_number() { Some(v) => v, None => { return 1; } };
         let mut image = [0u8; 192];
         let mut published = [0u8; 64];
         let ok = if base > 0x21003f {
